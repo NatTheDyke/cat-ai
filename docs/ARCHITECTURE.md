@@ -733,15 +733,15 @@ Before any MCP tool executes, `MCPRegistry` evaluates **three separate questions
 | **`HIGH_RISK_WRITE`** | `owner` (≥0.90) + resource write ACL | **`CONFIRM_REQUIRED`** | **`CONFIRM_REQUIRED`** *(always confirms!)* | **`CONFIRM_REQUIRED`** |
 
 - **Freezing Grants Safely:** `ExecutiveLLMOutput.proposed_preapproved_actions` is accepted by runtime code **only** when `context_tainted == False` and the speaker passes Permission checks for each proposed action. Tainted turns can **never** mint new pre-approvals.
-- **Static Security Tables:** `persons.permission_tier` and per-resource ACLs live in static config/admin tables and are strictly read-only to LLMs and `ConsolidationDaemon`.
+- **Static Security Tables & Code-Derived Resources:** `persons.permission_tier` and per-resource `resource_acls` (supporting glob patterns and `owner_scoped` enforcement in `config/security.yaml`) live in static config/admin tables and are strictly read-only to LLMs and `ConsolidationDaemon`. Canonical `target_resource` identifiers are derived deterministically in Python from `(tool_name, arguments, caller_person_id)`—LLM-supplied `target_resource` values are never trusted.
 - **Worker Isolation:** `research` and `coding` workers have zero access to `home`/`personal` MCP credentials.
 
 ### 6.3 Audience-Mode Visibility & Private `WatchItem` Nudges
-Because "who spoke" does **not** equal "who can see or hear", `MemoryMerger` gates `private:<person_id>` memories strictly on `SituationalState.audience_mode`:
+Because "who spoke" does **not** equal "who can see or hear", `MemoryMerger` and read tools (such as `personal.list_reminders`) gate visibility scopes strictly on `SituationalState.audience_mode`:
 - **`private_dm`:** `private:<peer_id>` allowed.
-- **`complete_member_list` (e.g., Discord/Matrix roster):** `private:<person_id>` allowed **only** if `known_audience_ids == (person_id,)` (nobody else has channel read access).
+- **`complete_member_list` (e.g., Discord/Matrix roster):** `private:<person_id>` allowed **only** if `known_audience_ids == (person_id,)`; `"household"` allowed **only** when every member in `known_audience_ids` holds `OWNER` or `HOUSEHOLD` tier (external guest/untrusted channels receive only `stream:<id>` and `public`).
 - **`partial_unknown` (ambient room / audio):** `private:<person_id>` is **never** retrieved or spoken aloud!
-- **Private `WatchItem`s:** Kept active inside Stage 1 even in shared rooms, tagged `delivery_policy = "private_dm_only"`, so matching Alice's private commitment in a room with Bob stays silent publicly and sends a private DM nudge to Alice.
+- **Private `WatchItem`s:** Kept active inside Stage 1 even in shared rooms, tagged `delivery_policy = "private_dm_only"`, so matching Alice's private commitment (via hints or Stage 2 `matched_watch_indices`) stays silent publicly and sends a private DM nudge to Alice.
 
 ---
 
@@ -944,6 +944,21 @@ erDiagram
         text observed_at
         integer stale_after_sec
         text uncertainty
+    }
+
+    REMINDERS {
+        text reminder_id PK
+        text goal_id FK
+        text source_event_id
+        text owner_person_id
+        text stream_id
+        text visibility_scope
+        text text
+        text due_at_utc
+        text due_at_label
+        text status
+        text created_at
+        text tombstoned_at
     }
 
     COGNITIVE_TRACES {

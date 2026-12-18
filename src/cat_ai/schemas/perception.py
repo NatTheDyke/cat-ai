@@ -111,6 +111,7 @@ class FullParseLLMOutput(FrozenModel):
     topic_summary: str = Field(max_length=200)
     memory_queries: tuple[str, ...] = Field(default=(), max_length=3)
     mentioned_entities: tuple[str, ...] = Field(default=(), max_length=6)
+    matched_watch_indices: tuple[int, ...] = Field(default=(), max_length=6)
 
 
 class ParsedSituationEnvelope(FrozenModel):

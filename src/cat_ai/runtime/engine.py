@@ -1,14 +1,15 @@
 """
 Phase 1 CognitiveEngine: full stateful ambient cognitive loop (ARCHITECTURE.md v2.2 §2-9).
 
-Wires together:
-- SqliteCognitiveStore + PrivacyManager (single DB, atomic purge, crash/restart recovery)
-- EventBus (external Percepts + typed InternalEvents + SpeechStop/CancelGoal signals)
-- WorldStateManager + AttentionAgendaManager
-- IdentityResolver + Stage 0/1/2 Perception (Stage 2 runs on both N and E; low-mass routes to N)
-- SecurityPolicyEngine (code-derived target_resource + ACLs + 4-source taint recomputed on re-entry)
-- GoalManager + write-ahead ActionLedger (startup crash recovery) + MCPRegistry (persisted reminders)
-- ExecutiveFunction (input-budgeted + live SafeReplyStreamer) + deterministic OutputCoordinator
+Hardened across all Phase 1 independent review findings:
+- CRITICAL-1: identity_confidence enforced across Stage 0 confirm/cancel, MCP confirm, and forget
+- CRITICAL-2: allowed_visibility_scopes propagated to personal.list_reminders (zero DM leaks)
+- CRITICAL-3: CapturePolicy.NO_STORE keeps goals/actions/reminders/efference strictly in RAM
+- HIGH-1..HIGH-6: low-conf window taint & provenance, cross-user goal/watch guards, live stream
+  Purge Fence & SpeechStop handling, recalled-secret efference lineage & AND-mode forget,
+  overdue restart reminder flush, semantic Stage 2 private WatchItem routing & trusted rosters
+- M1..M9: SQLite write serialization, EscalateThinkOutput handling, Pass-2 goal ops & receipt
+  traces, confirmation expiry sweeps, unknown_bystander NO_STORE & retention sweep on startup
 """
 
 from __future__ import annotations
@@ -23,13 +24,18 @@ from cat_ai.bus.event_bus import CancelGoalSignal, EventBus, SpeechStopSignal
 from cat_ai.config import AppConfig, load_config
 from cat_ai.executive.actions import ActionLedger
 from cat_ai.executive.goals import GoalManager
-from cat_ai.executive.planner import ExecutiveFunction
+from cat_ai.executive.planner import ExecutiveCallResult, ExecutiveFunction
 from cat_ai.mcp.builtin_servers.personal import PersonalMcpServer
 from cat_ai.mcp.builtin_servers.virtual_home import VirtualHomeMcpServer
 from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
 from cat_ai.memory.privacy import PrivacyManager, PurgeReport
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore, StoredEvent
-from cat_ai.output.coordinator import OutputCoordinator, OutputSink, StreamDeltaSink
+from cat_ai.output.coordinator import (
+    OutputCoordinator,
+    OutputSink,
+    StreamDeltaSink,
+    StreamEndSink,
+)
 from cat_ai.perception.full_parser import FullParser, select_thinking_budget
 from cat_ai.perception.identity import IdentityResolver, ResolvedIdentity
 from cat_ai.perception.micro_gate import (
@@ -44,7 +50,9 @@ from cat_ai.schemas.executive import (
     AckAndWorkOutput,
     AskConfirmOutput,
     ClarifyOutput,
+    EscalateThinkOutput,
     ExecuteToolsOutput,
+    GoalRecord,
     ObserveOnlyOutput,
     OutgoingAction,
     RequestMoreMemoryOutput,
@@ -71,6 +79,8 @@ class CognitiveEngine:
         config: AppConfig | None = None,
         config_dir: Path | str = "config",
         llama_client: LlamaServerClient | None = None,
+        output_sinks: tuple[OutputSink, ...] = (),
+        stream_sinks: tuple[StreamDeltaSink, ...] = (),
     ) -> None:
         self.config = config or load_config(config_dir)
         profile = self.config.models.current_profile
@@ -89,8 +99,22 @@ class CognitiveEngine:
         self.goals = GoalManager(self.store)
         self.actions = ActionLedger(self.store)
         self.privacy = PrivacyManager(self.store, on_ram_evict=self._evict_ram_ids)
+        self.output = OutputCoordinator(
+            store=self.store,
+            world_state=self.world_state,
+            privacy=self.privacy,
+        )
+        for s in output_sinks:
+            self.output.register_sink(s)
+        for ss in stream_sinks:
+            self.output.register_stream_sink(ss)
 
-        self.personal_mcp = PersonalMcpServer(self.bus, store=self.store)
+        # Pass can_deliver so overdue restart reminders wait until a sink attaches (HIGH-5)
+        self.personal_mcp = PersonalMcpServer(
+            self.bus,
+            store=self.store,
+            can_deliver=lambda: self.output.has_output_sinks,
+        )
         self.home_mcp = VirtualHomeMcpServer()
         self.mcp = MCPRegistry(
             store=self.store,
@@ -117,11 +141,6 @@ class CognitiveEngine:
             mcp_registry=self.mcp,
             server_config=profile.server,
         )
-        self.output = OutputCoordinator(
-            store=self.store,
-            world_state=self.world_state,
-            privacy=self.privacy,
-        )
 
         self._last_event_by_stream: dict[str, list[str]] = {}
         self.bus.subscribe_percepts(self._on_percept)
@@ -129,28 +148,33 @@ class CognitiveEngine:
         self.bus.subscribe_control(self._on_control_signal)
 
     def _evict_ram_ids(self, purged_ids: set[str]) -> None:
-        self.world_state.evict_ids(purged_ids)
-        self.agenda.evict_ids(purged_ids)
-        self.goals.evict_ids(purged_ids)
-        self.personal_mcp.evict_ids(purged_ids)
+        all_ids = set(purged_ids)
+        evicted_goals = self.goals.evict_ids(all_ids)
+        all_ids.update(evicted_goals)
+        self.privacy.add_to_purge_fence(all_ids)
+        self.world_state.evict_ids(all_ids)
+        self.agenda.evict_ids(all_ids)
+        self.actions.evict_ids(all_ids)
+        self.personal_mcp.evict_ids(all_ids)
         for sid, evs in self._last_event_by_stream.items():
-            self._last_event_by_stream[sid] = [e for e in evs if e not in purged_ids]
+            self._last_event_by_stream[sid] = [e for e in evs if e not in all_ids]
 
     async def start(self) -> None:
-        """Open SQLite, seed static RBAC, restore persisted state, and recover stuck actions."""
+        """Open SQLite, seed RBAC, sweep expired records, restore state, and recover stuck actions."""
         await self.store.open()
         await self.identity.bootstrap_from_config(self.config.security)
+        await self.privacy.sweep_expired_retention()
         await self.world_state.load_from_store()
         await self.agenda.load_from_store()
         await self.goals.load_from_store()
+        await self.goals.sweep_expired_confirmations(actions=self.actions, bus=self.bus)
         await self.personal_mcp.load_from_store()
-        # Review N4: move any actions stranded in EXECUTING from a prior crash to OUTCOME_UNKNOWN
         recovered = await self.actions.recover_stuck_executing()
         if recovered:
             await self.mcp.reconcile_startup_unknowns(recovered)
 
     async def close(self) -> None:
-        self.personal_mcp.close()
+        await self.personal_mcp.aclose()
         await self.store.close()
         if self._owns_client:
             await self.client.close()
@@ -164,9 +188,13 @@ class CognitiveEngine:
 
     def register_output_sink(self, sink: OutputSink) -> None:
         self.output.register_sink(sink)
+        # Immediately schedule any overdue reminders deferred during start() (HIGH-5)
+        self.personal_mcp.flush_due_timers()
 
-    def register_stream_sink(self, sink: StreamDeltaSink) -> None:
-        self.output.register_stream_sink(sink)
+    def register_stream_sink(
+        self, sink: StreamDeltaSink, *, on_end: StreamEndSink | None = None
+    ) -> None:
+        self.output.register_stream_sink(sink, on_end=on_end)
 
     def configure_stream(
         self,
@@ -186,10 +214,18 @@ class CognitiveEngine:
         )
 
     async def forget_last_in_stream(self, stream_id: str, count: int = 1) -> PurgeReport:
-        """Purge the most recent `count` raw events (and all derived records) in `stream_id`."""
+        """Purge the most recent `count` events (RAM + SQLite) in `stream_id` (CRITICAL-3)."""
+        if count <= 0:
+            return await self.privacy.purge_events([])
         evs = self._last_event_by_stream.get(stream_id, [])
-        targets = evs[-count:] if count > 0 else []
-        return await self.privacy.purge_events(targets)
+        targets = evs[-count:]
+        # Also include RAM-only NO_STORE turns so ephemeral secrets are evicted too!
+        ram_turns = self.world_state.get_recent_turns(stream_id, limit=count)
+        ram_ids = {t.event_id for t in ram_turns}
+        report = await self.privacy.purge_events(targets)
+        if ram_ids:
+            self._evict_ram_ids(ram_ids)
+        return report
 
     # ------------------------------------------------------------------
     # Main Percept Handling Loop
@@ -202,6 +238,22 @@ class CognitiveEngine:
         vis_scope = self._visibility_scope_for(sit, ident)
         event_id = str(percept.percept_id)
 
+        # Sweep expired confirmations cleanly before Stage 0 / Executive (Review M5)
+        await self.goals.sweep_expired_confirmations(
+            now=percept.timestamp, actions=self.actions, bus=self.bus
+        )
+
+        # Effective CapturePolicy: honor stream NO_STORE AND unknown_bystander policy (M9, CRITICAL-3)
+        effective_capture = sit.capture_policy
+        if (
+            ident.permission_tier == PermissionTier.UNTRUSTED
+            and sit.audience_mode == "partial_unknown"
+            and self.config.security.default_capture_policy.get("unknown_bystander")
+            == CapturePolicy.NO_STORE
+        ):
+            effective_capture = CapturePolicy.NO_STORE
+        is_ephemeral = effective_capture == CapturePolicy.NO_STORE
+
         recent_before = self.world_state.get_recent_turns(percept.stream_id, limit=8)
         history_before = tuple(f"{t.speaker_label}: {t.content}" for t in recent_before)
         window_event_ids = [t.event_id for t in recent_before]
@@ -210,9 +262,13 @@ class CognitiveEngine:
         ret_exp = (
             percept.timestamp + timedelta(days=ret_days) if ret_days is not None else None
         )
+        # Review HIGH-1: low-confidence (< 0.80) matches MUST be stamped external_untrusted!
         provenance = (
             "user_stated"
-            if ident.permission_tier in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+            if (
+                ident.permission_tier in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+                and ident.identity_confidence >= 0.80
+            )
             else "external_untrusted"
         )
 
@@ -230,7 +286,7 @@ class CognitiveEngine:
                 timestamp=percept.timestamp,
             )
         )
-        if sit.capture_policy != CapturePolicy.NO_STORE:
+        if not is_ephemeral:
             await self.store.append_short_term_event(
                 event_id=event_id,
                 trace_id=str(percept.trace_id),
@@ -241,11 +297,11 @@ class CognitiveEngine:
                 provenance=provenance,
                 event_timestamp=percept.timestamp,
                 retention_expires_at=ret_exp,
-                capture_policy=sit.capture_policy,
+                capture_policy=effective_capture,
             )
             self._last_event_by_stream.setdefault(percept.stream_id, []).append(event_id)
 
-        # Stage 0: Sub-millisecond addressed-to-AI Pre-Gate
+        # Stage 0: Sub-millisecond addressed-to-AI Pre-Gate WITH identity_confidence floors (CRITICAL-1)
         active_goals = self.goals.active_goals_for_stream(percept.stream_id)
         pending_confs = self.goals.pending_confirmations_for_stream(
             percept.stream_id, now=percept.timestamp
@@ -260,13 +316,20 @@ class CognitiveEngine:
             output_active_in_stream=self.world_state.is_output_active(percept.stream_id),
             config=self.config.salience,
             now=percept.timestamp,
+            identity_confidence=ident.identity_confidence,
+            confirm_confidence_for_tool=self.policy.confidence_floor_for_tool,
         )
         await self.store.record_trace(
             trace_id=percept.trace_id,
             event_id=event_id,
             stage="stage0_pre_gate",
-            payload={"route": pre.route, "reason": pre.reason, "addressed": pre.addressed_to_ai},
-            capture_policy=sit.capture_policy,
+            payload={
+                "route": pre.route,
+                "reason": pre.reason,
+                "addressed": pre.addressed_to_ai,
+                "identity_confidence": ident.identity_confidence,
+            },
+            capture_policy=effective_capture,
         )
 
         if pre.route == "speech_stop":
@@ -279,6 +342,8 @@ class CognitiveEngine:
             )
             return None
 
+        allowed_scopes = await self._allowed_scopes_for_stream(sit)
+
         if pre.route == "cancel_goal" and pre.target_goal_ids:
             return await self._handle_cancel_shortcut(
                 percept=percept,
@@ -286,6 +351,7 @@ class CognitiveEngine:
                 goal_ids=pre.target_goal_ids,
                 vis_scope=vis_scope,
                 source_event_id=event_id,
+                persist_efference=(not is_ephemeral),
             )
 
         if pre.route == "confirmation_reply" and pre.matched_confirmation_id is not None:
@@ -294,12 +360,14 @@ class CognitiveEngine:
                 ident=ident,
                 confirmation_id=pre.matched_confirmation_id,
                 vis_scope=vis_scope,
+                allowed_scopes=allowed_scopes,
                 source_event_id=event_id,
+                persist_efference=(not is_ephemeral),
             )
 
         # Stage 1: 1-Token Logprob Micro-Gate on Slot 0 (skipped if hard direct address)
         active_agenda = self.agenda.active_agenda(now=percept.timestamp)
-        matched_watches: tuple[WatchItem, ...] = ()
+        matched_watches: list[WatchItem] = []
         stage1_msgs: list[dict[str, str]]
         gate_decision: Literal["S", "N", "E"] = "E"
         low_confidence_fallback = False
@@ -314,7 +382,7 @@ class CognitiveEngine:
                 in_active_latch=pre.addressed_to_ai,
             )
             stage1_msgs = gate_out.stage1_messages
-            matched_watches = gate_out.matched_watch_items
+            matched_watches = list(gate_out.matched_watch_items)
             gate_decision = gate_out.result.decision
             low_confidence_fallback = gate_out.result.low_confidence_fallback
             await self.store.record_trace(
@@ -323,12 +391,12 @@ class CognitiveEngine:
                 context_event_ids=window_event_ids,
                 stage="stage1_micro_gate",
                 payload=gate_out.result.model_dump(mode="json"),
-                capture_policy=sit.capture_policy,
+                capture_policy=effective_capture,
             )
             if gate_decision == "S":
                 return None
         else:
-            matched_watches = detect_matched_watch_items(percept, active_agenda)
+            matched_watches = list(detect_matched_watch_items(percept, active_agenda))
             stage1_msgs = build_stage1_messages(
                 agenda=active_agenda,
                 recent_history=history_before,
@@ -345,49 +413,56 @@ class CognitiveEngine:
             context_event_ids=window_event_ids,
             stage="stage2_full_parse",
             payload=parsed.model_dump(mode="json"),
-            capture_policy=sit.capture_policy,
+            capture_policy=effective_capture,
         )
-        if sit.capture_policy != CapturePolicy.NO_STORE:
+        if not is_ephemeral:
             await self.store.update_short_term_event_parsed(
                 event_id, parsed.model_dump(mode="json")
             )
 
-        # Review N5 + S3: On N decision, stay silent after recording Stage 2 parse unless
-        # Stage 1 was unsure (low_confidence_fallback) AND Stage 2 confirms direct address/request.
+        # Merge semantic WatchItem matches reported by Stage 2 (Review HIGH-6!)
+        seen_watch_ids = {w.watch_id for w in matched_watches}
+        for idx in parsed.matched_watch_indices:
+            if 0 <= idx < len(active_agenda.items):
+                item = active_agenda.items[idx]
+                if item.watch_id not in seen_watch_ids:
+                    matched_watches.append(item)
+                    seen_watch_ids.add(item.watch_id)
+
+        # Review N5 + M3 + S3: On N decision, stay silent unless low-mass AND Stage 2 confirms
+        # direct self-addressed request OR a WatchItem matched!
         if gate_decision == "N":
             allow_engage = pre.addressed_to_ai or bool(active_agenda.items)
             should_escalate = (
                 low_confidence_fallback
                 and allow_engage
                 and (
-                    parsed.target_kind == "self"
-                    or parsed.intent
-                    in (
-                        IntentType.DIRECT_REQUEST,
-                        IntentType.FORGET_REQUEST,
-                        IntentType.CONFIRMATION_REPLY,
+                    (
+                        parsed.target_kind == "self"
+                        and parsed.intent
+                        in (
+                            IntentType.DIRECT_REQUEST,
+                            IntentType.QUESTION,
+                            IntentType.FORGET_REQUEST,
+                            IntentType.CONFIRMATION_REPLY,
+                        )
                     )
+                    or bool(matched_watches)
                 )
             )
             if not should_escalate:
                 return None
 
-        # Mark any matched WatchItems fired so cooldown engages immediately
+        # Mark matched WatchItems fired & force private_dm_only routing in non-private streams (HIGH-6!)
         target_stream_override: str | None = None
         target_vis_override: str | None = None
         for watch in matched_watches:
             await self.agenda.mark_fired(watch.watch_id, now=percept.timestamp)
-            if (
-                watch.delivery_policy == "private_dm_only"
-                and not pre.addressed_to_ai
-                and sit.audience_mode != "private_dm"
-            ):
+            if watch.delivery_policy == "private_dm_only" and sit.audience_mode != "private_dm":
                 target_stream_override = f"dm:{watch.owner_person_id}"
                 target_vis_override = f"private:{watch.owner_person_id}"
 
-        allowed_scopes = allowed_visibility_scopes(sit)
-
-        # Deterministic, Permission-Checked, Semantic Forget-Request Handling (Review N2)
+        # Deterministic, Confidence-Checked, Semantic Forget-Request Handling (N2, CRITICAL-1, HIGH-4)
         if parsed.intent == IntentType.FORGET_REQUEST:
             return await self._handle_forget_request(
                 percept=percept,
@@ -396,9 +471,10 @@ class CognitiveEngine:
                 allowed_scopes=allowed_scopes,
                 vis_scope=vis_scope,
                 forget_event_id=event_id,
+                is_ephemeral=is_ephemeral,
             )
 
-        # Audience-filtered raw STM FTS5 recall (NEVER leaks private:<person_id> to shared rooms)
+        # Audience-filtered raw STM FTS5 recall (NEVER leaks private:<person_id> or household to Discord)
         recalled_lines: list[str] = []
         recalled_event_ids: list[str] = []
         has_untrusted_mem = False
@@ -412,7 +488,7 @@ class CognitiveEngine:
             recalled_event_ids.extend(ids)
             has_untrusted_mem = has_untrusted_mem or untrusted
 
-        # Complete 4-source taint computation
+        # Complete 4-source taint computation (incl. <0.80 window speakers — Review HIGH-1)
         context_tainted, taint_sources = compute_turn_taint(
             recent_turns=recent_before,
             speaker_permission=ident.permission_tier,
@@ -424,6 +500,9 @@ class CognitiveEngine:
         exec_role = self.config.models.current_profile.roles["executive"]
         budget = select_thinking_budget(parsed, exec_role)
         handle_map, goals_block = self.goals.assign_handles(percept.stream_id)
+        pending_conf_block = self.goals.format_pending_confirmations(
+            percept.stream_id, now=percept.timestamp
+        )
         snapshot = self.world_state.format_present_snapshot(
             percept.stream_id, now=percept.timestamp
         )
@@ -436,8 +515,11 @@ class CognitiveEngine:
             )
 
         stream_target = target_stream_override or percept.stream_id
+        all_source_ids = [event_id, *recalled_event_ids]
+
         exec_res = await self._deliberate_with_optional_stream(
             stream_target=stream_target,
+            source_event_ids=all_source_ids,
             present_snapshot=snapshot,
             active_goals_block=goals_block,
             recent_history=history_before,
@@ -447,8 +529,12 @@ class CognitiveEngine:
             thinking_budget=budget,
             context_tainted=context_tainted,
             taint_sources=taint_sources,
+            pending_confirmations_block=pending_conf_block,
             extra_note=extra_note,
         )
+        if exec_res.aborted:
+            return None
+
         await self.store.record_trace(
             trace_id=percept.trace_id,
             event_id=event_id,
@@ -463,12 +549,12 @@ class CognitiveEngine:
                 "input_trimmed": exec_res.input_trimmed,
                 "wall_ms": round(exec_res.wall_ms, 1),
             },
-            capture_policy=sit.capture_policy,
+            capture_policy=effective_capture,
         )
 
         out = exec_res.output
 
-        # Resolve goal_op + freeze untainted PreApprovedActions
+        # Resolve goal_op (with ownership checks — HIGH-2) + freeze untainted PreApprovedActions
         active_goal = await self._apply_goal_ops(
             out=out,
             handle_map=handle_map,
@@ -476,23 +562,72 @@ class CognitiveEngine:
             ident=ident,
             vis_scope=vis_scope,
             source_event_id=event_id,
+            recalled_event_ids=tuple(recalled_event_ids),
             context_tainted=context_tainted,
             default_summary=parsed.topic_summary,
+            ephemeral=is_ephemeral,
         )
 
-        # Register any proposed WatchItems
+        # Register WatchItems ONLY on untainted, verified HOUSEHOLD/OWNER, non-NO_STORE turns (HIGH-2)
         await self._register_watch_proposals(
             out=out,
             active_goal_id=active_goal.goal_id,
             percept=percept,
             ident=ident,
             vis_scope=vis_scope,
+            context_tainted=context_tainted,
+            ephemeral=is_ephemeral,
         )
 
         if isinstance(out, ObserveOnlyOutput):
             return None
 
-        # Bounded 1-step extra memory lookup WITH untrusted wrapping & taint recomputation (Review N1!)
+        # Bounded 1-step deeper thinking escalation (Review M4)
+        if isinstance(out, EscalateThinkOutput):
+            deep_budget = exec_role.thinking_budgets.get("complex", 768)
+            exec_res = await self._deliberate_with_optional_stream(
+                stream_target=stream_target,
+                source_event_ids=all_source_ids,
+                present_snapshot=snapshot,
+                active_goals_block=goals_block,
+                recent_history=history_before,
+                recalled_snippets=tuple(recalled_lines[:8]),
+                speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
+                utterance=percept.content,
+                thinking_budget=deep_budget,
+                context_tainted=context_tainted,
+                taint_sources=taint_sources,
+                pending_confirmations_block=pending_conf_block,
+                extra_note=f"Deeper pass requested ({out.escalation_reason}). Finalize now.",
+            )
+            if exec_res.aborted:
+                return None
+            out = exec_res.output
+            await self.store.record_trace(
+                trace_id=percept.trace_id,
+                event_id=event_id,
+                context_event_ids=[*window_event_ids, *recalled_event_ids],
+                stage="executive_escalated_think",
+                payload={"output": out.model_dump(mode="json"), "wall_ms": round(exec_res.wall_ms, 1)},
+                capture_policy=effective_capture,
+            )
+            active_goal = await self._apply_goal_ops(
+                out=out,
+                handle_map=handle_map,
+                stream_id=percept.stream_id,
+                ident=ident,
+                vis_scope=vis_scope,
+                source_event_id=event_id,
+                recalled_event_ids=tuple(recalled_event_ids),
+                context_tainted=context_tainted,
+                default_summary=parsed.topic_summary,
+                ephemeral=is_ephemeral,
+                existing_goal=active_goal,
+            )
+            if isinstance(out, ObserveOnlyOutput):
+                return None
+
+        # Bounded 1-step extra memory lookup WITH untrusted wrapping & taint recomputation (N1, M4)
         if isinstance(out, RequestMoreMemoryOutput):
             more_hits = await self.store.search_stm_fts(
                 query=out.extra_memory_query,
@@ -504,9 +639,9 @@ class CognitiveEngine:
             )
             recalled_lines.extend(more_lines)
             recalled_event_ids.extend(more_ids)
+            all_source_ids = [event_id, *recalled_event_ids]
             has_untrusted_mem = has_untrusted_mem or more_untrusted
 
-            # CRITICAL (Review N1): Recompute taint BEFORE re-entering Executive AND before any tools!
             context_tainted, taint_sources = compute_turn_taint(
                 recent_turns=recent_before,
                 speaker_permission=ident.permission_tier,
@@ -516,6 +651,7 @@ class CognitiveEngine:
 
             exec_res = await self._deliberate_with_optional_stream(
                 stream_target=stream_target,
+                source_event_ids=all_source_ids,
                 present_snapshot=snapshot,
                 active_goals_block=goals_block,
                 recent_history=history_before,
@@ -525,8 +661,11 @@ class CognitiveEngine:
                 thinking_budget=select_thinking_budget(parsed, exec_role, is_reentry=True),
                 context_tainted=context_tainted,
                 taint_sources=taint_sources,
+                pending_confirmations_block=pending_conf_block,
                 extra_note=extra_note,
             )
+            if exec_res.aborted:
+                return None
             out = exec_res.output
             await self.store.record_trace(
                 trace_id=percept.trace_id,
@@ -540,7 +679,21 @@ class CognitiveEngine:
                     "streamed_chars": exec_res.streamed_chars,
                     "wall_ms": round(exec_res.wall_ms, 1),
                 },
-                capture_policy=sit.capture_policy,
+                capture_policy=effective_capture,
+            )
+            # Review M4: apply Pass-2 goal ops & watch proposals under the RECOMPUTED taint!
+            active_goal = await self._apply_goal_ops(
+                out=out,
+                handle_map=handle_map,
+                stream_id=percept.stream_id,
+                ident=ident,
+                vis_scope=vis_scope,
+                source_event_id=event_id,
+                recalled_event_ids=tuple(recalled_event_ids),
+                context_tainted=context_tainted,
+                default_summary=parsed.topic_summary,
+                ephemeral=is_ephemeral,
+                existing_goal=active_goal,
             )
             await self._register_watch_proposals(
                 out=out,
@@ -548,6 +701,8 @@ class CognitiveEngine:
                 percept=percept,
                 ident=ident,
                 vis_scope=vis_scope,
+                context_tainted=context_tainted,
+                ephemeral=is_ephemeral,
             )
             if isinstance(out, ObserveOnlyOutput):
                 return None
@@ -563,24 +718,48 @@ class CognitiveEngine:
                     speaker_permission=ident.permission_tier,
                     identity_confidence=ident.identity_confidence,
                     context_tainted=context_tainted,
+                    allowed_scopes=allowed_scopes,
                     source_event_id=event_id,
+                    ephemeral=is_ephemeral,
                     now=percept.timestamp,
                 )
                 outcomes.append(outcome)
 
-            # Re-enter Executive strictly with validated ActionRecord receipts
             final_res = await self._deliberate_with_optional_stream(
                 stream_target=stream_target,
+                source_event_ids=all_source_ids,
                 present_snapshot=self.world_state.format_present_snapshot(percept.stream_id),
                 active_goals_block=self.goals.assign_handles(percept.stream_id)[1],
                 recent_history=history_before,
                 recalled_snippets=tuple(recalled_lines[:4]),
                 speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
                 utterance=percept.content,
-                thinking_budget=0,  # Fast receipt-grounded verbalization
+                thinking_budget=0,
                 context_tainted=context_tainted,
                 taint_sources=taint_sources,
                 receipts=tuple(outcomes),
+            )
+            if final_res.aborted:
+                return None
+            # Review M4: record receipt re-entry trace!
+            await self.store.record_trace(
+                trace_id=percept.trace_id,
+                event_id=event_id,
+                context_event_ids=[*window_event_ids, *recalled_event_ids],
+                stage="executive_receipt_reply",
+                payload={
+                    "output": final_res.output.model_dump(mode="json"),
+                    "outcomes": [
+                        {
+                            "tool": o.action.tool_name,
+                            "decision": o.decision.value,
+                            "state": o.action.state.value,
+                        }
+                        for o in outcomes
+                    ],
+                    "wall_ms": round(final_res.wall_ms, 1),
+                },
+                capture_policy=effective_capture,
             )
             reply_text = self._extract_streamable_reply(final_res.output)
             if reply_text is None:
@@ -595,8 +774,9 @@ class CognitiveEngine:
                 target_stream_id=stream_target,
                 text=reply_text,
                 action_ids=tuple(o.action.action_id for o in outcomes),
-                source_event_ids=[event_id],
+                source_event_ids=all_source_ids,
                 visibility_scope=target_vis_override or vis_scope,
+                persist_efference=(not is_ephemeral),
             )
 
         # Tool-free streamable stances (RespondOutput / ClarifyOutput / AckAndWorkOutput / AskConfirm)
@@ -614,8 +794,9 @@ class CognitiveEngine:
                 goal_id=active_goal.goal_id,
                 target_stream_id=stream_target,
                 text=reply_text,
-                source_event_ids=[event_id],
+                source_event_ids=all_source_ids,
                 visibility_scope=target_vis_override or vis_scope,
+                persist_efference=(not is_ephemeral),
             )
         return None
 
@@ -623,10 +804,22 @@ class CognitiveEngine:
     # Internal Helpers & Bus Callbacks
     # ------------------------------------------------------------------
 
+    async def _allowed_scopes_for_stream(self, sit: SituationalState) -> tuple[str, ...]:
+        """Compute audience-filtered scopes, checking roster trust on complete_member_list (HIGH-6)."""
+        all_trusted = False
+        if sit.audience_mode == "complete_member_list" and len(sit.known_audience_ids) > 1:
+            tiers = await self.store.get_person_tiers(sit.known_audience_ids)
+            all_trusted = all(
+                tiers.get(pid) in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+                for pid in sit.known_audience_ids
+            )
+        return allowed_visibility_scopes(sit, all_members_trusted=all_trusted)
+
     async def _deliberate_with_optional_stream(
         self,
         *,
         stream_target: str,
+        source_event_ids: list[str],
         present_snapshot: str,
         active_goals_block: str,
         recent_history: tuple[str, ...],
@@ -637,8 +830,9 @@ class CognitiveEngine:
         context_tainted: bool,
         taint_sources: tuple[str, ...] = (),
         receipts: tuple[ToolExecutionOutcome, ...] = (),
+        pending_confirmations_block: str = "",
         extra_note: str | None = None,
-    ):
+    ) -> ExecutiveCallResult:
         """Run ExecutiveFunction with live SafeReplyStreamer whenever stream sinks are attached."""
         if not self.output.has_stream_sinks:
             return await self.executive.deliberate(
@@ -652,15 +846,17 @@ class CognitiveEngine:
                 context_tainted=context_tainted,
                 taint_sources=taint_sources,
                 receipts=receipts,
+                pending_confirmations_block=pending_confirmations_block,
                 extra_note=extra_note,
             )
 
-        abort_ev = self.output.begin_stream(stream_target)
+        abort_ev = self.output.begin_stream(stream_target, source_event_ids=source_event_ids)
         on_delta: Callable[[str], Awaitable[None]] = (
             lambda delta: self.output.emit_stream_delta(stream_target, delta)
         )
+        was_aborted = False
         try:
-            return await self.executive.deliberate(
+            res = await self.executive.deliberate(
                 present_snapshot=present_snapshot,
                 active_goals_block=active_goals_block,
                 recent_history=recent_history,
@@ -671,12 +867,15 @@ class CognitiveEngine:
                 context_tainted=context_tainted,
                 taint_sources=taint_sources,
                 receipts=receipts,
+                pending_confirmations_block=pending_confirmations_block,
                 extra_note=extra_note,
                 on_reply_delta=on_delta,
                 abort_event=abort_ev,
             )
+            was_aborted = res.aborted
+            return res
         finally:
-            self.output.end_stream(stream_target)
+            await self.output.end_stream(stream_target, aborted=was_aborted)
 
     @staticmethod
     def _format_recalled_hits(
@@ -708,9 +907,23 @@ class CognitiveEngine:
         percept: Percept,
         ident: ResolvedIdentity,
         vis_scope: str,
+        context_tainted: bool,
+        ephemeral: bool,
     ) -> None:
+        """
+        Accept WatchItem proposals ONLY on untainted, non-NO_STORE turns from verified
+        HOUSEHOLD or OWNER speakers (Reviews HIGH-2 & CRITICAL-3).
+        """
+        if (
+            ephemeral
+            or context_tainted
+            or ident.person_id is None
+            or ident.identity_confidence < 0.80
+            or ident.permission_tier not in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+        ):
+            return
         for prop in getattr(out, "memory_proposals", ()):
-            if prop.kind == "watch_item" and ident.person_id is not None:
+            if prop.kind == "watch_item":
                 await self.agenda.add_watch_item(
                     WatchItem(
                         source_goal_id=active_goal_id,
@@ -738,27 +951,35 @@ class CognitiveEngine:
         allowed_scopes: tuple[str, ...],
         vis_scope: str,
         forget_event_id: str,
+        is_ephemeral: bool,
     ) -> OutgoingAction | None:
         """
-        Resolve forget targets using Stage 2 parse + authorization checks (Review N2):
-        - Owners may forget matching messages in the stream (preferring explicit semantic hits).
-        - Non-owners (household/guest) may ONLY forget their own messages.
-        - Never lies 'Forgotten' when nothing authorized matched; describes what was removed
-          without echoing sensitive text back into STM.
+        Resolve forget targets using Stage 2 parse + confidence-checked authorization
+        (Reviews N2, CRITICAL-1, CRITICAL-3, HIGH-4):
+        - Requires identity_confidence >= 0.80 (and >= 0.90 for owner cross-user scope).
+        - Uses AND-mode FTS5 search so unrelated messages sharing one common word are NOT deleted.
+        - Purges matching orphaned efference copies AND RAM-only NO_STORE window entries too.
         """
-        if ident.person_id is None:
+        if ident.person_id is None or ident.identity_confidence < 0.80:
             return await self.output.emit(
                 trace_id=percept.trace_id,
                 goal_id=uuid4(),
                 target_stream_id=percept.stream_id,
-                text="I can't verify who is asking, so I didn't delete any records.",
+                text=(
+                    "I can't verify your identity strongly enough to delete records, so nothing was removed."
+                ),
                 visibility_scope=vis_scope,
+                persist_efference=(not is_ephemeral),
             )
 
-        is_owner = ident.permission_tier == PermissionTier.OWNER
+        is_verified_owner = (
+            ident.permission_tier == PermissionTier.OWNER and ident.identity_confidence >= 0.90
+        )
 
-        def _is_authorized(ev: StoredEvent) -> bool:
-            return is_owner or ev.speaker_person_id == ident.person_id
+        def _is_authorized(speaker_pid: str | None, is_eff: bool) -> bool:
+            if is_verified_owner:
+                return True
+            return (not is_eff) and speaker_pid == ident.person_id
 
         search_queries = [
             q.strip()
@@ -767,29 +988,43 @@ class CognitiveEngine:
         ]
 
         targets: list[StoredEvent] = []
+        ram_evict_ids: set[str] = set()
         unauthorized_hit_seen = False
 
         if search_queries:
             seen_ids: set[str] = {forget_event_id}
+            # 1. AND-mode FTS5 search on persisted STM (prevents 'blue car' deleting 'blue jacket')
             for q in search_queries:
                 hits = await self.store.search_stm_fts(
-                    query=q, allowed_visibility_scopes=allowed_scopes, limit=12
+                    query=q,
+                    allowed_visibility_scopes=allowed_scopes,
+                    limit=25,
+                    require_all_tokens=True,
                 )
                 for h in hits:
-                    if (
-                        h.event_id in seen_ids
-                        or h.stream_id != percept.stream_id
-                        or h.is_efference_copy
-                    ):
+                    if h.event_id in seen_ids or h.stream_id != percept.stream_id:
                         continue
                     seen_ids.add(h.event_id)
-                    if _is_authorized(h):
+                    if _is_authorized(h.speaker_person_id, h.is_efference_copy):
                         targets.append(h)
                     else:
                         unauthorized_hit_seen = True
-            targets = targets[:3]
+
+            # 2. Also scan RAM window turns (for CapturePolicy.NO_STORE ephemeral turns — CRITICAL-3)
+            for t in self.world_state.get_recent_turns(percept.stream_id, limit=20):
+                if t.event_id in seen_ids:
+                    continue
+                low = t.content.lower()
+                if any(
+                    all(tok in low for tok in q.lower().split() if len(tok) > 1)
+                    for q in search_queries
+                ):
+                    if _is_authorized(t.speaker_person_id, t.is_efference_copy):
+                        ram_evict_ids.add(t.event_id)
+                    else:
+                        unauthorized_hit_seen = True
         else:
-            # Bare "forget that" / "forget what I just said": resolve by speaker authorization!
+            # Bare "forget that" / "forget what I just said"
             recent = await self.store.recent_stm_events(
                 stream_id=percept.stream_id,
                 allowed_visibility_scopes=allowed_scopes,
@@ -798,8 +1033,7 @@ class CognitiveEngine:
             human_recent = [
                 e for e in reversed(recent) if e.event_id != forget_event_id and not e.is_efference_copy
             ]
-            if is_owner:
-                # Prefer owner's own recent turn within last 3 human turns, else most recent turn
+            if is_verified_owner:
                 own_recent = [e for e in human_recent[:3] if e.speaker_person_id == ident.person_id]
                 if own_recent:
                     targets = [own_recent[0]]
@@ -812,7 +1046,23 @@ class CognitiveEngine:
                 elif human_recent:
                     unauthorized_hit_seen = True
 
-        if not targets:
+            # Fallback to RAM window if NO_STORE stream had zero SQLite rows (CRITICAL-3)
+            if not targets:
+                ram_recent = [
+                    t
+                    for t in reversed(self.world_state.get_recent_turns(percept.stream_id, limit=12))
+                    if t.event_id != forget_event_id and not t.is_efference_copy
+                ]
+                if is_verified_owner and ram_recent:
+                    ram_evict_ids.add(ram_recent[0].event_id)
+                else:
+                    own_ram = [t for t in ram_recent if t.speaker_person_id == ident.person_id]
+                    if own_ram:
+                        ram_evict_ids.add(own_ram[0].event_id)
+                    elif ram_recent:
+                        unauthorized_hit_seen = True
+
+        if not targets and not ram_evict_ids:
             if unauthorized_hit_seen:
                 msg = (
                     "You can only forget your own messages, so I didn't remove anyone else's records."
@@ -825,26 +1075,34 @@ class CognitiveEngine:
                 target_stream_id=percept.stream_id,
                 text=msg,
                 visibility_scope=vis_scope,
+                persist_efference=(not is_ephemeral),
             )
 
-        purge_ids = [t.event_id for t in targets] + [forget_event_id]
+        purge_ids = [t.event_id for t in targets] + ([forget_event_id] if not is_ephemeral else [])
         report = await self.privacy.purge_events(purge_ids, now=percept.timestamp)
+        ram_evict_ids.add(forget_event_id)
+        self._evict_ram_ids(ram_evict_ids)
 
-        # Describe what was removed using speaker + timestamp (NEVER quoting the forgotten secret!)
         desc_parts = [
             f"{t.speaker_person_id or 'unknown'} ({t.event_timestamp[:19]}Z)" for t in targets
         ]
+        if ram_evict_ids - {forget_event_id} - {t.event_id for t in targets}:
+            desc_parts.append("ephemeral RAM turn(s)")
         summary = ", ".join(desc_parts)
+        total_msgs = len(targets) + len(
+            ram_evict_ids - {forget_event_id} - {t.event_id for t in targets}
+        )
         return await self.output.emit(
             trace_id=percept.trace_id,
             goal_id=uuid4(),
             target_stream_id=percept.stream_id,
             text=(
-                f"Forgotten {len(targets)} message(s) [{summary}]: removed {report.stm_purged} "
+                f"Forgotten {total_msgs} message(s) [{summary}]: removed {report.stm_purged} "
                 f"event(s), {report.fts_deleted} search entries, {report.reminders_purged} "
                 f"reminder(s), and {report.traces_purged} trace rows."
             ),
             visibility_scope=vis_scope,
+            persist_efference=(not is_ephemeral),
         )
 
     async def _on_percept(self, percept: Percept) -> None:
@@ -860,20 +1118,29 @@ class CognitiveEngine:
         if event.cause == "timer_fired" and event.stream_id is not None:
             text = event.payload.get("text", "Timer complete!")
             owner = event.payload.get("owner_person_id", "")
-            # Review N3: preserve the creating goal's visibility_scope (never hard-code household!)
-            vis_scope = event.payload.get("visibility_scope") or (
-                f"private:{owner}" if (event.stream_id.startswith("dm:") and owner) else "household"
+            vis_scope = str(
+                event.payload.get("visibility_scope")
+                or (f"private:{owner}" if (event.stream_id.startswith("dm:") and owner) else "household")
             )
+            # Review M2: never emit a private:<owner> reminder publicly into a shared room!
+            target_stream = event.stream_id
+            if vis_scope.startswith("private:"):
+                sit = self.world_state.get_situation(target_stream)
+                if sit.audience_mode != "private_dm" and owner:
+                    target_stream = f"dm:{owner}"
+
             src_id = event.payload.get("source_event_id")
             src_ids = [str(src_id)] if src_id else []
+            persist_eff = not bool(event.payload.get("ephemeral", False))
             prefix = f"{owner.title()}, reminder: " if owner else "Reminder: "
             await self.output.emit(
                 trace_id=uuid4(),
                 goal_id=event.goal_id or uuid4(),
-                target_stream_id=event.stream_id,
+                target_stream_id=target_stream,
                 text=f"{prefix}{text}",
                 source_event_ids=src_ids,
-                visibility_scope=str(vis_scope),
+                visibility_scope=vis_scope,
+                persist_efference=persist_eff,
             )
 
     async def _handle_cancel_shortcut(
@@ -884,6 +1151,7 @@ class CognitiveEngine:
         goal_ids: tuple[UUID, ...],
         vis_scope: str,
         source_event_id: str,
+        persist_efference: bool = True,
     ) -> OutgoingAction | None:
         cancelled = await self.goals.cancel_goals(goal_ids, now=percept.timestamp)
         notes: list[str] = []
@@ -911,6 +1179,7 @@ class CognitiveEngine:
             text=msg,
             source_event_ids=[source_event_id],
             visibility_scope=vis_scope,
+            persist_efference=persist_efference,
         )
 
     async def _handle_confirmation_shortcut(
@@ -920,12 +1189,16 @@ class CognitiveEngine:
         ident: ResolvedIdentity,
         confirmation_id: UUID,
         vis_scope: str,
+        allowed_scopes: tuple[str, ...],
         source_event_id: str,
+        persist_efference: bool = True,
     ) -> OutgoingAction | None:
         outcome = await self.mcp.execute_approved_confirmation(
             confirmation_id,
             approver_person_id=ident.person_id,
             approver_is_owner=(ident.permission_tier == PermissionTier.OWNER),
+            approver_confidence=ident.identity_confidence,
+            allowed_scopes=allowed_scopes,
             now=percept.timestamp,
         )
         if outcome is None:
@@ -933,9 +1206,10 @@ class CognitiveEngine:
                 trace_id=percept.trace_id,
                 goal_id=uuid4(),
                 target_stream_id=percept.stream_id,
-                text="That confirmation is no longer valid or you aren't listed as an approver.",
+                text="That confirmation is no longer valid or you aren't verified as an approver.",
                 source_event_ids=[source_event_id],
                 visibility_scope=vis_scope,
+                persist_efference=persist_efference,
             )
         if outcome.action.state == ActionState.SUCCEEDED:
             text = f"Confirmed and completed: {outcome.action.tool_name} ({outcome.action.receipt_summary})."
@@ -957,6 +1231,7 @@ class CognitiveEngine:
             action_ids=(outcome.action.action_id,),
             source_event_ids=[source_event_id],
             visibility_scope=vis_scope,
+            persist_efference=persist_efference,
         )
 
     async def _apply_goal_ops(
@@ -968,20 +1243,45 @@ class CognitiveEngine:
         ident: ResolvedIdentity,
         vis_scope: str,
         source_event_id: str,
+        recalled_event_ids: tuple[str, ...],
         context_tainted: bool,
         default_summary: str,
-    ) -> object:
+        ephemeral: bool,
+        existing_goal: GoalRecord | None = None,
+    ) -> GoalRecord:
+        """
+        Apply Executive goal operations with strict speaker ownership & confidence checks
+        (Reviews HIGH-2, CRITICAL-3, M6).
+        """
+        is_verified_owner = (
+            ident.permission_tier == PermissionTier.OWNER and ident.identity_confidence >= 0.90
+        )
+        # 1. Only cancel goals the speaker is authorized to cancel (HIGH-2)
         cancel_handles = getattr(out, "cancel_goal_handles", ())
-        if cancel_handles:
-            ids = tuple(handle_map[h] for h in cancel_handles if h in handle_map)
-            if ids:
-                await self.goals.cancel_goals(ids)
+        if cancel_handles and ident.identity_confidence >= 0.80:
+            allowed_cancel_ids: list[UUID] = []
+            for h in cancel_handles:
+                gid = handle_map.get(h)
+                if gid is None:
+                    continue
+                g = self.goals.get_goal(gid)
+                if g is not None and (is_verified_owner or g.owner_person_id == ident.person_id):
+                    allowed_cancel_ids.append(gid)
+            if allowed_cancel_ids:
+                await self.goals.cancel_goals(tuple(allowed_cancel_ids))
 
+        # 2. Only continue a goal owned by THIS speaker (prevents PreApprovedAction theft — HIGH-2)
         goal_op = getattr(out, "goal_op", "none")
         target_handle = getattr(out, "target_goal_handle", None)
-        goal = None
+        goal: GoalRecord | None = existing_goal
         if goal_op == "continue" and target_handle in handle_map:
-            goal = self.goals.get_goal(handle_map[target_handle])
+            candidate = self.goals.get_goal(handle_map[target_handle])
+            if (
+                candidate is not None
+                and ident.person_id is not None
+                and candidate.owner_person_id == ident.person_id
+            ):
+                goal = candidate
 
         if goal is None:
             summary = getattr(out, "goal_summary", None) or default_summary or "Interaction"
@@ -991,8 +1291,11 @@ class CognitiveEngine:
                 visibility_scope=vis_scope,
                 summary=summary,
                 source_event_id=source_event_id,
+                extra_parent_event_ids=recalled_event_ids,
+                ephemeral=ephemeral,
             )
 
+        # 3. Freeze PreApprovedActions ONLY when untainted, passing reminder_owner_lookup (M6)
         proposed_pre = getattr(out, "proposed_preapproved_actions", ())
         if proposed_pre:
             updated = await self.goals.freeze_preapproved_actions(
@@ -1003,6 +1306,7 @@ class CognitiveEngine:
                 identity_confidence=ident.identity_confidence,
                 context_tainted=context_tainted,
                 policy=self.policy,
+                reminder_owner_lookup=self.personal_mcp.get_reminder_owner,
             )
             if updated is not None:
                 goal = updated

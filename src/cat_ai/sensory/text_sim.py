@@ -39,17 +39,34 @@ async def run_cli_simulator(
     current_stream = "room:living_room"
 
     stream_open: dict[str, bool] = {}
+    stream_buf: dict[str, list[str]] = {}
 
     async def _print_delta(stream_id: str, delta: str) -> None:
         if not stream_open.get(stream_id):
             console.print(f"[bold magenta]cat-ai -> {stream_id}[/bold magenta]: ", end="")
             stream_open[stream_id] = True
+            stream_buf[stream_id] = []
+        stream_buf.setdefault(stream_id, []).append(delta)
         console.print(delta, end="", highlight=False)
+
+    async def _on_stream_end(stream_id: str, aborted: bool) -> None:
+        if aborted and stream_open.pop(stream_id, False):
+            stream_buf.pop(stream_id, None)
+            console.print(" [yellow][stopped][/yellow]")
 
     async def _print_output(action: OutgoingAction) -> None:
         if stream_open.pop(action.target_stream_id, False):
-            console.print("")  # Finish streamed line without double-printing
+            streamed_text = "".join(stream_buf.pop(action.target_stream_id, []))
+            console.print("")  # Finish streamed line
+            # Review HIGH-3: if post-stream verification replaced the text (e.g. ungrounded claim),
+            # print the correction visibly instead of swallowing it!
+            if action.text and action.text != streamed_text:
+                console.print(
+                    f"[bold yellow]cat-ai correction -> {action.target_stream_id}[/bold yellow]: "
+                    f"{action.text}"
+                )
         else:
+            stream_buf.pop(action.target_stream_id, None)
             tag = f"[bold magenta]cat-ai -> {action.target_stream_id}[/bold magenta]"
             if action.text:
                 console.print(f"{tag}: {action.text}")
@@ -57,7 +74,7 @@ async def run_cli_simulator(
             console.print(action.verbatim_block)
 
     async with CognitiveEngine(db_path=db_path, config_dir=config_dir) as engine:
-        engine.register_stream_sink(_print_delta)
+        engine.register_stream_sink(_print_delta, on_end=_on_stream_end)
         engine.register_output_sink(_print_output)
         engine.configure_stream(current_stream, audience_mode="partial_unknown")
         engine.configure_stream(

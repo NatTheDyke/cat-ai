@@ -49,6 +49,10 @@ class PrivacyManager:
     def any_parent_fenced(self, parent_ids: list[str]) -> bool:
         return any(pid in self._purge_fence for pid in parent_ids)
 
+    def add_to_purge_fence(self, record_ids: set[str] | list[str]) -> None:
+        """Record RAM-only / ephemeral evicted IDs in the Purge Fence as well (CRITICAL-3)."""
+        self._purge_fence.update(record_ids)
+
     async def purge_events(
         self,
         event_ids: list[str],
@@ -100,164 +104,176 @@ class PrivacyManager:
             cur = await conn.execute(sql_template.format(ph=ph), [*extra_params, *ids])
             return cur.rowcount
 
-        stm_purged = await _wipe(
-            """
-            UPDATE short_term_events
-            SET raw_content = '', parsed_json = NULL, trainable = 0, tombstoned_at = ?
-            WHERE event_id IN ({ph}) AND tombstoned_at IS NULL
-            """,
-            stm_ids,
-            [now_iso],
-        )
-        fts_deleted = await _wipe(
-            "DELETE FROM short_term_events_fts WHERE event_id IN ({ph})",
-            stm_ids,
-            [],
-        )
-        goals_purged = await _wipe(
-            """
-            UPDATE goals
-            SET summary = '', preapproved_actions_json = '[]', status = 'cancelled',
-                tombstoned_at = ?, updated_at = ?
-            WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
-            """,
-            goal_ids,
-            [now_iso, now_iso],
-        )
-        actions_purged = await _wipe(
-            """
-            UPDATE action_records
-            SET arguments_json = '{{}}', receipt_summary = NULL, tombstoned_at = ?, updated_at = ?
-            WHERE action_id IN ({ph}) AND tombstoned_at IS NULL
-            """,
-            action_ids,
-            [now_iso, now_iso],
-        )
-        # Also delete pending confirmations linked by goal_id or explicit confirmation_id
-        confs_del = await _wipe(
-            "DELETE FROM pending_confirmations WHERE confirmation_id IN ({ph})",
-            conf_ids,
-            [],
-        )
-        if goal_ids:
-            confs_del += await _wipe(
-                "DELETE FROM pending_confirmations WHERE goal_id IN ({ph})",
-                goal_ids,
+        async with self._store.write_lock:
+            stm_purged = await _wipe(
+                """
+                UPDATE short_term_events
+                SET raw_content = '', parsed_json = NULL, trainable = 0, tombstoned_at = ?
+                WHERE event_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                stm_ids,
+                [now_iso],
+            )
+            fts_deleted = await _wipe(
+                "DELETE FROM short_term_events_fts WHERE event_id IN ({ph})",
+                stm_ids,
                 [],
             )
-        watch_purged = 0
-        if watch_ids:
-            watch_purged += await _wipe(
+            goals_purged = await _wipe(
                 """
-                UPDATE watch_items
-                SET description = '', match_hints_json = '[]', tombstoned_at = ?
-                WHERE watch_id IN ({ph}) AND tombstoned_at IS NULL
-                """,
-                watch_ids,
-                [now_iso],
-            )
-        if stm_ids:
-            watch_purged += await _wipe(
-                """
-                UPDATE watch_items
-                SET description = '', match_hints_json = '[]', tombstoned_at = ?
-                WHERE source_event_id IN ({ph}) AND tombstoned_at IS NULL
-                """,
-                stm_ids,
-                [now_iso],
-            )
-        reminders_purged = 0
-        if reminder_ids:
-            reminders_purged += await _wipe(
-                """
-                UPDATE reminders
-                SET text = '', status = 'deleted', tombstoned_at = ?
-                WHERE reminder_id IN ({ph}) AND tombstoned_at IS NULL
-                """,
-                reminder_ids,
-                [now_iso],
-            )
-        if stm_ids:
-            reminders_purged += await _wipe(
-                """
-                UPDATE reminders
-                SET text = '', status = 'deleted', tombstoned_at = ?
-                WHERE source_event_id IN ({ph}) AND tombstoned_at IS NULL
-                """,
-                stm_ids,
-                [now_iso],
-            )
-        if goal_ids:
-            reminders_purged += await _wipe(
-                """
-                UPDATE reminders
-                SET text = '', status = 'deleted', tombstoned_at = ?
+                UPDATE goals
+                SET summary = '', preapproved_actions_json = '[]', status = 'cancelled',
+                    tombstoned_at = ?, updated_at = ?
                 WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
                 """,
                 goal_ids,
-                [now_iso],
+                [now_iso, now_iso],
             )
-
-        beliefs_purged = await _wipe(
-            """
-            UPDATE belief_assertions
-            SET object_value = '', assertion_status = 'retracted',
-                invalidated_at = ?, tombstoned_at = ?
-            WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL
-            """,
-            belief_ids,
-            [now_iso, now_iso],
-        )
-        episodes_purged = await _wipe(
-            """
-            UPDATE ltm_episodes
-            SET summary_text = '', tombstoned_at = ?
-            WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL
-            """,
-            episode_ids,
-            [now_iso],
-        )
-
-        traces_purged = 0
-        if stm_ids:
-            ph = ",".join("?" for _ in stm_ids)
-            cur = await conn.execute(
-                f"""
-                UPDATE cognitive_traces
-                SET payload_json = '{{}}', trainable = 0, tombstoned_at = ?
-                WHERE tombstoned_at IS NULL
-                  AND (
-                    event_id IN ({ph})
-                    OR trace_row_id IN (
-                        SELECT trace_row_id FROM trace_context_events
-                        WHERE context_event_id IN ({ph})
-                    )
-                  )
-                """,
-                [now_iso, *stm_ids, *stm_ids],
-            )
-            traces_purged += cur.rowcount
-            await conn.execute(
-                f"DELETE FROM trace_context_events WHERE context_event_id IN ({ph})",
-                list(stm_ids),
-            )
-        if trace_row_ids:
-            traces_purged += await _wipe(
+            actions_purged = await _wipe(
                 """
-                UPDATE cognitive_traces
-                SET payload_json = '{{}}', trainable = 0, tombstoned_at = ?
-                WHERE trace_row_id IN ({ph}) AND tombstoned_at IS NULL
+                UPDATE action_records
+                SET arguments_json = '{{}}', receipt_summary = NULL, tombstoned_at = ?, updated_at = ?
+                WHERE action_id IN ({ph}) AND tombstoned_at IS NULL
                 """,
-                trace_row_ids,
+                action_ids,
+                [now_iso, now_iso],
+            )
+            # Also delete pending confirmations linked by goal_id or explicit confirmation_id
+            confs_del = await _wipe(
+                "DELETE FROM pending_confirmations WHERE confirmation_id IN ({ph})",
+                conf_ids,
+                [],
+            )
+            if goal_ids:
+                confs_del += await _wipe(
+                    "DELETE FROM pending_confirmations WHERE goal_id IN ({ph})",
+                    goal_ids,
+                    [],
+                )
+            watch_purged = 0
+            if watch_ids:
+                watch_purged += await _wipe(
+                    """
+                    UPDATE watch_items
+                    SET description = '', match_hints_json = '[]', tombstoned_at = ?
+                    WHERE watch_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    watch_ids,
+                    [now_iso],
+                )
+            if stm_ids:
+                watch_purged += await _wipe(
+                    """
+                    UPDATE watch_items
+                    SET description = '', match_hints_json = '[]', tombstoned_at = ?
+                    WHERE source_event_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    stm_ids,
+                    [now_iso],
+                )
+            if goal_ids:
+                # Review HIGH-4: also purge watch_items linked solely via source_goal_id!
+                watch_purged += await _wipe(
+                    """
+                    UPDATE watch_items
+                    SET description = '', match_hints_json = '[]', tombstoned_at = ?
+                    WHERE source_goal_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    goal_ids,
+                    [now_iso],
+                )
+            reminders_purged = 0
+            if reminder_ids:
+                reminders_purged += await _wipe(
+                    """
+                    UPDATE reminders
+                    SET text = '', status = 'deleted', tombstoned_at = ?
+                    WHERE reminder_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    reminder_ids,
+                    [now_iso],
+                )
+            if stm_ids:
+                reminders_purged += await _wipe(
+                    """
+                    UPDATE reminders
+                    SET text = '', status = 'deleted', tombstoned_at = ?
+                    WHERE source_event_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    stm_ids,
+                    [now_iso],
+                )
+            if goal_ids:
+                reminders_purged += await _wipe(
+                    """
+                    UPDATE reminders
+                    SET text = '', status = 'deleted', tombstoned_at = ?
+                    WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    goal_ids,
+                    [now_iso],
+                )
+
+            beliefs_purged = await _wipe(
+                """
+                UPDATE belief_assertions
+                SET object_value = '', assertion_status = 'retracted',
+                    invalidated_at = ?, tombstoned_at = ?
+                WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                belief_ids,
+                [now_iso, now_iso],
+            )
+            episodes_purged = await _wipe(
+                """
+                UPDATE ltm_episodes
+                SET summary_text = '', tombstoned_at = ?
+                WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                episode_ids,
                 [now_iso],
             )
 
-        await conn.commit()
-        ckpt = await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        ckpt_row = await ckpt.fetchone()
-        wal_truncated = bool(
-            ckpt_row is not None and ckpt_row[0] == 0 and ckpt_row[2] >= ckpt_row[1]
-        )
+            traces_purged = 0
+            if stm_ids:
+                ph = ",".join("?" for _ in stm_ids)
+                cur = await conn.execute(
+                    f"""
+                    UPDATE cognitive_traces
+                    SET payload_json = '{{}}', trainable = 0, tombstoned_at = ?
+                    WHERE tombstoned_at IS NULL
+                      AND (
+                        event_id IN ({ph})
+                        OR trace_row_id IN (
+                            SELECT trace_row_id FROM trace_context_events
+                            WHERE context_event_id IN ({ph})
+                        )
+                      )
+                    """,
+                    [now_iso, *stm_ids, *stm_ids],
+                )
+                traces_purged += cur.rowcount
+                await conn.execute(
+                    f"DELETE FROM trace_context_events WHERE context_event_id IN ({ph})",
+                    list(stm_ids),
+                )
+            if trace_row_ids:
+                traces_purged += await _wipe(
+                    """
+                    UPDATE cognitive_traces
+                    SET payload_json = '{{}}', trainable = 0, tombstoned_at = ?
+                    WHERE trace_row_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    trace_row_ids,
+                    [now_iso],
+                )
+
+            await conn.commit()
+            ckpt = await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            ckpt_row = await ckpt.fetchone()
+            wal_truncated = bool(
+                ckpt_row is not None and ckpt_row[0] == 0 and ckpt_row[2] >= ckpt_row[1]
+            )
 
         if self._on_ram_evict is not None:
             self._on_ram_evict(all_purged)

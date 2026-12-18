@@ -157,11 +157,11 @@ async def test_cascading_purge_across_all_derived_tables_and_purge_fence(tmp_pat
         assert report.goals_purged == 1
         assert report.actions_purged == 1
         assert report.confirmations_deleted == 1
-        assert report.watch_items_purged == 1
+        assert report.watch_items_purged == 2  # BOTH goal-linked AND event-linked watch items purged!
         assert report.traces_purged == 2  # BOTH direct trace AND downstream window trace purged!
         assert report.wal_truncated is True
 
-        # Zero FTS5 hits, zero active traces, zero RAM turns, zero pending confirmations
+        # Zero FTS5 hits, zero active traces, zero RAM turns, zero pending confirmations, zero watch items
         hits_after = await store.search_stm_fts(
             query="giraffe", allowed_visibility_scopes=("private:alice",)
         )
@@ -169,6 +169,7 @@ async def test_cascading_purge_across_all_derived_tables_and_purge_fence(tmp_pat
         assert await store.list_traces_by_trace_id(trace_id) == []
         assert ws.get_recent_turns("dm:alice") == ()
         assert goals.pending_confirmations_for_stream("dm:alice") == ()
+        assert agenda.active_agenda().items == ()
 
         # 4. Purge Fence blocks late output referencing the forgotten source event
         blocked_emit = await output.emit(

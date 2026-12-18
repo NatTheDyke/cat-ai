@@ -49,6 +49,13 @@ class AttentionAgendaManager:
                 child_id=str(item.watch_id),
                 child_kind="watch_item",
             )
+        if item.source_goal_id is not None:
+            await self._store.add_derivation_edge(
+                parent_id=str(item.source_goal_id),
+                parent_kind="goal",
+                child_id=str(item.watch_id),
+                child_kind="watch_item",
+            )
         return item
 
     async def mark_fired(self, watch_id: UUID, *, now: datetime | None = None) -> WatchItem | None:
@@ -84,6 +91,7 @@ class AttentionAgendaManager:
             for wid, w in self._items.items()
             if str(wid) in purged_ids
             or (w.source_event_id is not None and str(w.source_event_id) in purged_ids)
+            or (w.source_goal_id is not None and str(w.source_goal_id) in purged_ids)
         ]
         for wid in to_remove:
             self._items.pop(wid, None)

@@ -92,8 +92,16 @@ class SafeReplyStreamer:
             if self._unicode_buf is not None:
                 self._unicode_buf += ch
                 if len(self._unicode_buf) == 4:
-                    code = int(self._unicode_buf, 16)
+                    raw_hex = self._unicode_buf
                     self._unicode_buf = None
+                    try:
+                        code = int(raw_hex, 16)
+                    except ValueError:
+                        if self._pending_high_surrogate is not None:
+                            out.append("\ufffd")
+                            self._pending_high_surrogate = None
+                        out.append("\ufffd")
+                        continue
                     if self._pending_high_surrogate is not None:
                         if 0xDC00 <= code <= 0xDFFF:
                             cp = (

@@ -12,6 +12,7 @@ Sub-millisecond routing with strict multi-party safety invariants:
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -87,6 +88,9 @@ def evaluate_pre_gate(
     output_active_in_stream: bool,
     config: SalienceConfig,
     now: datetime | None = None,
+    identity_confidence: float = 1.0,
+    confirm_confidence_for_tool: Callable[[str], float] | None = None,
+    min_cancel_confidence: float = 0.80,
 ) -> PreGateOutcome:
     """Evaluate Stage 0 deterministic rules without invoking any LLM."""
     ts = now or percept.timestamp
@@ -116,6 +120,8 @@ def evaluate_pre_gate(
     # Multi-party safety invariant: shortcuts NEVER trigger unless addressed to AI.
     if addressed_to_ai:
         # 1. Exact-phrase confirmation check against unexpired PendingConfirmations in THIS stream
+        # Review CRITICAL-1: enforce tool risk-tier identity_confidence floor so display-name spoofs
+        # NEVER bypass confirmation checks!
         if pending_confirmations_in_stream and speaker_person_id is not None:
             allowlist = frozenset(p.lower() for p in config.stage0_shortcuts.confirmation_allowlist)
             if stripped in allowlist:
@@ -125,6 +131,12 @@ def evaluate_pre_gate(
                     if c.stream_id == percept.stream_id
                     and c.expires_at >= ts
                     and speaker_person_id in c.required_approver_ids
+                    and identity_confidence
+                    >= (
+                        confirm_confidence_for_tool(c.tool_name)
+                        if confirm_confidence_for_tool is not None
+                        else 0.75
+                    )
                 ]
                 if valid_confs:
                     latest_conf = max(valid_confs, key=lambda c: c.created_at)
@@ -135,14 +147,14 @@ def evaluate_pre_gate(
                         matched_confirmation_id=latest_conf.confirmation_id,
                     )
 
-        # 2. Goal-cancel check (requires active goal in THIS stream)
+        # 2. Goal-cancel check (requires active goal in THIS stream + verified identity_confidence)
         stream_active_goals = [
             g
             for g in active_goals_in_stream
             if g.stream_id == percept.stream_id
             and g.status in ("active", "awaiting_worker", "awaiting_confirmation")
         ]
-        if stream_active_goals:
+        if stream_active_goals and identity_confidence >= min_cancel_confidence:
             plural_phrases = frozenset(
                 p.lower() for p in config.stage0_shortcuts.plural_cancel_phrases
             )
@@ -150,7 +162,8 @@ def evaluate_pre_gate(
                 p.lower() for p in config.stage0_shortcuts.singular_cancel_phrases
             )
             if stripped in plural_phrases:
-                if speaker_is_owner:
+                # Owner cross-user cancel_all requires >= 0.90 identity confidence (CRITICAL-1)
+                if speaker_is_owner and identity_confidence >= 0.90:
                     targets = tuple(g.goal_id for g in stream_active_goals)
                     scope: Literal["most_recent_owned", "all_owned", "all_stream"] = "all_stream"
                 else:

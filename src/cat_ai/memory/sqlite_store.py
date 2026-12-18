@@ -10,6 +10,7 @@ executes atomically inside a single transaction.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from collections import deque
@@ -299,6 +300,12 @@ class SqliteCognitiveStore:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+
+    @property
+    def write_lock(self) -> asyncio.Lock:
+        """Serializes multi-statement SQLite transactions across concurrent async tasks (M1)."""
+        return self._write_lock
 
     async def open(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -350,20 +357,21 @@ class SqliteCognitiveStore:
         now: datetime | None = None,
     ) -> PersonRecord:
         ts = to_utc_iso(now or utc_now())
-        await self.conn.execute(
-            """
-            INSERT INTO persons (
-                person_id, display_name, permission_tier, notes, first_seen_at, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(person_id) DO UPDATE SET
-                display_name = excluded.display_name,
-                permission_tier = excluded.permission_tier,
-                notes = excluded.notes,
-                last_seen_at = excluded.last_seen_at
-            """,
-            (person_id, display_name, permission_tier.value, notes, ts, ts),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO persons (
+                    person_id, display_name, permission_tier, notes, first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(person_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    permission_tier = excluded.permission_tier,
+                    notes = excluded.notes,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (person_id, display_name, permission_tier.value, notes, ts, ts),
+            )
+            await self.conn.commit()
         return PersonRecord(person_id, display_name, permission_tier, notes, ts, ts)
 
     async def upsert_identity(
@@ -376,18 +384,19 @@ class SqliteCognitiveStore:
         confidence: float = 1.0,
     ) -> str:
         ident_id = f"{person_id}:{channel}:{external_id or alias or uuid4().hex[:8]}"
-        await self.conn.execute(
-            """
-            INSERT INTO person_identities (
-                identity_id, person_id, channel, external_id, alias, confidence
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(identity_id) DO UPDATE SET
-                alias = COALESCE(excluded.alias, person_identities.alias),
-                confidence = excluded.confidence
-            """,
-            (ident_id, person_id, channel, external_id, alias, confidence),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO person_identities (
+                    identity_id, person_id, channel, external_id, alias, confidence
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(identity_id) DO UPDATE SET
+                    alias = COALESCE(excluded.alias, person_identities.alias),
+                    confidence = excluded.confidence
+                """,
+                (ident_id, person_id, channel, external_id, alias, confidence),
+            )
+            await self.conn.commit()
         return ident_id
 
     async def get_person(self, person_id: str) -> PersonRecord | None:
@@ -462,6 +471,17 @@ class SqliteCognitiveStore:
         rows = await cur.fetchall()
         return tuple(r[0] for r in rows)
 
+    async def get_person_tiers(self, person_ids: tuple[str, ...]) -> dict[str, PermissionTier]:
+        """Lookup static permission tiers for a roster of person_ids (HIGH-6)."""
+        if not person_ids:
+            return {}
+        ph = ",".join("?" for _ in person_ids)
+        cur = await self.conn.execute(
+            f"SELECT person_id, permission_tier FROM persons WHERE person_id IN ({ph})",
+            list(person_ids),
+        )
+        return {r[0]: PermissionTier(r[1]) for r in await cur.fetchall()}
+
     # ------------------------------------------------------------------
     # Raw Short-Term Events + FTS5 + Derivation Lineage
     # ------------------------------------------------------------------
@@ -488,53 +508,55 @@ class SqliteCognitiveStore:
             return False
         ts = to_utc_iso(event_timestamp)
         exp = to_utc_iso(retention_expires_at) if retention_expires_at is not None else None
-        await self.conn.execute(
-            """
-            INSERT INTO short_term_events (
-                event_id, trace_id, goal_id, stream_id, visibility_scope,
-                speaker_person_id, raw_content, parsed_json, provenance,
-                is_efference_copy, trainable, event_timestamp, retention_expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event_id,
-                trace_id,
-                goal_id,
-                stream_id,
-                visibility_scope,
-                speaker_person_id,
-                raw_content,
-                json.dumps(parsed_json, default=str) if parsed_json is not None else None,
-                provenance,
-                1 if is_efference_copy else 0,
-                1 if trainable else 0,
-                ts,
-                exp,
-            ),
-        )
-        await self.conn.execute(
-            """
-            INSERT INTO short_term_events_fts (event_id, stream_id, visibility_scope, raw_content)
-            VALUES (?, ?, ?, ?)
-            """,
-            (event_id, stream_id, visibility_scope, raw_content),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO short_term_events (
+                    event_id, trace_id, goal_id, stream_id, visibility_scope,
+                    speaker_person_id, raw_content, parsed_json, provenance,
+                    is_efference_copy, trainable, event_timestamp, retention_expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    trace_id,
+                    goal_id,
+                    stream_id,
+                    visibility_scope,
+                    speaker_person_id,
+                    raw_content,
+                    json.dumps(parsed_json, default=str) if parsed_json is not None else None,
+                    provenance,
+                    1 if is_efference_copy else 0,
+                    1 if trainable else 0,
+                    ts,
+                    exp,
+                ),
+            )
+            await self.conn.execute(
+                """
+                INSERT INTO short_term_events_fts (event_id, stream_id, visibility_scope, raw_content)
+                VALUES (?, ?, ?, ?)
+                """,
+                (event_id, stream_id, visibility_scope, raw_content),
+            )
+            await self.conn.commit()
         return True
 
     async def update_short_term_event_parsed(
         self, event_id: str, parsed_json: dict[str, Any]
     ) -> None:
         """Persist Stage 2 FullParseLLMOutput onto an existing non-tombstoned STM row (Review S3)."""
-        await self.conn.execute(
-            """
-            UPDATE short_term_events
-            SET parsed_json = ?
-            WHERE event_id = ? AND tombstoned_at IS NULL
-            """,
-            (json.dumps(parsed_json, default=str), event_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE short_term_events
+                SET parsed_json = ?
+                WHERE event_id = ? AND tombstoned_at IS NULL
+                """,
+                (json.dumps(parsed_json, default=str), event_id),
+            )
+            await self.conn.commit()
 
     async def search_stm_fts(
         self,
@@ -542,6 +564,7 @@ class SqliteCognitiveStore:
         query: str,
         allowed_visibility_scopes: tuple[str, ...],
         limit: int = 8,
+        require_all_tokens: bool = False,
     ) -> list[StoredEvent]:
         if not query.strip() or not allowed_visibility_scopes:
             return []
@@ -553,7 +576,8 @@ class SqliteCognitiveStore:
         safe_tokens = [f'"{t}"' for t in tokens if t]
         if not safe_tokens:
             return []
-        fts_query = " OR ".join(safe_tokens)
+        joiner = " AND " if require_all_tokens else " OR "
+        fts_query = joiner.join(safe_tokens)
         placeholders = ",".join("?" for _ in allowed_visibility_scopes)
         cur = await self.conn.execute(
             f"""
@@ -638,15 +662,16 @@ class SqliteCognitiveStore:
         now: datetime | None = None,
     ) -> None:
         ts = to_utc_iso(now or utc_now())
-        await self.conn.execute(
-            """
-            INSERT OR IGNORE INTO derivation_edges (
-                parent_id, parent_kind, child_id, child_kind, created_at
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (parent_id, parent_kind, child_id, child_kind, ts),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO derivation_edges (
+                    parent_id, parent_kind, child_id, child_kind, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (parent_id, parent_kind, child_id, child_kind, ts),
+            )
+            await self.conn.commit()
 
     async def collect_descendants(self, root_ids: list[str]) -> dict[str, set[str]]:
         """Walk DERIVATION_EDGES breadth-first to find every derived child grouped by kind."""
@@ -674,33 +699,34 @@ class SqliteCognitiveStore:
         preapproved_json = json.dumps(
             [p.model_dump(mode="json") for p in goal.preapproved_actions]
         )
-        await self.conn.execute(
-            """
-            INSERT INTO goals (
-                goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
-                summary, preapproved_actions_json, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(goal_id) DO UPDATE SET
-                goal_version = excluded.goal_version,
-                summary = excluded.summary,
-                preapproved_actions_json = excluded.preapproved_actions_json,
-                status = excluded.status,
-                updated_at = excluded.updated_at
-            """,
-            (
-                str(goal.goal_id),
-                goal.goal_version,
-                goal.stream_id,
-                goal.owner_person_id,
-                goal.visibility_scope,
-                goal.summary,
-                preapproved_json,
-                goal.status,
-                to_utc_iso(goal.created_at),
-                to_utc_iso(goal.updated_at),
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO goals (
+                    goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
+                    summary, preapproved_actions_json, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(goal_id) DO UPDATE SET
+                    goal_version = excluded.goal_version,
+                    summary = excluded.summary,
+                    preapproved_actions_json = excluded.preapproved_actions_json,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(goal.goal_id),
+                    goal.goal_version,
+                    goal.stream_id,
+                    goal.owner_person_id,
+                    goal.visibility_scope,
+                    goal.summary,
+                    preapproved_json,
+                    goal.status,
+                    to_utc_iso(goal.created_at),
+                    to_utc_iso(goal.updated_at),
+                ),
+            )
+            await self.conn.commit()
 
     def _row_to_goal(self, row: tuple[Any, ...], action_ids: tuple[UUID, ...] = ()) -> GoalRecord:
         raw_pre = json.loads(row[6]) if row[6] else []
@@ -769,36 +795,37 @@ class SqliteCognitiveStore:
         return out
 
     async def upsert_action_record(self, action: ActionRecord) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO action_records (
-                action_id, idempotency_key, goal_id, goal_version, toolset, tool_name,
-                target_resource, arguments_json, state, receipt_summary, reversible,
-                reconciliation_hint, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(action_id) DO UPDATE SET
-                state = excluded.state,
-                receipt_summary = excluded.receipt_summary,
-                updated_at = excluded.updated_at
-            """,
-            (
-                str(action.action_id),
-                action.idempotency_key,
-                str(action.goal_id),
-                action.goal_version,
-                action.toolset,
-                action.tool_name,
-                action.target_resource,
-                json.dumps(action.arguments, sort_keys=True),
-                action.state.value,
-                action.receipt_summary,
-                1 if action.reversible else 0,
-                action.reconciliation_hint,
-                to_utc_iso(action.created_at),
-                to_utc_iso(action.updated_at),
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO action_records (
+                    action_id, idempotency_key, goal_id, goal_version, toolset, tool_name,
+                    target_resource, arguments_json, state, receipt_summary, reversible,
+                    reconciliation_hint, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(action_id) DO UPDATE SET
+                    state = excluded.state,
+                    receipt_summary = excluded.receipt_summary,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(action.action_id),
+                    action.idempotency_key,
+                    str(action.goal_id),
+                    action.goal_version,
+                    action.toolset,
+                    action.tool_name,
+                    action.target_resource,
+                    json.dumps(action.arguments, sort_keys=True),
+                    action.state.value,
+                    action.receipt_summary,
+                    1 if action.reversible else 0,
+                    action.reconciliation_hint,
+                    to_utc_iso(action.created_at),
+                    to_utc_iso(action.updated_at),
+                ),
+            )
+            await self.conn.commit()
 
     def _row_to_action(self, r: tuple[Any, ...]) -> ActionRecord:
         return ActionRecord(
@@ -861,41 +888,43 @@ class SqliteCognitiveStore:
         return [self._row_to_action(r) for r in await cur.fetchall()]
 
     async def upsert_pending_confirmation(self, conf: PendingConfirmation) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO pending_confirmations (
-                confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
-                tool_name, target_resource, arguments_json, action_summary,
-                required_approver_ids_json, reason, created_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(confirmation_id) DO UPDATE SET
-                expires_at = excluded.expires_at
-            """,
-            (
-                str(conf.confirmation_id),
-                str(conf.action_id),
-                str(conf.goal_id),
-                conf.goal_version,
-                conf.stream_id,
-                conf.toolset,
-                conf.tool_name,
-                conf.target_resource,
-                json.dumps(conf.arguments, sort_keys=True),
-                conf.action_summary,
-                json.dumps(list(conf.required_approver_ids)),
-                conf.reason,
-                to_utc_iso(conf.created_at),
-                to_utc_iso(conf.expires_at),
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO pending_confirmations (
+                    confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
+                    tool_name, target_resource, arguments_json, action_summary,
+                    required_approver_ids_json, reason, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(confirmation_id) DO UPDATE SET
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    str(conf.confirmation_id),
+                    str(conf.action_id),
+                    str(conf.goal_id),
+                    conf.goal_version,
+                    conf.stream_id,
+                    conf.toolset,
+                    conf.tool_name,
+                    conf.target_resource,
+                    json.dumps(conf.arguments, sort_keys=True),
+                    conf.action_summary,
+                    json.dumps(list(conf.required_approver_ids)),
+                    conf.reason,
+                    to_utc_iso(conf.created_at),
+                    to_utc_iso(conf.expires_at),
+                ),
+            )
+            await self.conn.commit()
 
     async def delete_pending_confirmation(self, confirmation_id: UUID) -> None:
-        await self.conn.execute(
-            "DELETE FROM pending_confirmations WHERE confirmation_id = ?",
-            (str(confirmation_id),),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "DELETE FROM pending_confirmations WHERE confirmation_id = ?",
+                (str(confirmation_id),),
+            )
+            await self.conn.commit()
 
     async def list_pending_confirmations(
         self, stream_id: str | None = None
@@ -949,35 +978,36 @@ class SqliteCognitiveStore:
     # ------------------------------------------------------------------
 
     async def upsert_watch_item(self, item: WatchItem) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO watch_items (
-                watch_id, source_goal_id, source_event_id, owner_person_id, visibility_scope,
-                delivery_policy, description, match_hints_json, priority, on_match,
-                cooldown_sec, fired_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(watch_id) DO UPDATE SET
-                description = excluded.description,
-                fired_at = excluded.fired_at,
-                expires_at = excluded.expires_at
-            """,
-            (
-                str(item.watch_id),
-                str(item.source_goal_id) if item.source_goal_id else None,
-                str(item.source_event_id) if item.source_event_id else None,
-                item.owner_person_id,
-                item.visibility_scope,
-                item.delivery_policy,
-                item.description,
-                json.dumps(list(item.match_hints)),
-                item.priority,
-                item.on_match,
-                item.cooldown_sec,
-                to_utc_iso(item.fired_at) if item.fired_at else None,
-                to_utc_iso(item.expires_at) if item.expires_at else None,
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO watch_items (
+                    watch_id, source_goal_id, source_event_id, owner_person_id, visibility_scope,
+                    delivery_policy, description, match_hints_json, priority, on_match,
+                    cooldown_sec, fired_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(watch_id) DO UPDATE SET
+                    description = excluded.description,
+                    fired_at = excluded.fired_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    str(item.watch_id),
+                    str(item.source_goal_id) if item.source_goal_id else None,
+                    str(item.source_event_id) if item.source_event_id else None,
+                    item.owner_person_id,
+                    item.visibility_scope,
+                    item.delivery_policy,
+                    item.description,
+                    json.dumps(list(item.match_hints)),
+                    item.priority,
+                    item.on_match,
+                    item.cooldown_sec,
+                    to_utc_iso(item.fired_at) if item.fired_at else None,
+                    to_utc_iso(item.expires_at) if item.expires_at else None,
+                ),
+            )
+            await self.conn.commit()
 
     async def list_watch_items(self) -> list[WatchItem]:
         cur = await self.conn.execute(
@@ -1012,30 +1042,31 @@ class SqliteCognitiveStore:
         return out
 
     async def upsert_observed_entity(self, stream_id: str, entity: ObservedEntityState) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO observed_entities (
-                entity_id, stream_id, state_json, source, observed_at, stale_after_sec, uncertainty
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(entity_id) DO UPDATE SET
-                stream_id = excluded.stream_id,
-                state_json = excluded.state_json,
-                source = excluded.source,
-                observed_at = excluded.observed_at,
-                stale_after_sec = excluded.stale_after_sec,
-                uncertainty = excluded.uncertainty
-            """,
-            (
-                entity.entity_id,
-                stream_id,
-                json.dumps(entity.state, sort_keys=True),
-                entity.source,
-                to_utc_iso(entity.observed_at),
-                entity.stale_after_sec,
-                entity.uncertainty,
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO observed_entities (
+                    entity_id, stream_id, state_json, source, observed_at, stale_after_sec, uncertainty
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(entity_id) DO UPDATE SET
+                    stream_id = excluded.stream_id,
+                    state_json = excluded.state_json,
+                    source = excluded.source,
+                    observed_at = excluded.observed_at,
+                    stale_after_sec = excluded.stale_after_sec,
+                    uncertainty = excluded.uncertainty
+                """,
+                (
+                    entity.entity_id,
+                    stream_id,
+                    json.dumps(entity.state, sort_keys=True),
+                    entity.source,
+                    to_utc_iso(entity.observed_at),
+                    entity.stale_after_sec,
+                    entity.uncertainty,
+                ),
+            )
+            await self.conn.commit()
 
     async def list_observed_entities(self) -> list[tuple[str, ObservedEntityState]]:
         cur = await self.conn.execute(
@@ -1067,39 +1098,41 @@ class SqliteCognitiveStore:
     # ------------------------------------------------------------------
 
     async def upsert_reminder(self, reminder: StoredReminder) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO reminders (
-                reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
-                visibility_scope, text, due_at_utc, due_at_label, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(reminder_id) DO UPDATE SET
-                status = excluded.status,
-                due_at_utc = excluded.due_at_utc,
-                due_at_label = excluded.due_at_label
-            """,
-            (
-                reminder.reminder_id,
-                reminder.goal_id,
-                reminder.source_event_id,
-                reminder.owner_person_id,
-                reminder.stream_id,
-                reminder.visibility_scope,
-                reminder.text,
-                reminder.due_at_utc,
-                reminder.due_at_label,
-                reminder.status,
-                reminder.created_at,
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO reminders (
+                    reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
+                    visibility_scope, text, due_at_utc, due_at_label, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(reminder_id) DO UPDATE SET
+                    status = excluded.status,
+                    due_at_utc = excluded.due_at_utc,
+                    due_at_label = excluded.due_at_label
+                """,
+                (
+                    reminder.reminder_id,
+                    reminder.goal_id,
+                    reminder.source_event_id,
+                    reminder.owner_person_id,
+                    reminder.stream_id,
+                    reminder.visibility_scope,
+                    reminder.text,
+                    reminder.due_at_utc,
+                    reminder.due_at_label,
+                    reminder.status,
+                    reminder.created_at,
+                ),
+            )
+            await self.conn.commit()
 
     async def update_reminder_status(self, reminder_id: str, status: str) -> None:
-        await self.conn.execute(
-            "UPDATE reminders SET status = ? WHERE reminder_id = ? AND tombstoned_at IS NULL",
-            (status, reminder_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                "UPDATE reminders SET status = ? WHERE reminder_id = ? AND tombstoned_at IS NULL",
+                (status, reminder_id),
+            )
+            await self.conn.commit()
 
     async def list_reminders(
         self, *, owner_person_id: str | None = None, status: str | None = "pending"
@@ -1158,34 +1191,35 @@ class SqliteCognitiveStore:
         if capture_policy == CapturePolicy.NO_STORE:
             return None
         row_id = str(uuid4())
-        await self.conn.execute(
-            """
-            INSERT INTO cognitive_traces (
-                trace_row_id, trace_id, event_id, stage, payload_json, trainable, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                row_id,
-                str(trace_id),
-                str(event_id) if event_id else None,
-                stage,
-                json.dumps(payload, default=str, ensure_ascii=False),
-                1 if trainable else 0,
-                to_utc_iso(utc_now()),
-            ),
-        )
-        linked = {str(cid) for cid in context_event_ids}
-        if event_id is not None:
-            linked.add(str(event_id))
-        if linked:
-            await self.conn.executemany(
+        async with self._write_lock:
+            await self.conn.execute(
                 """
-                INSERT OR IGNORE INTO trace_context_events (trace_row_id, context_event_id)
-                VALUES (?, ?)
+                INSERT INTO cognitive_traces (
+                    trace_row_id, trace_id, event_id, stage, payload_json, trainable, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                [(row_id, cid) for cid in linked],
+                (
+                    row_id,
+                    str(trace_id),
+                    str(event_id) if event_id else None,
+                    stage,
+                    json.dumps(payload, default=str, ensure_ascii=False),
+                    1 if trainable else 0,
+                    to_utc_iso(utc_now()),
+                ),
             )
-        await self.conn.commit()
+            linked = {str(cid) for cid in context_event_ids}
+            if event_id is not None:
+                linked.add(str(event_id))
+            if linked:
+                await self.conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO trace_context_events (trace_row_id, context_event_id)
+                    VALUES (?, ?)
+                    """,
+                    [(row_id, cid) for cid in linked],
+                )
+            await self.conn.commit()
         return row_id
 
     async def list_traces_by_trace_id(self, trace_id: UUID | str) -> list[dict[str, Any]]:

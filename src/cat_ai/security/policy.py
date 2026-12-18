@@ -2,8 +2,8 @@
 Deterministic 3-Question Security Policy Engine, Taint Model & Audience Visibility
 (ARCHITECTURE.md v2.2 §6).
 
-Security decisions and `target_resource` identifiers are computed strictly in Python code —
-never trusted from LLM-generated fields.
+Security decisions, canonical arguments, and `target_resource` identifiers are computed
+strictly in Python code — never trusted from LLM-generated fields.
 """
 
 from __future__ import annotations
@@ -46,25 +46,62 @@ def derive_target_resource(
     (ignoring any LLM-supplied `target_resource` to prevent ACL spoofing — Review N7).
     """
     if tool_name in ("home.get_thermostat", "home.set_thermostat"):
-        room = str(arguments.get("room", "living_room")).strip().lower() or "living_room"
+        raw_room = arguments.get("room")
+        room = str(raw_room).strip().lower() if raw_room is not None and str(raw_room).strip() else "living_room"
         return f"home.thermostat:{room}"
     if tool_name in ("home.get_lights", "home.toggle_light"):
-        room = arguments.get("room")
-        if room is not None and str(room).strip():
-            return f"home.light:{str(room).strip().lower()}"
+        raw_room = arguments.get("room")
+        if raw_room is not None and str(raw_room).strip():
+            return f"home.light:{str(raw_room).strip().lower()}"
         return "home.light:*"
     if tool_name == "home.unlock_door":
-        door = str(arguments.get("door", "front")).strip().lower() or "front"
+        raw_door = arguments.get("door")
+        door = str(raw_door).strip().lower() if raw_door is not None and str(raw_door).strip() else "front"
         return f"home.lock:{door}"
     if tool_name == "home.disarm_alarm":
         return "home.alarm:main"
     if tool_name in ("personal.create_reminder", "personal.list_reminders"):
         return f"personal.reminder:{caller_person_id or 'unknown'}"
     if tool_name == "personal.delete_reminder":
-        rid = str(arguments.get("reminder_id", "")).strip()
+        raw_rid = arguments.get("reminder_id")
+        rid = str(raw_rid).strip() if raw_rid is not None else ""
         owner = reminder_owner_lookup(rid) if (rid and reminder_owner_lookup is not None) else None
         return f"personal.reminder:{owner or caller_person_id or 'unknown'}"
     return f"{tool_name}:unknown"
+
+
+def canonicalize_tool_arguments(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """
+    Canonicalize tool arguments for strict exact-grant matching (Phase 2 readiness + HIGH-2):
+    fills known default keys (e.g. room='living_room') so omitted defaults match cleanly.
+    """
+    out = dict(arguments)
+    if tool_name in ("home.get_thermostat", "home.set_thermostat", "home.toggle_light"):
+        raw_room = out.get("room")
+        out["room"] = (
+            str(raw_room).strip().lower()
+            if raw_room is not None and str(raw_room).strip()
+            else "living_room"
+        )
+    elif tool_name == "home.unlock_door":
+        raw_door = out.get("door")
+        out["door"] = (
+            str(raw_door).strip().lower()
+            if raw_door is not None and str(raw_door).strip()
+            else "front"
+        )
+    return out
+
+
+def _strict_values_equal(a: Any, b: Any) -> bool:
+    """Deep equality that rejects Python's bool == int quirk (True != 1, False != 0)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_strict_values_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_strict_values_equal(x, y) for x, y in zip(a, b, strict=True))
+    return type(a) is type(b) and a == b
 
 
 @dataclass(frozen=True)
@@ -78,22 +115,30 @@ class PolicyEvaluation:
     matched_preapproved: bool = False
 
 
-def allowed_visibility_scopes(situation: SituationalState) -> tuple[str, ...]:
+def allowed_visibility_scopes(
+    situation: SituationalState,
+    *,
+    all_members_trusted: bool = False,
+) -> tuple[str, ...]:
     """
-    Compute permitted memory visibility scopes strictly from audience_mode (§6.3).
-    `private:<person_id>` is NEVER permitted in `partial_unknown` rooms or multi-member channels!
+    Compute permitted memory visibility scopes strictly from audience_mode (§6.3, HIGH-6).
+    - `private:<person_id>` is NEVER permitted in `partial_unknown` rooms or multi-member channels.
+    - In multi-member `complete_member_list` channels (e.g. Discord with external guests),
+      `"household"` is ONLY included when `all_members_trusted=True` (every member is
+      HOUSEHOLD or OWNER).
     """
     base = [f"stream:{situation.stream_id}", "public"]
     if situation.audience_mode == "private_dm" and len(situation.known_audience_ids) == 1:
         peer = situation.known_audience_ids[0]
         return (f"private:{peer}", "household", *base)
-    if (
-        situation.audience_mode == "complete_member_list"
-        and len(situation.known_audience_ids) == 1
-    ):
-        only_member = situation.known_audience_ids[0]
-        return (f"private:{only_member}", "household", *base)
-    # Shared or unknown-bystander stream: never surface private:<person_id>
+    if situation.audience_mode == "complete_member_list":
+        if len(situation.known_audience_ids) == 1:
+            only_member = situation.known_audience_ids[0]
+            return (f"private:{only_member}", "household", *base)
+        if all_members_trusted and len(situation.known_audience_ids) > 1:
+            return ("household", *base)
+        return tuple(base)
+    # Shared physical room (partial_unknown): never surface private:<person_id>
     return ("household", *base)
 
 
@@ -106,11 +151,11 @@ def compute_turn_taint(
     has_untrusted_memory: bool = False,
 ) -> tuple[bool, tuple[str, ...]]:
     """
-    Compute complete context_tainted flag across all 4 untrusted sources (§6.2):
+    Compute complete context_tainted flag across all 4 untrusted sources (§6.2, HIGH-1):
     1. external_untrusted worker outputs
     2. recalled external_untrusted memories
     3. recent guest / untrusted speakers in the adjacency window
-    4. unverified speakers / chat-bridge users (identity_confidence < 0.80)
+    4. unverified speakers / low identity confidence (< 0.80) on current turn OR in window
     """
     sources: list[str] = []
     if has_untrusted_worker:
@@ -122,7 +167,10 @@ def compute_turn_taint(
     if identity_confidence < 0.80:
         sources.append(f"low_identity_confidence:{identity_confidence:.2f}")
     if any(
-        t.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
+        (
+            t.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
+            or t.identity_confidence < 0.80
+        )
         and not t.is_efference_copy
         for t in recent_turns
     ):
@@ -135,14 +183,31 @@ def matches_preapproved(
     grant: PreApprovedAction,
     *,
     derived_resource: str | None = None,
+    speaker_person_id: str | None = None,
+    require_same_authorizer: bool = True,
 ) -> bool:
-    """Exact match on toolset, tool_name, derived target_resource, and arguments."""
-    res = derived_resource if derived_resource is not None else call.target_resource
+    """
+    Exact match on toolset, tool_name, derived target_resource, canonicalized arguments
+    (rejecting bool==int quirks), AND authorizer ownership (Review HIGH-2).
+    """
+    if require_same_authorizer and (
+        speaker_person_id is None or grant.authorized_by_person_id != speaker_person_id
+    ):
+        return False
+    res = (
+        derived_resource
+        if derived_resource is not None
+        else derive_target_resource(
+            call.tool_name, call.arguments, caller_person_id=speaker_person_id
+        )
+    )
+    canon_call = canonicalize_tool_arguments(call.tool_name, call.arguments)
+    canon_grant = canonicalize_tool_arguments(grant.tool_name, grant.arguments)
     return (
         call.toolset == grant.toolset
         and call.tool_name == grant.tool_name
         and res == grant.target_resource
-        and call.arguments == grant.arguments
+        and _strict_values_equal(canon_call, canon_grant)
     )
 
 
@@ -155,6 +220,11 @@ class SecurityPolicyEngine:
     def risk_tier_for(self, tool_name: str) -> ToolRiskTier:
         # Fail closed: unknown tools default to HIGH_RISK_WRITE
         return self._cfg.tool_risk_tiers.get(tool_name, ToolRiskTier.HIGH_RISK_WRITE)
+
+    def confidence_floor_for_tool(self, tool_name: str) -> float:
+        """Return minimum identity_confidence required to authorize or confirm `tool_name`."""
+        risk = self.risk_tier_for(tool_name)
+        return self._cfg.identity_confidence_floors[risk]
 
     def _match_resource_acl(self, resource: str) -> tuple[str, ResourceAclRule] | None:
         """Return the most specific matching ACL rule (exact/longest pattern first)."""
@@ -177,9 +247,17 @@ class SecurityPolicyEngine:
         speaker_person_id: str | None,
         speaker_permission: PermissionTier,
     ) -> str | None:
-        """Return denial reason if per-resource ACL rejects the caller, else None."""
+        """Return denial reason if per-resource ACL rejects the caller, else None (fail-closed)."""
+        if not self._cfg.resource_acls:
+            return None
         found = self._match_resource_acl(resource)
         if found is None:
+            # Fail closed for unknown/unmapped resources when ACLs are configured
+            if speaker_permission != PermissionTier.OWNER:
+                return (
+                    f"Resource ACL denied (unmatched resource): {resource} requires owner "
+                    f"permission, caller is {speaker_permission.value}."
+                )
             return None
         pattern, rule = found
         required_tier = rule.write if is_write else rule.read
@@ -245,6 +323,7 @@ class SecurityPolicyEngine:
         goal: GoalRecord | None,
         owners: tuple[str, ...],
         reminder_owner_lookup: Callable[[str], str | None] | None = None,
+        is_internal_goal_resume: bool = False,
     ) -> PolicyEvaluation:
         risk = self.risk_tier_for(call.tool_name)
         min_tier = _RISK_MIN_TIER[risk]
@@ -323,9 +402,19 @@ class SecurityPolicyEngine:
             )
 
         # Question 3 (Tainted write): allow ONLY if exact match in untainted goal.preapproved_actions
+        # authorized by THIS speaker (or goal owner during internal worker resume — Review HIGH-2!)
         if goal is not None:
+            effective_auth = (
+                goal.owner_person_id if is_internal_goal_resume else speaker_person_id
+            )
             for grant in goal.preapproved_actions:
-                if matches_preapproved(call, grant, derived_resource=derived_res):
+                if matches_preapproved(
+                    call,
+                    grant,
+                    derived_resource=derived_res,
+                    speaker_person_id=effective_auth,
+                    require_same_authorizer=True,
+                ):
                     return PolicyEvaluation(
                         decision=PolicyDecision.ALLOW,
                         risk_tier=risk,

@@ -25,7 +25,8 @@ STAGE2_SUFFIX_INSTRUCTION = (
     "| complex (multi-step reasoning, research, or coding)\n"
     "- topic_summary: <= 200 chars\n"
     "- memory_queries: up to 3 concise search queries if prior context helps\n"
-    "- mentioned_entities: up to 6 named people/devices/places"
+    "- mentioned_entities: up to 6 named people/devices/places\n"
+    "- matched_watch_indices: list of Active AttentionAgenda indices [0..N] triggered by Latest (empty if none)"
 )
 
 

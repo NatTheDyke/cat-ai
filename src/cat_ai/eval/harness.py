@@ -694,9 +694,14 @@ def cli_main() -> None:
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(
-            json.dumps([asdict(r) for r in reports], indent=2), encoding="utf-8"
-        )
+        payload = []
+        for r in reports:
+            d = asdict(r)
+            # Review S1: strip per-turn error_records on held-out test export unless explicitly allowed
+            if args.split == "test" and not args.allow_test_error_inspection:
+                d["error_records"] = []
+            payload.append(d)
+        args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

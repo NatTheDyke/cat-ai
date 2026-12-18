@@ -89,7 +89,9 @@ class IdentityResolver:
                     identity_confidence=conf,
                 )
 
-        if source.display_name:
+        # Only permit display_name/alias-only resolution on trusted local channels;
+        # remote/non-local channels MUST match a verified external_id (Review CRITICAL-1).
+        if source.display_name and source.channel in _LOCAL_TRUSTED_CHANNELS:
             found = await self._store.find_person_by_alias(source.display_name)
             if found is not None:
                 person, id_conf = found

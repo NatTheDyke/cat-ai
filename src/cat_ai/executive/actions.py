@@ -3,13 +3,14 @@ Write-ahead durable ActionLedger (ARCHITECTURE.md v2.2 §5.3 & §9).
 
 Records every external/stateful action BEFORE invoking the MCP tool, tracks
 `Proposed -> Authorized -> Executing -> Succeeded | Failed | OutcomeUnknown | Denied | Cancelled`,
-and persists every state transition to SQLite ACTION_RECORDS.
+supports RAM-only ephemeral mode for `CapturePolicy.NO_STORE` (Review CRITICAL-3), and
+recovers leftover EXECUTING actions on startup (Review N4).
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import ActionState, utc_now
@@ -21,6 +22,7 @@ class ActionLedger:
 
     def __init__(self, store: SqliteCognitiveStore) -> None:
         self._store = store
+        self._ephemeral_actions: dict[UUID, ActionRecord] = {}
 
     async def propose(
         self,
@@ -31,11 +33,12 @@ class ActionLedger:
         reversible: bool = False,
         reconciliation_hint: str | None = None,
         source_event_id: str | None = None,
+        ephemeral: bool = False,
         now: datetime | None = None,
     ) -> ActionRecord:
         ts = now or utc_now()
         action = ActionRecord(
-            idempotency_key=f"{goal_id}:v{goal_version}:{call.tool_name}:{ts.timestamp():.6f}",
+            idempotency_key=f"{goal_id}:v{goal_version}:{call.tool_name}:{uuid4().hex[:8]}",
             goal_id=goal_id,
             goal_version=goal_version,
             toolset=call.toolset,
@@ -48,6 +51,10 @@ class ActionLedger:
             created_at=ts,
             updated_at=ts,
         )
+        if ephemeral:
+            self._ephemeral_actions[action.action_id] = action
+            return action
+
         await self._store.upsert_action_record(action)
         await self._store.add_derivation_edge(
             parent_id=str(goal_id),
@@ -83,14 +90,29 @@ class ActionLedger:
                 "updated_at": now or utc_now(),
             }
         )
+        if action.action_id in self._ephemeral_actions:
+            self._ephemeral_actions[action.action_id] = updated
+            return updated
         await self._store.upsert_action_record(updated)
         return updated
 
     async def list_for_goal(self, goal_id: UUID) -> list[ActionRecord]:
-        return await self._store.list_actions_for_goal(goal_id)
+        persisted = await self._store.list_actions_for_goal(goal_id)
+        ephemeral = [a for a in self._ephemeral_actions.values() if a.goal_id == goal_id]
+        return [*persisted, *ephemeral]
 
     async def get(self, action_id: UUID) -> ActionRecord | None:
+        if action_id in self._ephemeral_actions:
+            return self._ephemeral_actions[action_id]
         return await self._store.get_action_record(action_id)
+
+    def evict_ids(self, purged_ids: set[str]) -> None:
+        for aid in [
+            k
+            for k, a in self._ephemeral_actions.items()
+            if str(k) in purged_ids or str(a.goal_id) in purged_ids
+        ]:
+            self._ephemeral_actions.pop(aid, None)
 
     async def recover_stuck_executing(self, *, now: datetime | None = None) -> list[ActionRecord]:
         """

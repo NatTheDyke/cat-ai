@@ -145,6 +145,37 @@ def _extract_top_logprobs(choice: dict[str, Any]) -> tuple[TokenLogprob, ...]:
     return tuple(out)
 
 
+async def _iter_lines_abortable(
+    resp: httpx.Response, abort_event: asyncio.Event | None
+) -> AsyncIterator[str]:
+    """Iterate HTTP SSE lines while racing against abort_event (cancels even during prefill — M7)."""
+    if abort_event is None:
+        async for line in resp.aiter_lines():
+            yield line
+        return
+    it = resp.aiter_lines().__aiter__()
+    abort_task = asyncio.create_task(abort_event.wait())
+    try:
+        while not abort_event.is_set():
+            next_task = asyncio.create_task(it.__anext__())
+            done, _ = await asyncio.wait(
+                {next_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if abort_task in done:
+                next_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                    await next_task
+                break
+            try:
+                yield next_task.result()
+            except StopAsyncIteration:
+                break
+    finally:
+        abort_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await abort_task
+
+
 class LlamaServerClient:
     """Async HTTP client tailored to llama.cpp's llama-server."""
 
@@ -288,7 +319,7 @@ class LlamaServerClient:
             timeout=timeout_sec,
         ) as resp:
             resp.raise_for_status()
-            async for raw_line in resp.aiter_lines():
+            async for raw_line in _iter_lines_abortable(resp, abort_event):
                 if abort_event is not None and abort_event.is_set():
                     break
                 if not raw_line.startswith("data:"):
@@ -456,7 +487,7 @@ class LlamaServerClient:
         ) as resp:
             resp.raise_for_status()
             first_seen = False
-            async for raw_line in resp.aiter_lines():
+            async for raw_line in _iter_lines_abortable(resp, abort_event):
                 if abort_event is not None and abort_event.is_set():
                     break
                 if not raw_line.startswith("data:"):
@@ -559,6 +590,8 @@ class LlamaServerClient:
                             ttft_ms = (time.perf_counter() - t0) * 1000.0
                         content_parts.append(delta.content)
                         await on_content_delta(delta.content)
+            if abort_event is not None and abort_event.is_set():
+                aborted = True
             return CompletionResult(
                 content="".join(content_parts),
                 reasoning_content=None,
@@ -577,7 +610,6 @@ class LlamaServerClient:
         reasoning_chunks = 0
         capped = False
         last_timings = None
-        local_abort = asyncio.Event()
 
         stream_gen = self.chat_stream(
             messages=messages,
@@ -586,13 +618,12 @@ class LlamaServerClient:
             max_tokens=thinking_cap_tokens + 16,
             temperature=temperature,
             enable_thinking=True,
-            abort_event=local_abort,
+            abort_event=abort_event,
             timeout_sec=timeout_sec,
         )
         async with contextlib.aclosing(stream_gen) as stream:
             async for delta in stream:
                 if abort_event is not None and abort_event.is_set():
-                    local_abort.set()
                     return CompletionResult(
                         content="",
                         reasoning_content="".join(reasoning_parts) or None,
@@ -616,13 +647,26 @@ class LlamaServerClient:
                     reasoning_chunks += 1
                     if reasoning_chunks >= thinking_cap_tokens:
                         capped = True
-                        local_abort.set()
                         break
 
                 # Stop Pass 1 as soon as the model transitions past </think> into answer tokens
                 if delta.content:
-                    local_abort.set()
                     break
+
+        # Check abort_event BEFORE launching Pass 2 (/apply-template + /completion — Review M7)
+        if abort_event is not None and abort_event.is_set():
+            return CompletionResult(
+                content="",
+                reasoning_content="".join(reasoning_parts) or None,
+                finish_reason="aborted",
+                id_slot=id_slot,
+                timings=LlamaTimings.from_raw(
+                    wall_ms=(time.perf_counter() - t0) * 1000.0,
+                    ttft_ms=ttft_ms,
+                    raw_timings=last_timings,
+                ),
+                aborted=True,
+            )
 
         # Pass 2 (Unified for BOTH capped and uncapped turns):
         # Pre-fill reasoning strictly as assistant `<think>...</think>\n\n` (Qwen3 template closing)
@@ -631,7 +675,9 @@ class LlamaServerClient:
             messages, add_generation_prompt=True, enable_thinking=True
         )
         suffix_note = "\n[Thinking budget reached.]" if capped else ""
-        if rendered_prompt.rstrip().endswith("<think>"):
+        if rendered_prompt.endswith("<think>\n"):
+            full_prompt = f"{rendered_prompt}{partial_thought}{suffix_note}\n</think>\n\n"
+        elif rendered_prompt.rstrip().endswith("<think>"):
             full_prompt = f"{rendered_prompt}\n{partial_thought}{suffix_note}\n</think>\n\n"
         else:
             full_prompt = f"{rendered_prompt}<think>\n{partial_thought}{suffix_note}\n</think>\n\n"
@@ -697,6 +743,8 @@ class LlamaServerClient:
                     pass2_parts.append(delta.content)
                     await on_content_delta(delta.content)
 
+        if abort_event is not None and abort_event.is_set():
+            aborted = True
         total_wall = (time.perf_counter() - t0) * 1000.0
         return CompletionResult(
             content="".join(pass2_parts),
