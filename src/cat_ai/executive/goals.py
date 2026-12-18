@@ -43,10 +43,58 @@ class GoalManager:
         self._confirmations: dict[UUID, PendingConfirmation] = {}
         self._ephemeral_goal_ids: set[UUID] = set()
         self._ephemeral_conf_ids: set[UUID] = set()
-        self._goal_source_events: dict[UUID, set[str]] = {}
+        self._goal_source_events: dict[UUID, list[str]] = {}
+        self._conf_source_events: dict[UUID, str] = {}
 
     def is_ephemeral(self, goal_id: UUID) -> bool:
         return goal_id in self._ephemeral_goal_ids
+
+    def is_confirmation_ephemeral(self, confirmation_id: UUID) -> bool:
+        if confirmation_id in self._ephemeral_conf_ids:
+            return True
+        conf = self._confirmations.get(confirmation_id)
+        return conf is not None and conf.goal_id in self._ephemeral_goal_ids
+
+    def source_event_for_confirmation(self, confirmation_id: UUID) -> str | None:
+        """Return original source_event_id for a PendingConfirmation (falling back to its goal)."""
+        src = self._conf_source_events.get(confirmation_id)
+        if src is not None:
+            return src
+        conf = self._confirmations.get(confirmation_id)
+        if conf is not None:
+            goal_srcs = self._goal_source_events.get(conf.goal_id)
+            if goal_srcs:
+                return goal_srcs[0]
+        return None
+
+    def source_events_for_goal(self, goal_id: UUID) -> tuple[str, ...]:
+        """Return all tracked source_event_ids linked to `goal_id`."""
+        goal_srcs = self._goal_source_events.get(goal_id)
+        return tuple(goal_srcs) if goal_srcs else ()
+
+    async def link_goal_source_event(
+        self,
+        goal_id: UUID,
+        source_event_id: str,
+        *,
+        ephemeral: bool = False,
+        now: datetime | None = None,
+    ) -> None:
+        """Record an additional source_event_id for an existing goal (e.g., on goal_op='continue')."""
+        if not source_event_id:
+            return
+        tracked = self._goal_source_events.setdefault(goal_id, [])
+        if source_event_id not in tracked:
+            tracked.append(source_event_id)
+        if ephemeral or goal_id in self._ephemeral_goal_ids:
+            return
+        await self._store.add_derivation_edge(
+            parent_id=source_event_id,
+            parent_kind="short_term_event",
+            child_id=str(goal_id),
+            child_kind="goal",
+            now=now or utc_now(),
+        )
 
     async def load_from_store(self) -> None:
         """Restore active goals and pending confirmations after a crash or restart."""
@@ -55,10 +103,36 @@ class GoalManager:
         self._ephemeral_goal_ids.clear()
         self._ephemeral_conf_ids.clear()
         self._goal_source_events.clear()
+        self._conf_source_events.clear()
         for g in await self._store.list_active_goals():
             self._goals[g.goal_id] = g
+            cur = await self._store.conn.execute(
+                """
+                SELECT parent_id FROM derivation_edges
+                WHERE child_id = ? AND child_kind = 'goal' AND parent_kind = 'short_term_event'
+                ORDER BY created_at ASC
+                """,
+                (str(g.goal_id),),
+            )
+            pids = list(dict.fromkeys(str(r[0]) for r in await cur.fetchall()))
+            if pids:
+                self._goal_source_events[g.goal_id] = pids
         for c in await self._store.list_pending_confirmations():
             self._confirmations[c.confirmation_id] = c
+            cur = await self._store.conn.execute(
+                """
+                SELECT parent_id FROM derivation_edges
+                WHERE child_id = ?
+                  AND child_kind = 'pending_confirmation'
+                  AND parent_kind = 'short_term_event'
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (str(c.confirmation_id),),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                self._conf_source_events[c.confirmation_id] = str(row[0])
 
     async def create_goal(
         self,
@@ -84,15 +158,25 @@ class GoalManager:
             created_at=ts,
             updated_at=ts,
         )
+        parent_ids = list(
+            dict.fromkeys(
+                [*([] if source_event_id is None else [source_event_id]), *extra_parent_event_ids]
+            )
+        )
+        if self._store.is_fenced([str(goal.goal_id), *parent_ids]):
+            return goal
         self._goals[goal.goal_id] = goal
-        parent_ids = [*([] if source_event_id is None else [source_event_id]), *extra_parent_event_ids]
         if parent_ids:
-            self._goal_source_events[goal.goal_id] = set(parent_ids)
+            self._goal_source_events[goal.goal_id] = parent_ids
         if ephemeral:
             self._ephemeral_goal_ids.add(goal.goal_id)
             return goal
 
-        await self._store.upsert_goal(goal)
+        persisted = await self._store.upsert_goal(goal, source_event_ids=parent_ids)
+        if not persisted:
+            self._goals.pop(goal.goal_id, None)
+            self._goal_source_events.pop(goal.goal_id, None)
+            return goal
         for pid in parent_ids:
             await self._store.add_derivation_edge(
                 parent_id=pid,
@@ -101,6 +185,9 @@ class GoalManager:
                 child_kind="goal",
                 now=ts,
             )
+        if self._store.is_fenced([str(goal.goal_id), *parent_ids]):
+            self._goals.pop(goal.goal_id, None)
+            self._goal_source_events.pop(goal.goal_id, None)
         return goal
 
     async def freeze_preapproved_actions(
@@ -154,9 +241,14 @@ class GoalManager:
         updated = goal.model_copy(
             update={"preapproved_actions": tuple(accepted), "updated_at": ts}
         )
-        self._goals[goal_id] = updated
         if goal_id not in self._ephemeral_goal_ids:
-            await self._store.upsert_goal(updated)
+            src_ids = self._goal_source_events.get(goal_id, ())
+            persisted = await self._store.upsert_goal(updated, source_event_ids=src_ids)
+            if not persisted:
+                self._goals.pop(goal_id, None)
+                self._goal_source_events.pop(goal_id, None)
+                return None
+        self._goals[goal_id] = updated
         return updated
 
     async def update_status(
@@ -186,34 +278,64 @@ class GoalManager:
             }
         )
         ephemeral = goal_id in self._ephemeral_goal_ids
+        src_ids = tuple(self._goal_source_events.get(goal_id, ()))
         if status in ("completed", "cancelled", "superseded"):
             self._goals.pop(goal_id, None)
             self._ephemeral_goal_ids.discard(goal_id)
         else:
             self._goals[goal_id] = updated
         if not ephemeral:
-            await self._store.upsert_goal(updated)
+            await self._store.upsert_goal(updated, source_event_ids=src_ids)
         return updated
 
+    async def _delete_confirmation_record(self, confirmation_id: UUID) -> None:
+        self._confirmations.pop(confirmation_id, None)
+        self._conf_source_events.pop(confirmation_id, None)
+        if confirmation_id in self._ephemeral_conf_ids:
+            self._ephemeral_conf_ids.discard(confirmation_id)
+        else:
+            await self._store.delete_pending_confirmation(confirmation_id)
+
     async def cancel_goals(
-        self, goal_ids: tuple[UUID, ...], *, now: datetime | None = None
+        self,
+        goal_ids: tuple[UUID, ...],
+        *,
+        actions: ActionLedger | None = None,
+        now: datetime | None = None,
     ) -> list[GoalRecord]:
-        """Bump goal_version, mark cancelled, and purge open confirmations for these goals."""
+        """Bump goal_version, mark cancelled, purge open confirmations, and cancel PROPOSED actions."""
         cancelled: list[GoalRecord] = []
         ts = now or utc_now()
         for gid in goal_ids:
             updated = await self.update_status(gid, "cancelled", bump_version=True, now=ts)
             if updated is not None:
                 cancelled.append(updated)
-            stale_confs = [
-                cid for cid, c in self._confirmations.items() if c.goal_id == gid
-            ]
-            for cid in stale_confs:
-                self._confirmations.pop(cid, None)
-                if cid in self._ephemeral_conf_ids:
-                    self._ephemeral_conf_ids.discard(cid)
-                else:
-                    await self._store.delete_pending_confirmation(cid)
+            stale_confs = [c for c in self._confirmations.values() if c.goal_id == gid]
+            cancelled_action_ids: set[UUID] = set()
+            for conf in stale_confs:
+                await self._delete_confirmation_record(conf.confirmation_id)
+                if actions is not None:
+                    act = await actions.get(conf.action_id)
+                    if act is not None and act.state == ActionState.PROPOSED:
+                        await actions.transition(
+                            act,
+                            ActionState.CANCELLED,
+                            receipt_summary="goal_cancelled",
+                            now=ts,
+                        )
+                        cancelled_action_ids.add(act.action_id)
+            if actions is not None:
+                for act in await actions.list_for_goal(gid):
+                    if (
+                        act.state == ActionState.PROPOSED
+                        and act.action_id not in cancelled_action_ids
+                    ):
+                        await actions.transition(
+                            act,
+                            ActionState.CANCELLED,
+                            receipt_summary="goal_cancelled",
+                            now=ts,
+                        )
         return cancelled
 
     def verify_version(self, goal_id: UUID, expected_version: int) -> bool:
@@ -294,12 +416,26 @@ class GoalManager:
             created_at=ts,
             expires_at=ts + timedelta(seconds=ttl_sec),
         )
-        self._confirmations[conf.confirmation_id] = conf
         is_eph = ephemeral or (action.goal_id in self._ephemeral_goal_ids)
+        src_ids = (source_event_id,) if source_event_id is not None else ()
+        if self._store.is_fenced(
+            [str(conf.confirmation_id), str(action.action_id), str(action.goal_id), *src_ids]
+        ):
+            return conf
         if is_eph:
+            self._confirmations[conf.confirmation_id] = conf
+            if source_event_id is not None:
+                self._conf_source_events[conf.confirmation_id] = source_event_id
             self._ephemeral_conf_ids.add(conf.confirmation_id)
         else:
-            await self._store.upsert_pending_confirmation(conf)
+            persisted = await self._store.upsert_pending_confirmation(
+                conf, source_event_ids=src_ids
+            )
+            if not persisted:
+                return conf
+            self._confirmations[conf.confirmation_id] = conf
+            if source_event_id is not None:
+                self._conf_source_events[conf.confirmation_id] = source_event_id
         await self.update_status(action.goal_id, "awaiting_confirmation", now=ts)
         if source_event_id is not None and not is_eph:
             await self._store.add_derivation_edge(
@@ -309,6 +445,12 @@ class GoalManager:
                 child_kind="pending_confirmation",
                 now=ts,
             )
+        if self._store.is_fenced(
+            [str(conf.confirmation_id), str(action.action_id), str(action.goal_id), *src_ids]
+        ):
+            self._confirmations.pop(conf.confirmation_id, None)
+            self._conf_source_events.pop(conf.confirmation_id, None)
+            self._ephemeral_conf_ids.discard(conf.confirmation_id)
         return conf
 
     def pending_confirmations_for_stream(
@@ -323,6 +465,13 @@ class GoalManager:
 
     def pending_confirmation_ids(self) -> tuple[UUID, ...]:
         return tuple(self._confirmations.keys())
+
+    def has_open_confirmations(self, goal_id: UUID, *, now: datetime | None = None) -> bool:
+        """Return whether any unexpired PendingConfirmation still exists for `goal_id`."""
+        ts = now or utc_now()
+        return any(
+            c.goal_id == goal_id and c.expires_at >= ts for c in self._confirmations.values()
+        )
 
     def get_confirmation(self, confirmation_id: UUID) -> PendingConfirmation | None:
         return self._confirmations.get(confirmation_id)
@@ -342,11 +491,7 @@ class GoalManager:
         ts = now or utc_now()
         expired = [c for c in self._confirmations.values() if c.expires_at < ts]
         for conf in expired:
-            self._confirmations.pop(conf.confirmation_id, None)
-            if conf.confirmation_id in self._ephemeral_conf_ids:
-                self._ephemeral_conf_ids.discard(conf.confirmation_id)
-            else:
-                await self._store.delete_pending_confirmation(conf.confirmation_id)
+            await self._delete_confirmation_record(conf.confirmation_id)
             if actions is not None:
                 act = await actions.get(conf.action_id)
                 if act is not None and act.state == ActionState.PROPOSED:
@@ -354,10 +499,12 @@ class GoalManager:
                         act, ActionState.CANCELLED, receipt_summary="confirmation_expired", now=ts
                     )
             goal = self._goals.get(conf.goal_id)
-            if goal is not None and goal.status == "awaiting_confirmation":
-                still_open = any(c.goal_id == conf.goal_id for c in self._confirmations.values())
-                if not still_open:
-                    await self.update_status(conf.goal_id, "cancelled", bump_version=True, now=ts)
+            if (
+                goal is not None
+                and goal.status == "awaiting_confirmation"
+                and not self.has_open_confirmations(conf.goal_id, now=ts)
+            ):
+                await self.update_status(conf.goal_id, "cancelled", bump_version=True, now=ts)
             if bus is not None:
                 await bus.publish_internal(
                     InternalEvent(
@@ -380,6 +527,8 @@ class GoalManager:
         approver_person_id: str | None,
         approver_confidence: float = 1.0,
         required_confidence: float = 0.75,
+        actions: ActionLedger | None = None,
+        bus: EventBus | None = None,
         now: datetime | None = None,
     ) -> tuple[PendingConfirmation | None, str]:
         """Validate approver, identity_confidence (CRITICAL-1), TTL, and goal_version."""
@@ -388,30 +537,68 @@ class GoalManager:
         if conf is None:
             return None, "confirmation_not_found"
         if conf.expires_at < ts:
-            self._confirmations.pop(confirmation_id, None)
-            if confirmation_id in self._ephemeral_conf_ids:
-                self._ephemeral_conf_ids.discard(confirmation_id)
-            else:
-                await self._store.delete_pending_confirmation(confirmation_id)
+            await self._delete_confirmation_record(confirmation_id)
+            if actions is not None:
+                act = await actions.get(conf.action_id)
+                if act is not None and act.state == ActionState.PROPOSED:
+                    await actions.transition(
+                        act,
+                        ActionState.CANCELLED,
+                        receipt_summary="confirmation_expired",
+                        now=ts,
+                    )
+            goal = self._goals.get(conf.goal_id)
+            if (
+                goal is not None
+                and goal.status == "awaiting_confirmation"
+                and not self.has_open_confirmations(conf.goal_id, now=ts)
+            ):
+                await self.update_status(conf.goal_id, "cancelled", bump_version=True, now=ts)
+            if bus is not None:
+                await bus.publish_internal(
+                    InternalEvent(
+                        cause="confirmation_expired",
+                        goal_id=conf.goal_id,
+                        goal_version=conf.goal_version,
+                        stream_id=conf.stream_id,
+                        priority="normal",
+                        rate_limit_key=f"conf_exp:{conf.confirmation_id}",
+                        payload={"action_summary": conf.action_summary},
+                        created_at=ts,
+                    )
+                )
             return None, "confirmation_expired"
         if approver_person_id is None or approver_person_id not in conf.required_approver_ids:
             return None, "unauthorized_approver"
         if approver_confidence < required_confidence:
             return None, "insufficient_identity_confidence"
         if not self.verify_version(conf.goal_id, conf.goal_version):
-            self._confirmations.pop(confirmation_id, None)
-            if confirmation_id in self._ephemeral_conf_ids:
-                self._ephemeral_conf_ids.discard(confirmation_id)
-            else:
-                await self._store.delete_pending_confirmation(confirmation_id)
+            await self._delete_confirmation_record(confirmation_id)
+            if actions is not None:
+                act = await actions.get(conf.action_id)
+                if act is not None and act.state == ActionState.PROPOSED:
+                    await actions.transition(
+                        act,
+                        ActionState.CANCELLED,
+                        receipt_summary="stale_goal_version",
+                        now=ts,
+                    )
+            goal = self._goals.get(conf.goal_id)
+            if (
+                goal is not None
+                and goal.status == "awaiting_confirmation"
+                and not self.has_open_confirmations(conf.goal_id, now=ts)
+            ):
+                await self.update_status(conf.goal_id, "cancelled", bump_version=True, now=ts)
             return None, "stale_goal_version"
 
-        self._confirmations.pop(confirmation_id, None)
-        if confirmation_id in self._ephemeral_conf_ids:
-            self._ephemeral_conf_ids.discard(confirmation_id)
-        else:
-            await self._store.delete_pending_confirmation(confirmation_id)
-        await self.update_status(conf.goal_id, "active", now=ts)
+        await self._delete_confirmation_record(confirmation_id)
+        next_status: Literal["active", "awaiting_confirmation"] = (
+            "awaiting_confirmation"
+            if self.has_open_confirmations(conf.goal_id, now=ts)
+            else "active"
+        )
+        await self.update_status(conf.goal_id, next_status, now=ts)
         return conf, "approved"
 
     def evict_ids(self, purged_ids: set[str]) -> set[str]:
@@ -419,18 +606,37 @@ class GoalManager:
         for gid in [
             g
             for g in self._goals
-            if str(g) in purged_ids or bool(self._goal_source_events.get(g, ()) & purged_ids)
+            if str(g) in purged_ids
+            or any(ev in purged_ids for ev in self._goal_source_events.get(g, ()))
         ]:
             self._goals.pop(gid, None)
             self._ephemeral_goal_ids.discard(gid)
             self._goal_source_events.pop(gid, None)
             evicted_goals.add(str(gid))
         expanded = purged_ids | evicted_goals
+        for gid in list(self._goal_source_events):
+            if str(gid) in expanded:
+                self._goal_source_events.pop(gid, None)
+            else:
+                remaining = [ev for ev in self._goal_source_events[gid] if ev not in expanded]
+                if remaining:
+                    self._goal_source_events[gid] = remaining
+                else:
+                    self._goal_source_events.pop(gid, None)
         for cid in [
             c_id
             for c_id, c in self._confirmations.items()
-            if str(c_id) in expanded or str(c.goal_id) in expanded
+            if str(c_id) in expanded
+            or str(c.goal_id) in expanded
+            or self._conf_source_events.get(c_id) in expanded
         ]:
             self._confirmations.pop(cid, None)
             self._ephemeral_conf_ids.discard(cid)
+            self._conf_source_events.pop(cid, None)
+        for cid in [
+            c_id
+            for c_id, src_ev in self._conf_source_events.items()
+            if str(c_id) in expanded or src_ev in expanded
+        ]:
+            self._conf_source_events.pop(cid, None)
         return evicted_goals

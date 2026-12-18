@@ -57,7 +57,11 @@ class WorldStateManager:
         self._global_entities: dict[str, ObservedEntityState] = {}
 
     async def load_from_store(self) -> None:
-        """Restore checkpointed OBSERVED_ENTITIES on startup/restart."""
+        """Restore persisted stream situations and checkpointed OBSERVED_ENTITIES on startup/restart (HIGH-5)."""
+        for sit in await self._store.list_stream_situations():
+            self._situations[sit.stream_id] = sit
+            self._windows.setdefault(sit.stream_id, deque(maxlen=self._window_capacity))
+
         rows = await self._store.list_observed_entities()
         for stream_id, entity in rows:
             self._global_entities[entity.entity_id] = entity
@@ -65,8 +69,29 @@ class WorldStateManager:
             updated_entities = dict(sit.observed_entities)
             updated_entities[entity.entity_id] = entity
             self._situations[stream_id] = sit.model_copy(
-                update={"observed_entities": updated_entities, "updated_at": utc_now()}
+                update={
+                    "observed_entities": updated_entities,
+                    "updated_at": max(sit.updated_at, entity.observed_at),
+                }
             )
+        if self._global_entities:
+            for sid, s in list(self._situations.items()):
+                merged = dict(self._global_entities)
+                merged.update(s.observed_entities)
+                if merged != s.observed_entities:
+                    self._situations[sid] = s.model_copy(update={"observed_entities": merged})
+
+    async def persist_situation(self, stream_id: str) -> None:
+        """Persist SituationalState policy/audience metadata to SQLite across restarts (HIGH-5)."""
+        sit = self._situations.get(stream_id)
+        if sit is None:
+            return
+        await self._store.upsert_stream_situation(sit)
+
+    async def persist_all_situations(self) -> None:
+        """Persist all known SituationalState policies/audience configs cleanly on shutdown."""
+        for sit in list(self._situations.values()):
+            await self._store.upsert_stream_situation(sit)
 
     def ensure_stream(
         self,
@@ -150,16 +175,25 @@ class WorldStateManager:
     def get_recent_history_lines(self, stream_id: str, limit: int = 8) -> tuple[str, ...]:
         return tuple(f"{t.speaker_label}: {t.content}" for t in self.get_recent_turns(stream_id, limit))
 
-    async def update_observed_entity(self, stream_id: str, entity: ObservedEntityState) -> None:
-        self._global_entities[entity.entity_id] = entity
+    async def update_observed_entity(
+        self,
+        stream_id: str,
+        entity: ObservedEntityState,
+        *,
+        ephemeral: bool = False,
+    ) -> None:
         sit = self.ensure_stream(stream_id)
+        self._global_entities[entity.entity_id] = entity
         for sid, s in list(self._situations.items()):
             merged = dict(s.observed_entities)
             merged[entity.entity_id] = entity
             self._situations[sid] = s.model_copy(
                 update={"observed_entities": merged, "updated_at": entity.observed_at}
             )
+        if ephemeral or sit.capture_policy == CapturePolicy.NO_STORE:
+            return
         await self._store.upsert_observed_entity(sit.stream_id, entity)
+        await self._store.upsert_stream_situation(self._situations[sit.stream_id])
 
     def set_output_active(self, stream_id: str, active: bool) -> None:
         if active:

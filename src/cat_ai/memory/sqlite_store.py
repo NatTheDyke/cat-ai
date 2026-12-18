@@ -14,6 +14,7 @@ import asyncio
 import json
 import sqlite3
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +30,7 @@ from cat_ai.schemas.executive import (
     PendingConfirmation,
     PreApprovedAction,
 )
-from cat_ai.schemas.state import ObservedEntityState, WatchItem
+from cat_ai.schemas.state import ObservedEntityState, SituationalState, WatchItem
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS persons (
@@ -218,6 +219,16 @@ CREATE TABLE IF NOT EXISTS observed_entities (
     uncertainty TEXT NOT NULL DEFAULT 'authoritative'
 );
 
+CREATE TABLE IF NOT EXISTS stream_situations (
+    stream_id TEXT PRIMARY KEY,
+    capture_policy TEXT NOT NULL,
+    audience_mode TEXT NOT NULL,
+    known_audience_ids_json TEXT NOT NULL,
+    floor_holder_person_id TEXT,
+    last_ai_utterance_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS reminders (
     reminder_id TEXT PRIMARY KEY,
     goal_id TEXT,
@@ -301,11 +312,41 @@ class SqliteCognitiveStore:
         self.db_path = Path(db_path)
         self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
+        self._purge_fence_checker: Callable[[list[str]], bool] | None = None
 
     @property
     def write_lock(self) -> asyncio.Lock:
         """Serializes multi-statement SQLite transactions across concurrent async tasks (M1)."""
         return self._write_lock
+
+    def set_purge_fence_checker(self, checker: Callable[[list[str]], bool]) -> None:
+        """Register a Purge Fence callback evaluated inside write_lock before writes (HIGH-1)."""
+        self._purge_fence_checker = checker
+
+    def _is_fenced(self, ids: Sequence[str | None]) -> bool:
+        if self._purge_fence_checker is None:
+            return False
+        clean = [str(i) for i in ids if i]
+        if not clean:
+            return False
+        return bool(self._purge_fence_checker(clean))
+
+    def is_fenced(self, ids: Sequence[str | None]) -> bool:
+        """Return True if any non-null ID in `ids` is blocked by the registered Purge Fence."""
+        return self._is_fenced(ids)
+
+    async def _any_row_tombstoned(
+        self, table: str, id_col: str, ids: Sequence[str | None]
+    ) -> bool:
+        clean = [str(i) for i in ids if i]
+        if not clean:
+            return False
+        ph = ",".join("?" for _ in clean)
+        cur = await self.conn.execute(
+            f"SELECT 1 FROM {table} WHERE {id_col} IN ({ph}) AND tombstoned_at IS NOT NULL LIMIT 1",
+            clean,
+        )
+        return (await cur.fetchone()) is not None
 
     async def open(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -428,11 +469,11 @@ class SqliteCognitiveStore:
                    p.first_seen_at, p.last_seen_at, pi.confidence
             FROM person_identities pi
             JOIN persons p ON p.person_id = pi.person_id
-            WHERE (pi.channel = ? OR pi.channel = '*') AND lower(pi.external_id) = lower(?)
-            ORDER BY CASE WHEN pi.channel = ? THEN 0 ELSE 1 END, pi.confidence DESC
+            WHERE pi.channel = ? AND lower(pi.external_id) = lower(?)
+            ORDER BY pi.confidence DESC
             LIMIT 1
             """,
-            (channel, external_id, channel),
+            (channel, external_id),
         )
         row = await cur.fetchone()
         if row is None:
@@ -442,26 +483,33 @@ class SqliteCognitiveStore:
             float(row[6]),
         )
 
-    async def find_person_by_alias(self, alias: str) -> tuple[PersonRecord, float] | None:
+    async def find_persons_by_alias(self, alias: str) -> list[tuple[PersonRecord, float]]:
+        """Return ALL distinct persons matching alias or display_name, ordered by max confidence DESC (M8)."""
         cur = await self.conn.execute(
             """
             SELECT p.person_id, p.display_name, p.permission_tier, p.notes,
-                   p.first_seen_at, p.last_seen_at, pi.confidence
-            FROM person_identities pi
-            JOIN persons p ON p.person_id = pi.person_id
+                   p.first_seen_at, p.last_seen_at,
+                   MAX(COALESCE(pi.confidence, 1.0)) AS max_conf
+            FROM persons p
+            LEFT JOIN person_identities pi ON pi.person_id = p.person_id
             WHERE lower(pi.alias) = lower(?) OR lower(p.display_name) = lower(?)
-            ORDER BY pi.confidence DESC
-            LIMIT 1
+            GROUP BY p.person_id, p.display_name, p.permission_tier, p.notes,
+                     p.first_seen_at, p.last_seen_at
+            ORDER BY max_conf DESC, p.person_id ASC
             """,
             (alias, alias),
         )
-        row = await cur.fetchone()
-        if row is None:
-            return None
-        return (
-            PersonRecord(row[0], row[1], PermissionTier(row[2]), row[3], row[4], row[5]),
-            float(row[6]),
-        )
+        return [
+            (
+                PersonRecord(r[0], r[1], PermissionTier(r[2]), r[3], r[4], r[5]),
+                float(r[6]),
+            )
+            for r in await cur.fetchall()
+        ]
+
+    async def find_person_by_alias(self, alias: str) -> tuple[PersonRecord, float] | None:
+        matches = await self.find_persons_by_alias(alias)
+        return matches[0] if matches else None
 
     async def list_owners(self) -> tuple[str, ...]:
         cur = await self.conn.execute(
@@ -503,12 +551,21 @@ class SqliteCognitiveStore:
         trainable: bool = False,
         retention_expires_at: datetime | None = None,
         capture_policy: CapturePolicy = CapturePolicy.NORMAL,
+        parent_event_ids: Sequence[str] = (),
     ) -> bool:
         if capture_policy == CapturePolicy.NO_STORE:
             return False
         ts = to_utc_iso(event_timestamp)
         exp = to_utc_iso(retention_expires_at) if retention_expires_at is not None else None
         async with self._write_lock:
+            if self._is_fenced([event_id, goal_id, *(str(p) for p in parent_event_ids)]):
+                return False
+            if await self._any_row_tombstoned("goals", "goal_id", [goal_id]):
+                return False
+            if await self._any_row_tombstoned(
+                "short_term_events", "event_id", [event_id, *parent_event_ids]
+            ):
+                return False
             await self.conn.execute(
                 """
                 INSERT INTO short_term_events (
@@ -545,10 +602,12 @@ class SqliteCognitiveStore:
 
     async def update_short_term_event_parsed(
         self, event_id: str, parsed_json: dict[str, Any]
-    ) -> None:
-        """Persist Stage 2 FullParseLLMOutput onto an existing non-tombstoned STM row (Review S3)."""
+    ) -> bool:
+        """Persist Stage 2 FullParseLLMOutput onto an existing non-tombstoned STM row (Review S3 / HIGH-1)."""
         async with self._write_lock:
-            await self.conn.execute(
+            if self._is_fenced([event_id]):
+                return False
+            cur = await self.conn.execute(
                 """
                 UPDATE short_term_events
                 SET parsed_json = ?
@@ -557,6 +616,7 @@ class SqliteCognitiveStore:
                 (json.dumps(parsed_json, default=str), event_id),
             )
             await self.conn.commit()
+            return cur.rowcount > 0
 
     async def search_stm_fts(
         self,
@@ -660,9 +720,11 @@ class SqliteCognitiveStore:
         child_id: str,
         child_kind: str,
         now: datetime | None = None,
-    ) -> None:
+    ) -> bool:
         ts = to_utc_iso(now or utc_now())
         async with self._write_lock:
+            if self._is_fenced([parent_id, child_id]):
+                return False
             await self.conn.execute(
                 """
                 INSERT OR IGNORE INTO derivation_edges (
@@ -672,6 +734,28 @@ class SqliteCognitiveStore:
                 (parent_id, parent_kind, child_id, child_kind, ts),
             )
             await self.conn.commit()
+        return True
+
+    async def list_parent_events_for_node(self, child_id: str) -> tuple[str, ...]:
+        """Walk DERIVATION_EDGES upwards to find all ancestor short_term_event IDs (HIGH-2)."""
+        visited: set[str] = {str(child_id)}
+        queue: deque[str] = deque([str(child_id)])
+        parent_events: list[str] = []
+        seen_events: set[str] = set()
+        while queue:
+            cid = queue.popleft()
+            cur = await self.conn.execute(
+                "SELECT parent_id, parent_kind FROM derivation_edges WHERE child_id = ?",
+                (cid,),
+            )
+            for parent_id, parent_kind in await cur.fetchall():
+                if parent_kind == "short_term_event" and parent_id not in seen_events:
+                    seen_events.add(parent_id)
+                    parent_events.append(parent_id)
+                if parent_id not in visited:
+                    visited.add(parent_id)
+                    queue.append(parent_id)
+        return tuple(parent_events)
 
     async def collect_descendants(self, root_ids: list[str]) -> dict[str, set[str]]:
         """Walk DERIVATION_EDGES breadth-first to find every derived child grouped by kind."""
@@ -695,12 +779,18 @@ class SqliteCognitiveStore:
     # Goals, Write-Ahead ActionRecords & PendingConfirmations
     # ------------------------------------------------------------------
 
-    async def upsert_goal(self, goal: GoalRecord) -> None:
+    async def upsert_goal(
+        self, goal: GoalRecord, *, source_event_ids: Sequence[str] = ()
+    ) -> bool:
         preapproved_json = json.dumps(
             [p.model_dump(mode="json") for p in goal.preapproved_actions]
         )
         async with self._write_lock:
-            await self.conn.execute(
+            if self._is_fenced([str(goal.goal_id), *(str(e) for e in source_event_ids)]):
+                return False
+            if await self._any_row_tombstoned("short_term_events", "event_id", source_event_ids):
+                return False
+            cur = await self.conn.execute(
                 """
                 INSERT INTO goals (
                     goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
@@ -712,6 +802,7 @@ class SqliteCognitiveStore:
                     preapproved_actions_json = excluded.preapproved_actions_json,
                     status = excluded.status,
                     updated_at = excluded.updated_at
+                WHERE goals.tombstoned_at IS NULL
                 """,
                 (
                     str(goal.goal_id),
@@ -727,6 +818,7 @@ class SqliteCognitiveStore:
                 ),
             )
             await self.conn.commit()
+            return cur.rowcount > 0
 
     def _row_to_goal(self, row: tuple[Any, ...], action_ids: tuple[UUID, ...] = ()) -> GoalRecord:
         raw_pre = json.loads(row[6]) if row[6] else []
@@ -794,9 +886,19 @@ class SqliteCognitiveStore:
             out.append(self._row_to_goal(r, tuple(a.action_id for a in actions)))
         return out
 
-    async def upsert_action_record(self, action: ActionRecord) -> None:
+    async def upsert_action_record(
+        self, action: ActionRecord, *, source_event_ids: Sequence[str] = ()
+    ) -> bool:
         async with self._write_lock:
-            await self.conn.execute(
+            if self._is_fenced(
+                [str(action.action_id), str(action.goal_id), *(str(e) for e in source_event_ids)]
+            ):
+                return False
+            if await self._any_row_tombstoned("goals", "goal_id", [str(action.goal_id)]):
+                return False
+            if await self._any_row_tombstoned("short_term_events", "event_id", source_event_ids):
+                return False
+            cur = await self.conn.execute(
                 """
                 INSERT INTO action_records (
                     action_id, idempotency_key, goal_id, goal_version, toolset, tool_name,
@@ -807,6 +909,7 @@ class SqliteCognitiveStore:
                     state = excluded.state,
                     receipt_summary = excluded.receipt_summary,
                     updated_at = excluded.updated_at
+                WHERE action_records.tombstoned_at IS NULL
                 """,
                 (
                     str(action.action_id),
@@ -826,6 +929,7 @@ class SqliteCognitiveStore:
                 ),
             )
             await self.conn.commit()
+            return cur.rowcount > 0
 
     def _row_to_action(self, r: tuple[Any, ...]) -> ActionRecord:
         return ActionRecord(
@@ -887,9 +991,26 @@ class SqliteCognitiveStore:
         )
         return [self._row_to_action(r) for r in await cur.fetchall()]
 
-    async def upsert_pending_confirmation(self, conf: PendingConfirmation) -> None:
+    async def upsert_pending_confirmation(
+        self, conf: PendingConfirmation, *, source_event_ids: Sequence[str] = ()
+    ) -> bool:
         async with self._write_lock:
-            await self.conn.execute(
+            if self._is_fenced(
+                [
+                    str(conf.confirmation_id),
+                    str(conf.action_id),
+                    str(conf.goal_id),
+                    *(str(e) for e in source_event_ids),
+                ]
+            ):
+                return False
+            if await self._any_row_tombstoned("goals", "goal_id", [str(conf.goal_id)]):
+                return False
+            if await self._any_row_tombstoned("action_records", "action_id", [str(conf.action_id)]):
+                return False
+            if await self._any_row_tombstoned("short_term_events", "event_id", source_event_ids):
+                return False
+            cur = await self.conn.execute(
                 """
                 INSERT INTO pending_confirmations (
                     confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
@@ -917,6 +1038,7 @@ class SqliteCognitiveStore:
                 ),
             )
             await self.conn.commit()
+            return cur.rowcount > 0
 
     async def delete_pending_confirmation(self, confirmation_id: UUID) -> None:
         async with self._write_lock:
@@ -977,9 +1099,23 @@ class SqliteCognitiveStore:
     # WatchItems & ObservedEntities (Present-State Checkpointing)
     # ------------------------------------------------------------------
 
-    async def upsert_watch_item(self, item: WatchItem) -> None:
+    async def upsert_watch_item(
+        self, item: WatchItem, *, source_event_ids: Sequence[str] = ()
+    ) -> bool:
+        goal_id = str(item.source_goal_id) if item.source_goal_id else None
+        event_id = str(item.source_event_id) if item.source_event_id else None
         async with self._write_lock:
-            await self.conn.execute(
+            if self._is_fenced(
+                [str(item.watch_id), goal_id, event_id, *(str(e) for e in source_event_ids)]
+            ):
+                return False
+            if await self._any_row_tombstoned("goals", "goal_id", [goal_id]):
+                return False
+            if await self._any_row_tombstoned(
+                "short_term_events", "event_id", [event_id, *source_event_ids]
+            ):
+                return False
+            cur = await self.conn.execute(
                 """
                 INSERT INTO watch_items (
                     watch_id, source_goal_id, source_event_id, owner_person_id, visibility_scope,
@@ -990,11 +1126,12 @@ class SqliteCognitiveStore:
                     description = excluded.description,
                     fired_at = excluded.fired_at,
                     expires_at = excluded.expires_at
+                WHERE watch_items.tombstoned_at IS NULL
                 """,
                 (
                     str(item.watch_id),
-                    str(item.source_goal_id) if item.source_goal_id else None,
-                    str(item.source_event_id) if item.source_event_id else None,
+                    goal_id,
+                    event_id,
                     item.owner_person_id,
                     item.visibility_scope,
                     item.delivery_policy,
@@ -1006,6 +1143,43 @@ class SqliteCognitiveStore:
                     to_utc_iso(item.fired_at) if item.fired_at else None,
                     to_utc_iso(item.expires_at) if item.expires_at else None,
                 ),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def mark_watch_item_fired(
+        self, watch_id: UUID | str, *, fired_at: datetime | None = None
+    ) -> bool:
+        """Update fired_at on an existing non-tombstoned WatchItem respecting Purge Fence (HIGH-1)."""
+        ts = to_utc_iso(fired_at or utc_now())
+        wid = str(watch_id)
+        async with self._write_lock:
+            if self._is_fenced([wid]):
+                return False
+            cur = await self.conn.execute(
+                """
+                UPDATE watch_items
+                SET fired_at = ?
+                WHERE watch_id = ? AND tombstoned_at IS NULL
+                """,
+                (ts, wid),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
+
+    async def tombstone_watch_item(
+        self, watch_id: UUID | str, *, now: datetime | None = None
+    ) -> None:
+        """Tombstone an evicted WatchItem so it never resurrects on restart (M4)."""
+        ts = to_utc_iso(now or utc_now())
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE watch_items
+                SET description = '', match_hints_json = '[]', tombstoned_at = ?
+                WHERE watch_id = ? AND tombstoned_at IS NULL
+                """,
+                (ts, str(watch_id)),
             )
             await self.conn.commit()
 
@@ -1093,13 +1267,91 @@ class SqliteCognitiveStore:
             )
         return out
 
+    async def upsert_stream_situation(self, situation: SituationalState) -> None:
+        """Persist per-stream audience_mode, capture_policy, and metadata across restarts (HIGH-5)."""
+        is_no_store = situation.capture_policy == CapturePolicy.NO_STORE
+        floor_holder = None if is_no_store else situation.floor_holder_person_id
+        last_ai_at = (
+            None
+            if is_no_store or situation.last_ai_utterance_at is None
+            else to_utc_iso(situation.last_ai_utterance_at)
+        )
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO stream_situations (
+                    stream_id, capture_policy, audience_mode, known_audience_ids_json,
+                    floor_holder_person_id, last_ai_utterance_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(stream_id) DO UPDATE SET
+                    capture_policy = excluded.capture_policy,
+                    audience_mode = excluded.audience_mode,
+                    known_audience_ids_json = excluded.known_audience_ids_json,
+                    floor_holder_person_id = excluded.floor_holder_person_id,
+                    last_ai_utterance_at = excluded.last_ai_utterance_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    situation.stream_id,
+                    situation.capture_policy.value,
+                    situation.audience_mode,
+                    json.dumps(list(situation.known_audience_ids)),
+                    floor_holder,
+                    last_ai_at,
+                    to_utc_iso(situation.updated_at),
+                ),
+            )
+            await self.conn.commit()
+
+    async def list_stream_situations(self) -> list[SituationalState]:
+        """Restore persisted per-stream SituationalState metadata on startup/restart (HIGH-5)."""
+        cur = await self.conn.execute(
+            """
+            SELECT stream_id, capture_policy, audience_mode, known_audience_ids_json,
+                   floor_holder_person_id, last_ai_utterance_at, updated_at
+            FROM stream_situations
+            ORDER BY stream_id ASC
+            """
+        )
+        out: list[SituationalState] = []
+        for r in await cur.fetchall():
+            out.append(
+                SituationalState(
+                    stream_id=r[0],
+                    capture_policy=CapturePolicy(r[1]),
+                    audience_mode=r[2],
+                    known_audience_ids=tuple(json.loads(r[3])),
+                    floor_holder_person_id=r[4],
+                    last_ai_utterance_at=datetime.fromisoformat(r[5]) if r[5] else None,
+                    updated_at=datetime.fromisoformat(r[6]),
+                )
+            )
+        return out
+
     # ------------------------------------------------------------------
     # Persistent Reminders (Review N3)
     # ------------------------------------------------------------------
 
-    async def upsert_reminder(self, reminder: StoredReminder) -> None:
+    async def upsert_reminder(
+        self, reminder: StoredReminder, *, source_event_ids: Sequence[str] = ()
+    ) -> bool:
         async with self._write_lock:
-            await self.conn.execute(
+            if self._is_fenced(
+                [
+                    reminder.reminder_id,
+                    reminder.goal_id,
+                    reminder.source_event_id,
+                    *(str(e) for e in source_event_ids),
+                ]
+            ):
+                return False
+            if await self._any_row_tombstoned("goals", "goal_id", [reminder.goal_id]):
+                return False
+            if await self._any_row_tombstoned(
+                "short_term_events", "event_id", [reminder.source_event_id, *source_event_ids]
+            ):
+                return False
+            cur = await self.conn.execute(
                 """
                 INSERT INTO reminders (
                     reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
@@ -1109,6 +1361,7 @@ class SqliteCognitiveStore:
                     status = excluded.status,
                     due_at_utc = excluded.due_at_utc,
                     due_at_label = excluded.due_at_label
+                WHERE reminders.tombstoned_at IS NULL
                 """,
                 (
                     reminder.reminder_id,
@@ -1125,14 +1378,18 @@ class SqliteCognitiveStore:
                 ),
             )
             await self.conn.commit()
+            return cur.rowcount > 0
 
-    async def update_reminder_status(self, reminder_id: str, status: str) -> None:
+    async def update_reminder_status(self, reminder_id: str, status: str) -> bool:
         async with self._write_lock:
-            await self.conn.execute(
+            if self._is_fenced([reminder_id]):
+                return False
+            cur = await self.conn.execute(
                 "UPDATE reminders SET status = ? WHERE reminder_id = ? AND tombstoned_at IS NULL",
                 (status, reminder_id),
             )
             await self.conn.commit()
+            return cur.rowcount > 0
 
     async def list_reminders(
         self, *, owner_person_id: str | None = None, status: str | None = "pending"
@@ -1184,14 +1441,22 @@ class SqliteCognitiveStore:
         stage: str,
         payload: dict[str, Any],
         event_id: UUID | str | None = None,
-        context_event_ids: list[str] | tuple[str, ...] = (),
+        context_event_ids: Sequence[str] = (),
         capture_policy: CapturePolicy = CapturePolicy.NORMAL,
         trainable: bool = False,
     ) -> str | None:
         if capture_policy == CapturePolicy.NO_STORE:
             return None
         row_id = str(uuid4())
+        event_id_str = str(event_id) if event_id is not None else None
+        ctx_strs = [str(cid) for cid in (context_event_ids or ())]
         async with self._write_lock:
+            if self._is_fenced([event_id_str, *ctx_strs]):
+                return None
+            if await self._any_row_tombstoned(
+                "short_term_events", "event_id", [event_id_str, *ctx_strs]
+            ):
+                return None
             await self.conn.execute(
                 """
                 INSERT INTO cognitive_traces (
@@ -1201,16 +1466,16 @@ class SqliteCognitiveStore:
                 (
                     row_id,
                     str(trace_id),
-                    str(event_id) if event_id else None,
+                    event_id_str,
                     stage,
                     json.dumps(payload, default=str, ensure_ascii=False),
                     1 if trainable else 0,
                     to_utc_iso(utc_now()),
                 ),
             )
-            linked = {str(cid) for cid in context_event_ids}
-            if event_id is not None:
-                linked.add(str(event_id))
+            linked = set(ctx_strs)
+            if event_id_str is not None:
+                linked.add(event_id_str)
             if linked:
                 await self.conn.executemany(
                     """

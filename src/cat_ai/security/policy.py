@@ -119,27 +119,43 @@ def allowed_visibility_scopes(
     situation: SituationalState,
     *,
     all_members_trusted: bool = False,
+    room_has_untrusted_present: bool = False,
 ) -> tuple[str, ...]:
     """
-    Compute permitted memory visibility scopes strictly from audience_mode (§6.3, HIGH-6).
-    - `private:<person_id>` is NEVER permitted in `partial_unknown` rooms or multi-member channels.
-    - In multi-member `complete_member_list` channels (e.g. Discord with external guests),
-      `"household"` is ONLY included when `all_members_trusted=True` (every member is
-      HOUSEHOLD or OWNER).
+    Compute permitted memory visibility scopes strictly from audience_mode (§6.3, CRITICAL-2).
+    - `private:<person_id>` is ONLY permitted in single-peer `private_dm` or 1-member
+      `complete_member_list`, NEVER in `partial_unknown` rooms or multi-member channels.
+    - In `private_dm` and `complete_member_list`, `"household"` is ONLY included when
+      `known_audience_ids` is non-empty AND `all_members_trusted=True` (every peer/member
+      holds OWNER or HOUSEHOLD tier — never leaked to guest DMs or 1-member guest channels).
+    - In `partial_unknown` rooms, `"household"` is ONLY included when
+      `room_has_untrusted_present=False` (no guest, untrusted, or low-confidence speaker
+      present in the room or adjacency window).
     """
     base = [f"stream:{situation.stream_id}", "public"]
-    if situation.audience_mode == "private_dm" and len(situation.known_audience_ids) == 1:
-        peer = situation.known_audience_ids[0]
-        return (f"private:{peer}", "household", *base)
+    if situation.audience_mode == "private_dm":
+        scopes: list[str] = []
+        if len(situation.known_audience_ids) == 1 and situation.known_audience_ids[0]:
+            scopes.append(f"private:{situation.known_audience_ids[0]}")
+        if len(situation.known_audience_ids) >= 1 and all_members_trusted:
+            scopes.append("household")
+        scopes.extend(base)
+        return tuple(scopes)
     if situation.audience_mode == "complete_member_list":
-        if len(situation.known_audience_ids) == 1:
-            only_member = situation.known_audience_ids[0]
-            return (f"private:{only_member}", "household", *base)
-        if all_members_trusted and len(situation.known_audience_ids) > 1:
+        scopes = []
+        if len(situation.known_audience_ids) == 1 and situation.known_audience_ids[0]:
+            scopes.append(f"private:{situation.known_audience_ids[0]}")
+        if len(situation.known_audience_ids) >= 1 and all_members_trusted:
+            scopes.append("household")
+        scopes.extend(base)
+        return tuple(scopes)
+    # Shared physical room (partial_unknown): never surface private:<person_id>,
+    # and withhold "household" whenever a guest, untrusted, or low-confidence speaker is present.
+    if situation.audience_mode == "partial_unknown":
+        if not room_has_untrusted_present:
             return ("household", *base)
         return tuple(base)
-    # Shared physical room (partial_unknown): never surface private:<person_id>
-    return ("household", *base)
+    return tuple(base)
 
 
 def compute_turn_taint(

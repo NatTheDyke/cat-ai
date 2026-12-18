@@ -7,7 +7,8 @@ ExecutiveFunction on Pinned Slot 1 (ARCHITECTURE.md v2.2 §4.3, §8, §9).
 - Pre-generation thinking budget via unified /apply-template + /completion thinking cap
 - Live SafeReplyStreamer token streaming for tool-free stances with clean SpeechStop abort (HIGH-3)
 - GBNF-enforced discriminated union (`ExecutiveLLMOutput`) preventing premature action claims
-- Lightweight post-check detector for ungrounded action claims on tool-free turns
+- Lightweight post-check detector for ungrounded action claims whenever no mutating
+  SUCCEEDED receipt exists in the turn (HIGH-3)
 """
 
 from __future__ import annotations
@@ -23,7 +24,11 @@ from cat_ai.config import RoleModelConfig, ServerLaunchConfig
 from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
 from cat_ai.runtime.json_streamer import SafeReplyStreamer
 from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.schemas.common import ActionState, ToolRiskTier
 from cat_ai.schemas.executive import (
+    AckAndWorkOutput,
+    AskConfirmOutput,
+    ClarifyOutput,
     ExecutiveLLMOutput,
     ObserveOnlyOutput,
     RespondOutput,
@@ -34,19 +39,29 @@ from cat_ai.schemas.executive import (
 # Conservative character-per-token ratio (handles dense code/JSON/logs safely — Review M8)
 _CHARS_PER_TOKEN = 2.8
 
-# Catches hallucinated action-success claims when zero tool receipts exist on a tool-free turn
+# Catches hallucinated action-success claims when no mutating SUCCEEDED receipt exists (HIGH-3)
 _UNGROUNDED_CLAIM_RE = re.compile(
     r"\b(?:i(?:'ve| have)?\s+(?:just\s+)?(?:set|changed|bumped|adjusted|toggled|turned|"
-    r"unlocked|locked|disarmed|created|added|deleted|scheduled)\s+"
-    r"(?:the\s+|your\s+)?(?:thermostat|heat|temperature|lights?|lamp|door|alarm|reminder|timer))\b",
+    r"unlocked|locked|disarmed|created|added|deleted|removed|scheduled)\s+"
+    r"(?:(?:on|off|up|down)\s+)?"
+    r"(?:(?:the|your|my|our|a|an|that|this)\s+)?"
+    r"(?:(?!about\b|for\b|to\b|with\b|from\b|if\b|not\b|never\b)[a-z0-9_'-]+\s+){0,3}"
+    r"(?:thermostat|heat|temperature|lights?|lamp|door|lock|alarm|reminder|timer))\b",
+    re.IGNORECASE,
+)
+_NON_ASSERTIVE_PREFIX_RE = re.compile(
+    r"(?:\b(?:can|could|may|might|shall|should|will|would|if|before|until|unless|whether)\s+)$",
     re.IGNORECASE,
 )
 
 
 def detect_ungrounded_action_claim(text: str) -> str | None:
-    """Return the matched phrase if a tool-free reply claims an unexecuted state change."""
-    match = _UNGROUNDED_CLAIM_RE.search(text)
-    return match.group(0) if match else None
+    """Return the matched phrase if a reply claims an unexecuted state change."""
+    for match in _UNGROUNDED_CLAIM_RE.finditer(text):
+        if _NON_ASSERTIVE_PREFIX_RE.search(text[: match.start()]):
+            continue
+        return match.group(0)
+    return None
 
 
 @dataclass(frozen=True)
@@ -335,9 +350,24 @@ class ExecutiveFunction:
                 streamable_reply="I hit a formatting snag while planning—could you rephrase that?"
             )
 
+        policy = getattr(self._mcp, "policy", None)
+        if policy is None:
+            policy = getattr(self._mcp, "_policy", None)
+        has_mutating_success = any(
+            r.action.state == ActionState.SUCCEEDED
+            and policy is not None
+            and policy.risk_tier_for(r.action.tool_name) != ToolRiskTier.READ_ONLY
+            for r in receipts
+        )
+        reply_text: str | None = None
+        if isinstance(
+            parsed, (RespondOutput, ClarifyOutput, AskConfirmOutput, AckAndWorkOutput)
+        ):
+            reply_text = parsed.streamable_reply or None
+
         ungrounded: str | None = None
-        if not receipts and isinstance(parsed, RespondOutput):
-            ungrounded = detect_ungrounded_action_claim(parsed.streamable_reply)
+        if not has_mutating_success and reply_text:
+            ungrounded = detect_ungrounded_action_claim(reply_text)
 
         return ExecutiveCallResult(
             output=parsed,

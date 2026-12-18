@@ -51,11 +51,16 @@ class ActionLedger:
             created_at=ts,
             updated_at=ts,
         )
+        src_ids = (source_event_id,) if source_event_id is not None else ()
+        if self._store.is_fenced([str(action.action_id), str(goal_id), *src_ids]):
+            return action
         if ephemeral:
             self._ephemeral_actions[action.action_id] = action
             return action
 
-        await self._store.upsert_action_record(action)
+        persisted = await self._store.upsert_action_record(action, source_event_ids=src_ids)
+        if not persisted:
+            return action
         await self._store.add_derivation_edge(
             parent_id=str(goal_id),
             parent_kind="goal",

@@ -389,11 +389,14 @@ class PersonalMcpServer:
                 created_at=to_utc_iso(ts),
                 ephemeral=ephemeral,
             )
-            self._reminders[rid] = entry
+            if self._store is not None and self._store.is_fenced(
+                [rid, entry.goal_id, source_event_id]
+            ):
+                return {"ok": False, "reason": "purged_by_privacy_fence"}
 
             # Review CRITICAL-3: NO_STORE / ephemeral turns never persist secrets to SQLite
             if self._store is not None and not ephemeral:
-                await self._store.upsert_reminder(
+                persisted = await self._store.upsert_reminder(
                     StoredReminder(
                         reminder_id=entry.reminder_id,
                         goal_id=entry.goal_id,
@@ -408,6 +411,8 @@ class PersonalMcpServer:
                         created_at=entry.created_at,
                     )
                 )
+                if not persisted:
+                    return {"ok": False, "reason": "purged_by_privacy_fence"}
                 if source_event_id is not None:
                     await self._store.add_derivation_edge(
                         parent_id=source_event_id,
@@ -424,6 +429,10 @@ class PersonalMcpServer:
                         child_kind="reminder",
                         now=ts,
                     )
+                if self._store.is_fenced([rid, entry.goal_id, source_event_id]):
+                    return {"ok": False, "reason": "purged_by_privacy_fence"}
+
+            self._reminders[rid] = entry
 
             scheduled = False
             if due_utc is not None:
@@ -513,15 +522,22 @@ class PersonalMcpServer:
         self._reminders.pop(entry.reminder_id, None)
         if self._store is not None and not entry.ephemeral:
             await self._store.update_reminder_status(entry.reminder_id, "fired")
+        parsed_goal_id: UUID | None = None
+        if entry.goal_id:
+            try:
+                parsed_goal_id = UUID(entry.goal_id)
+            except ValueError:
+                parsed_goal_id = None
         await self._bus.publish_internal(
             InternalEvent(
                 cause="timer_fired",
-                goal_id=UUID(entry.goal_id) if entry.goal_id else None,
+                goal_id=parsed_goal_id,
                 stream_id=entry.stream_id,
                 priority="high",
                 rate_limit_key=f"timer:{entry.reminder_id}",
                 payload={
                     "reminder_id": entry.reminder_id,
+                    "goal_id": entry.goal_id,
                     "owner_person_id": entry.owner_person_id,
                     "visibility_scope": entry.visibility_scope,
                     "source_event_id": entry.source_event_id,

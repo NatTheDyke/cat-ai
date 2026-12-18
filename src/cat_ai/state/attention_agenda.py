@@ -12,7 +12,7 @@ from uuid import UUID
 
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import utc_now
-from cat_ai.schemas.state import AttentionAgenda, WatchItem
+from cat_ai.schemas.state import AttentionAgenda, SituationalState, WatchItem
 
 
 class AttentionAgendaManager:
@@ -23,25 +23,42 @@ class AttentionAgendaManager:
         self._max_items = max_items
         self._items: dict[UUID, WatchItem] = {}
 
-    async def load_from_store(self) -> None:
-        """Restore persisted non-tombstoned WatchItems on startup/restart."""
+    async def load_from_store(self, now: datetime | None = None) -> None:
+        """Restore persisted non-tombstoned, non-expired WatchItems on startup/restart (M4)."""
+        ts = now or utc_now()
         self._items.clear()
+        priority_rank = {"high": 0, "normal": 1, "low": 2}
+        loaded: list[WatchItem] = []
         for item in await self._store.list_watch_items():
+            if item.expires_at is not None and item.expires_at <= ts:
+                continue
+            loaded.append(item)
+        loaded.sort(key=lambda w: (priority_rank[w.priority], str(w.watch_id)))
+        for item in loaded[: self._max_items]:
             self._items[item.watch_id] = item
 
     async def add_watch_item(self, item: WatchItem) -> WatchItem:
-        """Persist a new WatchItem, enforcing the hard cap of max_items."""
+        """Persist a new WatchItem, enforcing the hard cap of max_items (M4)."""
+        fenced_ids = [
+            str(item.watch_id),
+            str(item.source_goal_id) if item.source_goal_id else None,
+            str(item.source_event_id) if item.source_event_id else None,
+        ]
+        persisted = await self._store.upsert_watch_item(item)
+        if not persisted:
+            self._items.pop(item.watch_id, None)
+            return item
+
         if len(self._items) >= self._max_items and item.watch_id not in self._items:
-            # Drop lowest-priority oldest item to preserve hard prefix token budget
+            # Drop lowest-priority oldest item from RAM AND tombstone in SQLite so it never resurrects (M4)
             priority_rank = {"high": 0, "normal": 1, "low": 2}
             victim = max(
                 self._items.values(),
                 key=lambda w: (priority_rank[w.priority], str(w.watch_id)),
             )
             self._items.pop(victim.watch_id, None)
+            await self._store.tombstone_watch_item(victim.watch_id)
 
-        self._items[item.watch_id] = item
-        await self._store.upsert_watch_item(item)
         if item.source_event_id is not None:
             await self._store.add_derivation_edge(
                 parent_id=str(item.source_event_id),
@@ -56,16 +73,26 @@ class AttentionAgendaManager:
                 child_id=str(item.watch_id),
                 child_kind="watch_item",
             )
+        if not self._store.is_fenced(fenced_ids):
+            self._items[item.watch_id] = item
         return item
 
-    async def mark_fired(self, watch_id: UUID, *, now: datetime | None = None) -> WatchItem | None:
-        """Stamp fired_at in RAM and SQLite so the item enters cooldown."""
+    async def mark_fired(
+        self,
+        watch_id: UUID,
+        *,
+        now: datetime | None = None,
+        persist: bool = True,
+    ) -> WatchItem | None:
+        """Stamp fired_at in RAM (and SQLite unless persist=False for NO_STORE turns)."""
         item = self._items.get(watch_id)
         if item is None:
             return None
-        updated = item.model_copy(update={"fired_at": now or utc_now()})
+        ts = now or utc_now()
+        updated = item.model_copy(update={"fired_at": ts})
         self._items[watch_id] = updated
-        await self._store.upsert_watch_item(updated)
+        if persist:
+            await self._store.mark_watch_item_fired(watch_id, fired_at=ts)
         return updated
 
     def active_agenda(self, *, now: datetime | None = None) -> AttentionAgenda:
@@ -83,6 +110,31 @@ class AttentionAgendaManager:
             eligible.append(item)
         eligible.sort(key=lambda w: (priority_rank[w.priority], str(w.watch_id)))
         return AttentionAgenda(items=tuple(eligible[: self._max_items]), updated_at=ts)
+
+    def eligible_agenda(
+        self,
+        *,
+        situation: SituationalState,
+        now: datetime | None = None,
+    ) -> AttentionAgenda:
+        """Return active WatchItems filtered strictly by stream audience eligibility (CRITICAL-1)."""
+        active = self.active_agenda(now=now)
+        filtered: list[WatchItem] = []
+        for item in active.items:
+            scope = item.visibility_scope
+            if scope.startswith("private:"):
+                owner = scope.split(":", 1)[1]
+                if situation.audience_mode == "partial_unknown":
+                    pass
+                elif situation.audience_mode in ("private_dm", "complete_member_list"):
+                    if not owner or owner not in situation.known_audience_ids:
+                        continue
+                else:
+                    continue
+            elif scope.startswith("stream:") and scope != f"stream:{situation.stream_id}":
+                continue
+            filtered.append(item)
+        return AttentionAgenda(items=tuple(filtered), updated_at=active.updated_at)
 
     def evict_ids(self, purged_ids: set[str]) -> int:
         """Drop any tombstoned watch items from RAM immediately."""

@@ -5,7 +5,7 @@ in-RAM Purge Fence, retention sweeper, and WAL truncation (ARCHITECTURE.md v2.2 
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -41,12 +41,13 @@ class PrivacyManager:
         self._store = store
         self._on_ram_evict = on_ram_evict
         self._purge_fence: set[str] = set()
+        self._store.set_purge_fence_checker(self.any_parent_fenced)
 
     def is_fenced(self, record_id: str) -> bool:
         """Return True if a record (or its parent) was recently purged."""
         return record_id in self._purge_fence
 
-    def any_parent_fenced(self, parent_ids: list[str]) -> bool:
+    def any_parent_fenced(self, parent_ids: Sequence[str]) -> bool:
         return any(pid in self._purge_fence for pid in parent_ids)
 
     def add_to_purge_fence(self, record_ids: set[str] | list[str]) -> None:
@@ -69,33 +70,20 @@ class PrivacyManager:
             return PurgeReport((), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, True)
 
         now_iso = to_utc_iso(now or utc_now())
-        descendants = await self._store.collect_descendants(event_ids)
+        root_ids = [str(eid) for eid in event_ids]
 
-        stm_ids = set(event_ids) | descendants.get("short_term_event", set())
-        goal_ids = descendants.get("goal", set())
-        action_ids = descendants.get("action_record", set())
-        conf_ids = descendants.get("pending_confirmation", set())
-        watch_ids = descendants.get("watch_item", set())
-        reminder_ids = descendants.get("reminder", set())
-        belief_ids = descendants.get("belief_assertion", set())
-        episode_ids = descendants.get("ltm_episode", set())
-        trace_row_ids = descendants.get("cognitive_trace", set())
-
-        # Populate Purge Fence immediately so concurrent tasks cannot re-insert
-        all_purged = (
-            stm_ids
-            | goal_ids
-            | action_ids
-            | conf_ids
-            | watch_ids
-            | reminder_ids
-            | belief_ids
-            | episode_ids
-            | trace_row_ids
-        )
-        self._purge_fence.update(all_purged)
+        # Populate Purge Fence immediately with root_ids BEFORE awaiting write_lock
+        # so concurrent tasks see the root fence immediately (HIGH-1).
+        self._purge_fence.update(root_ids)
 
         conn = self._store.conn
+
+        async def _select_ids(sql_template: str, ids: set[str]) -> set[str]:
+            if not ids:
+                return set()
+            ph = ",".join("?" for _ in ids)
+            cur = await conn.execute(sql_template.format(ph=ph), list(ids))
+            return {r[0] for r in await cur.fetchall()}
 
         async def _wipe(sql_template: str, ids: set[str], extra_params: list[str]) -> int:
             if not ids:
@@ -105,6 +93,80 @@ class PrivacyManager:
             return cur.rowcount
 
         async with self._store.write_lock:
+            # Walk DERIVATION_EDGES INSIDE write_lock so no concurrent writer can
+            # slip a new edge in between discovery and deletion (HIGH-1).
+            descendants = await self._store.collect_descendants(root_ids)
+
+            stm_ids = set(root_ids) | set(descendants.get("short_term_event", set()))
+            goal_ids = set(descendants.get("goal", set()))
+            action_ids = set(descendants.get("action_record", set()))
+            conf_ids = set(descendants.get("pending_confirmation", set()))
+            watch_ids = set(descendants.get("watch_item", set()))
+            reminder_ids = set(descendants.get("reminder", set()))
+            belief_ids = set(descendants.get("belief_assertion", set()))
+            episode_ids = set(descendants.get("ltm_episode", set()))
+            trace_row_ids = set(descendants.get("cognitive_trace", set()))
+
+            # Collect FK-matched rows BEFORE updating Purge Fence and wiping so
+            # both the Purge Fence and RAM eviction cover every wiped record (HIGH-1/HIGH-2).
+            if goal_ids:
+                action_ids |= await _select_ids(
+                    "SELECT action_id FROM action_records WHERE goal_id IN ({ph})",
+                    goal_ids,
+                )
+                conf_ids |= await _select_ids(
+                    "SELECT confirmation_id FROM pending_confirmations WHERE goal_id IN ({ph})",
+                    goal_ids,
+                )
+                watch_ids |= await _select_ids(
+                    "SELECT watch_id FROM watch_items WHERE source_goal_id IN ({ph})",
+                    goal_ids,
+                )
+                reminder_ids |= await _select_ids(
+                    "SELECT reminder_id FROM reminders WHERE goal_id IN ({ph})",
+                    goal_ids,
+                )
+            if action_ids:
+                conf_ids |= await _select_ids(
+                    "SELECT confirmation_id FROM pending_confirmations WHERE action_id IN ({ph})",
+                    action_ids,
+                )
+            if stm_ids:
+                watch_ids |= await _select_ids(
+                    "SELECT watch_id FROM watch_items WHERE source_event_id IN ({ph})",
+                    stm_ids,
+                )
+                reminder_ids |= await _select_ids(
+                    "SELECT reminder_id FROM reminders WHERE source_event_id IN ({ph})",
+                    stm_ids,
+                )
+                ph_stm = ",".join("?" for _ in stm_ids)
+                cur_tr = await conn.execute(
+                    f"""
+                    SELECT trace_row_id FROM cognitive_traces
+                    WHERE event_id IN ({ph_stm})
+                       OR trace_row_id IN (
+                           SELECT trace_row_id FROM trace_context_events
+                           WHERE context_event_id IN ({ph_stm})
+                       )
+                    """,
+                    [*stm_ids, *stm_ids],
+                )
+                trace_row_ids |= {r[0] for r in await cur_tr.fetchall()}
+
+            all_purged = (
+                stm_ids
+                | goal_ids
+                | action_ids
+                | conf_ids
+                | watch_ids
+                | reminder_ids
+                | belief_ids
+                | episode_ids
+                | trace_row_ids
+            )
+            self._purge_fence.update(all_purged)
+
             stm_purged = await _wipe(
                 """
                 UPDATE short_term_events
@@ -132,13 +194,25 @@ class PrivacyManager:
             actions_purged = await _wipe(
                 """
                 UPDATE action_records
-                SET arguments_json = '{{}}', receipt_summary = NULL, tombstoned_at = ?, updated_at = ?
+                SET arguments_json = '{{}}', target_resource = NULL, receipt_summary = NULL,
+                    reconciliation_hint = NULL, tombstoned_at = ?, updated_at = ?
                 WHERE action_id IN ({ph}) AND tombstoned_at IS NULL
                 """,
                 action_ids,
                 [now_iso, now_iso],
             )
-            # Also delete pending confirmations linked by goal_id or explicit confirmation_id
+            if goal_ids:
+                actions_purged += await _wipe(
+                    """
+                    UPDATE action_records
+                    SET arguments_json = '{{}}', target_resource = NULL, receipt_summary = NULL,
+                        reconciliation_hint = NULL, tombstoned_at = ?, updated_at = ?
+                    WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    goal_ids,
+                    [now_iso, now_iso],
+                )
+            # Also delete pending confirmations linked by confirmation_id, goal_id, or action_id
             confs_del = await _wipe(
                 "DELETE FROM pending_confirmations WHERE confirmation_id IN ({ph})",
                 conf_ids,
@@ -148,6 +222,12 @@ class PrivacyManager:
                 confs_del += await _wipe(
                     "DELETE FROM pending_confirmations WHERE goal_id IN ({ph})",
                     goal_ids,
+                    [],
+                )
+            if action_ids:
+                confs_del += await _wipe(
+                    "DELETE FROM pending_confirmations WHERE action_id IN ({ph})",
+                    action_ids,
                     [],
                 )
             watch_purged = 0
@@ -187,7 +267,7 @@ class PrivacyManager:
                 reminders_purged += await _wipe(
                     """
                     UPDATE reminders
-                    SET text = '', status = 'deleted', tombstoned_at = ?
+                    SET text = '', due_at_label = '', status = 'deleted', tombstoned_at = ?
                     WHERE reminder_id IN ({ph}) AND tombstoned_at IS NULL
                     """,
                     reminder_ids,
@@ -197,7 +277,7 @@ class PrivacyManager:
                 reminders_purged += await _wipe(
                     """
                     UPDATE reminders
-                    SET text = '', status = 'deleted', tombstoned_at = ?
+                    SET text = '', due_at_label = '', status = 'deleted', tombstoned_at = ?
                     WHERE source_event_id IN ({ph}) AND tombstoned_at IS NULL
                     """,
                     stm_ids,
@@ -207,7 +287,7 @@ class PrivacyManager:
                 reminders_purged += await _wipe(
                     """
                     UPDATE reminders
-                    SET text = '', status = 'deleted', tombstoned_at = ?
+                    SET text = '', due_at_label = '', status = 'deleted', tombstoned_at = ?
                     WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
                     """,
                     goal_ids,
@@ -217,7 +297,8 @@ class PrivacyManager:
             beliefs_purged = await _wipe(
                 """
                 UPDATE belief_assertions
-                SET object_value = '', assertion_status = 'retracted',
+                SET subject_key = '', predicate = '', object_value = '',
+                    assertion_status = 'retracted',
                     invalidated_at = ?, tombstoned_at = ?
                 WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL
                 """,
@@ -235,6 +316,21 @@ class PrivacyManager:
             )
 
             traces_purged = 0
+            if trace_row_ids:
+                traces_purged += await _wipe(
+                    """
+                    UPDATE cognitive_traces
+                    SET payload_json = '{{}}', trainable = 0, tombstoned_at = ?
+                    WHERE trace_row_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    trace_row_ids,
+                    [now_iso],
+                )
+                await _wipe(
+                    "DELETE FROM trace_context_events WHERE trace_row_id IN ({ph})",
+                    trace_row_ids,
+                    [],
+                )
             if stm_ids:
                 ph = ",".join("?" for _ in stm_ids)
                 cur = await conn.execute(
@@ -257,16 +353,6 @@ class PrivacyManager:
                     f"DELETE FROM trace_context_events WHERE context_event_id IN ({ph})",
                     list(stm_ids),
                 )
-            if trace_row_ids:
-                traces_purged += await _wipe(
-                    """
-                    UPDATE cognitive_traces
-                    SET payload_json = '{{}}', trainable = 0, tombstoned_at = ?
-                    WHERE trace_row_id IN ({ph}) AND tombstoned_at IS NULL
-                    """,
-                    trace_row_ids,
-                    [now_iso],
-                )
 
             await conn.commit()
             ckpt = await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -275,11 +361,11 @@ class PrivacyManager:
                 ckpt_row is not None and ckpt_row[0] == 0 and ckpt_row[2] >= ckpt_row[1]
             )
 
-        if self._on_ram_evict is not None:
-            self._on_ram_evict(all_purged)
+            if self._on_ram_evict is not None:
+                self._on_ram_evict(all_purged)
 
         return PurgeReport(
-            root_event_ids=tuple(event_ids),
+            root_event_ids=tuple(root_ids),
             stm_purged=stm_purged,
             fts_deleted=fts_deleted,
             goals_purged=goals_purged,

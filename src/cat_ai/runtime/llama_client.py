@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import json
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -145,6 +146,22 @@ def _extract_top_logprobs(choice: dict[str, Any]) -> tuple[TokenLogprob, ...]:
     return tuple(out)
 
 
+_CONTROL_TOKEN_RE = re.compile(
+    r"</?think>|<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_thinking_prefill(text: str) -> str:
+    """Strip think tags and Qwen3 ChatML control tokens iteratively before raw /completion prefill."""
+    cleaned = text
+    while True:
+        updated = _CONTROL_TOKEN_RE.sub("", cleaned)
+        if updated == cleaned:
+            return cleaned.strip()
+        cleaned = updated
+
+
 async def _iter_lines_abortable(
     resp: httpx.Response, abort_event: asyncio.Event | None
 ) -> AsyncIterator[str]:
@@ -221,22 +238,66 @@ class LlamaServerClient:
         resp.raise_for_status()
         return list(resp.json().get("tokens", []))
 
+    async def _post_abortable(
+        self,
+        url: str,
+        *,
+        json: dict[str, Any],
+        timeout_sec: float | None = None,
+        abort_event: asyncio.Event | None = None,
+    ) -> httpx.Response | None:
+        """Execute a POST request while racing against `abort_event`; returns None if aborted."""
+        if abort_event is not None and abort_event.is_set():
+            return None
+        timeout = httpx.USE_CLIENT_DEFAULT if timeout_sec is None else timeout_sec
+        if abort_event is None:
+            return await self._client.post(url, json=json, timeout=timeout)
+
+        post_task = asyncio.create_task(self._client.post(url, json=json, timeout=timeout))
+        abort_task = asyncio.create_task(abort_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {post_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if abort_task in done:
+                post_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await post_task
+                return None
+            return post_task.result()
+        except BaseException:
+            if not post_task.done():
+                post_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await post_task
+            raise
+        finally:
+            abort_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await abort_task
+
     async def apply_template(
         self,
         messages: list[dict[str, Any]],
         *,
         add_generation_prompt: bool = True,
         enable_thinking: bool = True,
+        timeout_sec: float | None = None,
+        abort_event: asyncio.Event | None = None,
     ) -> str:
         """Render messages using llama-server's native POST /apply-template endpoint."""
-        resp = await self._client.post(
+        resp = await self._post_abortable(
             "/apply-template",
             json={
                 "messages": messages,
                 "add_generation_prompt": add_generation_prompt,
                 "chat_template_kwargs": {"enable_thinking": enable_thinking},
             },
+            timeout_sec=timeout_sec,
+            abort_event=abort_event,
         )
+        if resp is None:
+            return ""
         resp.raise_for_status()
         return str(resp.json()["prompt"])
 
@@ -250,6 +311,7 @@ class LlamaServerClient:
         json_schema: dict[str, Any] | None = None,
         grammar: str | None = None,
         cache_prompt: bool = True,
+        abort_event: asyncio.Event | None = None,
         timeout_sec: float | None = None,
     ) -> CompletionResult:
         """Execute a raw POST /completion request with optional json_schema or GBNF grammar."""
@@ -268,8 +330,31 @@ class LlamaServerClient:
             payload["grammar"] = grammar
 
         t0 = time.perf_counter()
-        resp = await self._client.post("/completion", json=payload, timeout=timeout_sec)
+        if abort_event is not None and abort_event.is_set():
+            return CompletionResult(
+                content="",
+                reasoning_content=None,
+                finish_reason="aborted",
+                id_slot=id_slot,
+                timings=LlamaTimings(wall_ms=(time.perf_counter() - t0) * 1000.0),
+                aborted=True,
+            )
+        resp = await self._post_abortable(
+            "/completion",
+            json=payload,
+            timeout_sec=timeout_sec,
+            abort_event=abort_event,
+        )
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        if resp is None or (abort_event is not None and abort_event.is_set()):
+            return CompletionResult(
+                content="",
+                reasoning_content=None,
+                finish_reason="aborted",
+                id_slot=id_slot,
+                timings=LlamaTimings(wall_ms=wall_ms),
+                aborted=True,
+            )
         resp.raise_for_status()
         data = resp.json()
         return CompletionResult(
@@ -298,6 +383,8 @@ class LlamaServerClient:
         timeout_sec: float | None = None,
     ) -> AsyncIterator[StreamDelta]:
         """Stream SSE deltas from raw POST /completion with optional json_schema or GBNF grammar."""
+        if abort_event is not None and abort_event.is_set():
+            return
         payload: dict[str, Any] = {
             "prompt": prompt,
             "n_predict": n_predict,
@@ -312,11 +399,12 @@ class LlamaServerClient:
         if grammar is not None:
             payload["grammar"] = grammar
 
+        timeout = httpx.USE_CLIENT_DEFAULT if timeout_sec is None else timeout_sec
         async with self._client.stream(
             "POST",
             "/completion",
             json=payload,
-            timeout=timeout_sec,
+            timeout=timeout,
         ) as resp:
             resp.raise_for_status()
             async for raw_line in _iter_lines_abortable(resp, abort_event):
@@ -395,6 +483,7 @@ class LlamaServerClient:
         grammar: str | None = None,
         reasoning_budget: int | None = None,
         cache_prompt: bool = True,
+        abort_event: asyncio.Event | None = None,
         timeout_sec: float | None = None,
         extra_params: dict[str, Any] | None = None,
     ) -> CompletionResult:
@@ -416,12 +505,31 @@ class LlamaServerClient:
             extra_params=extra_params,
         )
         t0 = time.perf_counter()
-        resp = await self._client.post(
+        if abort_event is not None and abort_event.is_set():
+            return CompletionResult(
+                content="",
+                reasoning_content=None,
+                finish_reason="aborted",
+                id_slot=id_slot,
+                timings=LlamaTimings(wall_ms=(time.perf_counter() - t0) * 1000.0),
+                aborted=True,
+            )
+        resp = await self._post_abortable(
             "/v1/chat/completions",
             json=payload,
-            timeout=timeout_sec,
+            timeout_sec=timeout_sec,
+            abort_event=abort_event,
         )
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        if resp is None or (abort_event is not None and abort_event.is_set()):
+            return CompletionResult(
+                content="",
+                reasoning_content=None,
+                finish_reason="aborted",
+                id_slot=id_slot,
+                timings=LlamaTimings(wall_ms=wall_ms),
+                aborted=True,
+            )
         resp.raise_for_status()
         data = resp.json()
         choice = data["choices"][0]
@@ -463,6 +571,8 @@ class LlamaServerClient:
         Stream SSE deltas from /v1/chat/completions.
         Setting `abort_event` closes the HTTP stream immediately to release the llama-server slot.
         """
+        if abort_event is not None and abort_event.is_set():
+            return
         payload = self._build_chat_payload(
             messages=messages,
             model=model,
@@ -479,11 +589,12 @@ class LlamaServerClient:
             cache_prompt=cache_prompt,
             extra_params=extra_params,
         )
+        timeout = httpx.USE_CLIENT_DEFAULT if timeout_sec is None else timeout_sec
         async with self._client.stream(
             "POST",
             "/v1/chat/completions",
             json=payload,
-            timeout=timeout_sec,
+            timeout=timeout,
         ) as resp:
             resp.raise_for_status()
             first_seen = False
@@ -546,6 +657,15 @@ class LlamaServerClient:
              `on_content_delta` is supplied) with `json_schema` / `grammar` on the SAME `id_slot`.
         """
         t0 = time.perf_counter()
+        if abort_event is not None and abort_event.is_set():
+            return CompletionResult(
+                content="",
+                reasoning_content=None,
+                finish_reason="aborted",
+                id_slot=id_slot,
+                timings=LlamaTimings(wall_ms=(time.perf_counter() - t0) * 1000.0),
+                aborted=True,
+            )
         if thinking_cap_tokens <= 0:
             if on_content_delta is None:
                 return await self.chat_complete(
@@ -557,6 +677,7 @@ class LlamaServerClient:
                     enable_thinking=False,
                     response_format=response_format,
                     grammar=grammar,
+                    abort_event=abort_event,
                     timeout_sec=timeout_sec,
                 )
             content_parts: list[str] = []
@@ -670,10 +791,29 @@ class LlamaServerClient:
 
         # Pass 2 (Unified for BOTH capped and uncapped turns):
         # Pre-fill reasoning strictly as assistant `<think>...</think>\n\n` (Qwen3 template closing)
-        partial_thought = "".join(reasoning_parts).replace("</think>", "").strip()
+        partial_thought = _sanitize_thinking_prefill("".join(reasoning_parts))
         rendered_prompt = await self.apply_template(
-            messages, add_generation_prompt=True, enable_thinking=True
+            messages,
+            add_generation_prompt=True,
+            enable_thinking=True,
+            timeout_sec=timeout_sec,
+            abort_event=abort_event,
         )
+        # Re-check abort_event AFTER /apply-template before launching Pass 2 /completion (M7)
+        if abort_event is not None and abort_event.is_set():
+            return CompletionResult(
+                content="",
+                reasoning_content=partial_thought or None,
+                finish_reason="aborted",
+                id_slot=id_slot,
+                timings=LlamaTimings.from_raw(
+                    wall_ms=(time.perf_counter() - t0) * 1000.0,
+                    ttft_ms=ttft_ms,
+                    raw_timings=last_timings,
+                ),
+                thinking_capped=capped,
+                aborted=True,
+            )
         suffix_note = "\n[Thinking budget reached.]" if capped else ""
         if rendered_prompt.endswith("<think>\n"):
             full_prompt = f"{rendered_prompt}{partial_thought}{suffix_note}\n</think>\n\n"
@@ -694,6 +834,7 @@ class LlamaServerClient:
                 temperature=temperature,
                 json_schema=json_schema,
                 grammar=grammar,
+                abort_event=abort_event,
                 timeout_sec=timeout_sec,
             )
             total_wall = (time.perf_counter() - t0) * 1000.0
@@ -713,6 +854,7 @@ class LlamaServerClient:
                     predicted_per_second=follow_up.timings.predicted_per_second,
                 ),
                 thinking_capped=capped,
+                aborted=follow_up.aborted,
             )
 
         # Stream Pass 2 JSON tokens incrementally so SafeReplyStreamer emits first word immediately
