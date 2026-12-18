@@ -115,35 +115,68 @@ class AttentionAgendaManager:
         self,
         *,
         situation: SituationalState,
+        allowed_scopes: tuple[str, ...] | None = None,
         now: datetime | None = None,
     ) -> AttentionAgenda:
-        """Return active WatchItems filtered strictly by stream audience eligibility (CRITICAL-1)."""
+        """Return active WatchItems filtered strictly by stream audience & scope eligibility."""
         active = self.active_agenda(now=now)
+        allowed_set = set(allowed_scopes) if allowed_scopes is not None else None
+        stream_scope = f"stream:{situation.stream_id}"
         filtered: list[WatchItem] = []
         for item in active.items:
             scope = item.visibility_scope
             if scope.startswith("private:"):
                 owner = scope.split(":", 1)[1]
+                if not owner:
+                    continue
                 if situation.audience_mode == "partial_unknown":
-                    pass
-                elif situation.audience_mode in ("private_dm", "complete_member_list"):
-                    if not owner or owner not in situation.known_audience_ids:
+                    if item.delivery_policy != "private_dm_only":
                         continue
+                elif situation.audience_mode == "private_dm":
+                    if owner not in situation.known_audience_ids:
+                        continue
+                    if allowed_set is not None and scope not in allowed_set:
+                        continue
+                elif situation.audience_mode == "complete_member_list":
+                    if owner not in situation.known_audience_ids:
+                        continue
+                    if allowed_set is not None:
+                        if len(situation.known_audience_ids) == 1:
+                            if scope not in allowed_set:
+                                continue
+                        elif scope not in allowed_set and not (
+                            item.delivery_policy == "private_dm_only"
+                            and stream_scope in allowed_set
+                        ):
+                            continue
                 else:
                     continue
-            elif scope.startswith("stream:") and scope != f"stream:{situation.stream_id}":
+            elif scope == "household":
+                if allowed_set is not None and "household" not in allowed_set:
+                    continue
+            elif scope.startswith("stream:"):
+                if scope != stream_scope:
+                    continue
+                if allowed_set is not None and scope not in allowed_set:
+                    continue
+            elif allowed_set is not None and scope not in allowed_set:
                 continue
             filtered.append(item)
         return AttentionAgenda(items=tuple(filtered), updated_at=active.updated_at)
 
-    def evict_ids(self, purged_ids: set[str]) -> int:
+    def evict_ids(self, purged_ids: set[str], *, cascade: bool = True) -> int:
         """Drop any tombstoned watch items from RAM immediately."""
         to_remove = [
             wid
             for wid, w in self._items.items()
             if str(wid) in purged_ids
-            or (w.source_event_id is not None and str(w.source_event_id) in purged_ids)
-            or (w.source_goal_id is not None and str(w.source_goal_id) in purged_ids)
+            or (
+                cascade
+                and (
+                    (w.source_event_id is not None and str(w.source_event_id) in purged_ids)
+                    or (w.source_goal_id is not None and str(w.source_goal_id) in purged_ids)
+                )
+            )
         ]
         for wid in to_remove:
             self._items.pop(wid, None)

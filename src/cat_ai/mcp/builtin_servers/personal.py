@@ -241,14 +241,19 @@ class PersonalMcpServer:
         entry = self._reminders.get(reminder_id)
         return entry.owner_person_id if entry is not None else None
 
-    def evict_ids(self, purged_ids: set[str]) -> None:
+    def evict_ids(self, purged_ids: set[str], *, cascade: bool = True) -> None:
         """Cancel and evict any reminders linked to purged events/goals/reminder_ids."""
         to_remove = [
             rid
             for rid, entry in self._reminders.items()
             if rid in purged_ids
-            or (entry.source_event_id is not None and entry.source_event_id in purged_ids)
-            or (entry.goal_id is not None and entry.goal_id in purged_ids)
+            or (
+                cascade
+                and (
+                    (entry.source_event_id is not None and entry.source_event_id in purged_ids)
+                    or (entry.goal_id is not None and entry.goal_id in purged_ids)
+                )
+            )
         ]
         for rid in to_remove:
             self._reminders.pop(rid, None)
@@ -256,6 +261,10 @@ class PersonalMcpServer:
             task = self._timer_tasks.pop(rid, None)
             if task is not None:
                 task.cancel()
+        if not cascade:
+            for entry in self._reminders.values():
+                if entry.source_event_id is not None and entry.source_event_id in purged_ids:
+                    entry.source_event_id = None
 
     async def load_from_store(self, *, now: datetime | None = None) -> int:
         """

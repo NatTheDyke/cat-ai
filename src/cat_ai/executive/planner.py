@@ -14,10 +14,13 @@ ExecutiveFunction on Pinned Slot 1 (ARCHITECTURE.md v2.2 §4.3, §8, §9).
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
+import httpx
 from pydantic import ValidationError
 
 from cat_ai.config import RoleModelConfig, ServerLaunchConfig
@@ -36,16 +39,19 @@ from cat_ai.schemas.executive import (
     parse_executive_output_json,
 )
 
+logger = logging.getLogger(__name__)
+
 # Conservative character-per-token ratio (handles dense code/JSON/logs safely — Review M8)
 _CHARS_PER_TOKEN = 2.8
 
 # Catches hallucinated action-success claims when no mutating SUCCEEDED receipt exists (HIGH-3)
 _UNGROUNDED_CLAIM_RE = re.compile(
-    r"\b(?:i(?:'ve| have)?\s+(?:just\s+)?(?:set|changed|bumped|adjusted|toggled|turned|"
+    r"\b(?:i(?:'ve| have)?\s+(?:(?:just|also|already|successfully)\s+)?"
+    r"(?:set|changed|bumped|adjusted|toggled|turned|"
     r"unlocked|locked|disarmed|created|added|deleted|removed|scheduled)\s+"
     r"(?:(?:on|off|up|down)\s+)?"
     r"(?:(?:the|your|my|our|a|an|that|this)\s+)?"
-    r"(?:(?!about\b|for\b|to\b|with\b|from\b|if\b|not\b|never\b)[a-z0-9_'-]+\s+){0,3}"
+    r"(?:(?!about\b|for\b|to\b|with\b|from\b|if\b|not\b|never\b|and\b|or\b|but\b|then\b)[a-z0-9_'-]+\s+){0,3}"
     r"(?:thermostat|heat|temperature|lights?|lamp|door|lock|alarm|reminder|timer))\b",
     re.IGNORECASE,
 )
@@ -54,6 +60,166 @@ _NON_ASSERTIVE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Domain-scoped affirmative past-tense completion detectors for multi-tool batches (Pass 3 M6)
+_MID_WORDS = (
+    r"(?:(?!about\b|for\b|to\b|with\b|from\b|if\b|not\b|never\b|and\b|or\b|but\b|then\b)"
+    r"[a-z0-9_'-]+\s+){0,3}"
+)
+_CLAIM_DETERMINER = r"(?:(?:(?:all|both)\s+)?(?:the|your|my|our|a|an|that|this)\s+|(?:both|all)\s+)?"
+_CLAIM_PARTICLE = r"(?:(?:on|off|up|down)\s+)?"
+_CLAIM_ADVERB = r"(?:(?:just|also|already|then|successfully|now)\s+){0,2}"
+
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[.!?;\n]|\b(?:but|however|though)\b)", re.IGNORECASE)
+_PASSIVE_CLAUSE_SPLIT_RE = re.compile(r"(?:[.!?;\n,]|\b(?:but|however|though)\b)", re.IGNORECASE)
+_SENTENCE_END_RE = re.compile(r"[.!?\n]")
+_CLAUSE_NON_ASSERTIVE_RE = re.compile(
+    r"\b(?:not|never|cannot|can't|couldn't|didn't|don't|doesn't|haven't|hasn't|"
+    r"won't|wouldn't|shouldn't|unable|failed|denied|refused|blocked|without|"
+    r"can|could|may|might|shall|should|will|would|if|before|until|unless|whether|"
+    r"please|confirm|want\s+me\s+to|like\s+me\s+to|need\s+to|need\s+confirmation)\b",
+    re.IGNORECASE,
+)
+_COLLECTIVE_TARGET_RE = re.compile(r"\b(?:both|all)\b", re.IGNORECASE)
+_PLURAL_NOUN_RE = re.compile(
+    r"\b(?:doors|locks|alarms|thermostats|lights|lamps|reminders|timers)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _CompiledDomainMatcher:
+    domain_id: str
+    first_person_re: re.Pattern[str]
+    coordinated_re: re.Pattern[str]
+    passive_re: re.Pattern[str]
+    sentence_start_re: re.Pattern[str]
+
+
+def _compile_domain_matcher(
+    *,
+    domain_id: str,
+    active_verbs: str,
+    sentence_start_verbs: str,
+    passive_verbs: str,
+    nouns: str,
+) -> _CompiledDomainMatcher:
+    obj = rf"{_CLAIM_PARTICLE}{_CLAIM_DETERMINER}{_MID_WORDS}(?:{nouns})\b"
+    return _CompiledDomainMatcher(
+        domain_id=domain_id,
+        first_person_re=re.compile(
+            rf"\bi(?:'ve| have)?\s+{_CLAIM_ADVERB}(?:{active_verbs})\s+{obj}",
+            re.IGNORECASE,
+        ),
+        coordinated_re=re.compile(
+            rf"(?:\b(?:and|then|plus)\b|[&,])\s+{_CLAIM_ADVERB}(?:{active_verbs})\s+{obj}",
+            re.IGNORECASE,
+        ),
+        passive_re=re.compile(
+            rf"\b{_CLAIM_DETERMINER}{_MID_WORDS}(?:{nouns})\s+"
+            rf"(?:(?:has|have)\s+(?:(?:just|already|now)\s+)?been|(?:is|are)\s+now)\s+"
+            rf"(?:{passive_verbs})\b",
+            re.IGNORECASE,
+        ),
+        sentence_start_re=re.compile(
+            rf"(?:^|[.!?;:\n—]\s*){_CLAIM_ADVERB}(?:{sentence_start_verbs})\s+{obj}",
+            re.IGNORECASE,
+        ),
+    )
+
+
+_TOOL_DOMAIN_MATCHERS: dict[str, _CompiledDomainMatcher] = {
+    "home.unlock_door": _compile_domain_matcher(
+        domain_id="door",
+        active_verbs=r"unlocked|locked",
+        sentence_start_verbs=r"unlocked|locked",
+        passive_verbs=r"unlocked",
+        nouns=r"doors?|locks?",
+    ),
+    "home.disarm_alarm": _compile_domain_matcher(
+        domain_id="alarm",
+        active_verbs=r"disarmed|disabled|deactivated|turned|switched|shut",
+        sentence_start_verbs=r"disarmed|disabled|deactivated|turned|switched",
+        passive_verbs=r"disarmed|disabled|deactivated|turned\s+off|switched\s+off|shut\s+off",
+        nouns=r"alarms?|security\s+system",
+    ),
+    "home.set_thermostat": _compile_domain_matcher(
+        domain_id="thermostat",
+        active_verbs=r"set|changed|bumped|adjusted|turned|raised|lowered|updated",
+        sentence_start_verbs=r"changed|bumped|adjusted|turned|raised|lowered|updated",
+        passive_verbs=r"set|changed|bumped|adjusted|turned\s+(?:up|down)|raised|lowered|updated",
+        nouns=r"thermostats?|heat(?:ing)?|temperature|temp",
+    ),
+    "home.toggle_light": _compile_domain_matcher(
+        domain_id="light",
+        active_verbs=r"toggled|turned|switched|dimmed|brightened|adjusted|changed|set",
+        sentence_start_verbs=r"toggled|turned|switched|dimmed|brightened|adjusted|changed",
+        passive_verbs=r"toggled|turned\s+(?:on|off)|switched\s+(?:on|off)|dimmed|brightened",
+        nouns=r"lights?|lamps?|lighting",
+    ),
+    "personal.create_reminder": _compile_domain_matcher(
+        domain_id="reminder_create",
+        active_verbs=r"created|added|set|scheduled|saved",
+        sentence_start_verbs=r"created|added|scheduled|saved",
+        passive_verbs=r"created|added|set|scheduled|saved",
+        nouns=r"reminders?|timers?",
+    ),
+    "personal.delete_reminder": _compile_domain_matcher(
+        domain_id="reminder_delete",
+        active_verbs=r"deleted|removed|cancelled|canceled|cleared",
+        sentence_start_verbs=r"deleted|removed|cancelled|canceled|cleared",
+        passive_verbs=r"deleted|removed|cancelled|canceled|cleared",
+        nouns=r"reminders?|timers?",
+    ),
+}
+
+
+def _clause_prefix_before(text: str, pos: int, *, split_re: re.Pattern[str]) -> str:
+    prefix = text[:pos]
+    last_end = 0
+    for m in split_re.finditer(prefix):
+        last_end = m.end()
+    return prefix[last_end:]
+
+
+def _iter_domain_action_claims(text: str, matcher: _CompiledDomainMatcher) -> list[str]:
+    """Return affirmative past-tense completion claims matching `matcher` (negation/conditional safe)."""
+    claims: list[str] = []
+    for m in matcher.first_person_re.finditer(text):
+        if _NON_ASSERTIVE_PREFIX_RE.search(text[: m.start()]):
+            continue
+        claims.append(m.group(0))
+    for m in matcher.coordinated_re.finditer(text):
+        clause_prefix = _clause_prefix_before(text, m.start(), split_re=_CLAUSE_SPLIT_RE)
+        if _CLAUSE_NON_ASSERTIVE_RE.search(clause_prefix):
+            continue
+        claims.append(m.group(0))
+    for m in matcher.passive_re.finditer(text):
+        clause_prefix = _clause_prefix_before(text, m.start(), split_re=_PASSIVE_CLAUSE_SPLIT_RE)
+        if _CLAUSE_NON_ASSERTIVE_RE.search(clause_prefix):
+            continue
+        claims.append(m.group(0))
+    for m in matcher.sentence_start_re.finditer(text):
+        tail = text[m.end() :]
+        end_match = _SENTENCE_END_RE.search(tail)
+        if end_match is not None and end_match.group(0) == "?":
+            continue
+        claims.append(m.group(0).lstrip(".!?;:\n— \t"))
+    return claims
+
+
+def _extract_resource_qualifier(receipt: ToolExecutionOutcome) -> str | None:
+    """Extract normalized resource target name (e.g. 'front', 'living room') for same-domain splits."""
+    res = receipt.action.target_resource or ""
+    if ":" in res:
+        suffix = res.split(":", 1)[1].strip().lower()
+        if suffix and suffix not in ("*", "unknown", "main"):
+            return suffix.replace("_", " ")
+    for key in ("room", "door"):
+        val = receipt.action.arguments.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip().lower().replace("_", " ")
+    return None
+
 
 def detect_ungrounded_action_claim(text: str) -> str | None:
     """Return the matched phrase if a reply claims an unexecuted state change."""
@@ -61,6 +227,63 @@ def detect_ungrounded_action_claim(text: str) -> str | None:
         if _NON_ASSERTIVE_PREFIX_RE.search(text[: match.start()]):
             continue
         return match.group(0)
+    return None
+
+
+def detect_ungrounded_receipt_claim(
+    text: str,
+    *,
+    succeeded_mutating: Sequence[ToolExecutionOutcome],
+    unfulfilled_mutating: Sequence[ToolExecutionOutcome],
+) -> str | None:
+    """
+    Detect affirmative past-tense completion claims matching ANY unfulfilled mutating tool
+    domain in a multi-tool batch (Pass 3 M6), without falsely flagging succeeded sibling tools.
+    """
+    succeeded_domains: dict[str, set[str]] = {}
+    for rec in succeeded_mutating:
+        matcher = _TOOL_DOMAIN_MATCHERS.get(rec.action.tool_name)
+        if matcher is None:
+            continue
+        targets = succeeded_domains.setdefault(matcher.domain_id, set())
+        qual = _extract_resource_qualifier(rec)
+        if qual is not None:
+            targets.add(qual)
+
+    for rec in unfulfilled_mutating:
+        matcher = _TOOL_DOMAIN_MATCHERS.get(rec.action.tool_name)
+        if matcher is None:
+            # Fail closed for unknown mutating tools
+            fallback = detect_ungrounded_action_claim(text)
+            if fallback is not None:
+                return fallback
+            continue
+
+        claims = _iter_domain_action_claims(text, matcher)
+        if not claims:
+            continue
+
+        if matcher.domain_id not in succeeded_domains:
+            return claims[0]
+
+        # Same tool domain appeared in BOTH succeeded and unfulfilled receipts:
+        # flag claims referencing the unfulfilled target, collective quantifiers, or plural nouns
+        # without naming a succeeded target.
+        succ_targets = succeeded_domains[matcher.domain_id]
+        unfulfilled_target = _extract_resource_qualifier(rec)
+        distinguishing = (
+            unfulfilled_target
+            if (unfulfilled_target is not None and unfulfilled_target not in succ_targets)
+            else None
+        )
+        for claim in claims:
+            norm = claim.lower().replace("_", " ")
+            if distinguishing is not None and distinguishing in norm:
+                return claim
+            if _COLLECTIVE_TARGET_RE.search(norm):
+                return claim
+            if _PLURAL_NOUN_RE.search(norm) and not any(t in norm for t in succ_targets):
+                return claim
     return None
 
 
@@ -310,25 +533,55 @@ class ExecutiveFunction:
 
             on_json_delta = _on_json_chunk
 
-        res = await self._client.chat_complete_with_thinking_cap(
-            messages=messages,
-            thinking_cap_tokens=thinking_budget,
-            model=self._role.model,
-            id_slot=self._role.id_slot,
-            max_tokens=self._role.max_tokens,
-            temperature=self._role.temperature,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "executive_output",
-                    "strict": True,
-                    "schema": self._schema,
+        t0 = time.perf_counter()
+        try:
+            res = await self._client.chat_complete_with_thinking_cap(
+                messages=messages,
+                thinking_cap_tokens=thinking_budget,
+                model=self._role.model,
+                id_slot=self._role.id_slot,
+                max_tokens=self._role.max_tokens,
+                temperature=self._role.temperature,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "executive_output",
+                        "strict": True,
+                        "schema": self._schema,
+                    },
                 },
-            },
-            abort_event=abort_event,
-            timeout_sec=self._role.timeout_sec,
-            on_content_delta=on_json_delta,
-        )
+                abort_event=abort_event,
+                timeout_sec=self._role.timeout_sec,
+                on_content_delta=on_json_delta,
+            )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            if abort_event is not None and abort_event.is_set():
+                logger.warning("Executive inference aborted after transport error: %s", exc)
+                return ExecutiveCallResult(
+                    output=ObserveOnlyOutput(),
+                    reasoning_trace=None,
+                    thinking_capped=False,
+                    wall_ms=wall_ms,
+                    streamed_chars=streamed_chars,
+                    input_trimmed=was_trimmed,
+                    aborted=True,
+                )
+            logger.warning("Executive inference failed; degrading gracefully: %s", exc)
+            return ExecutiveCallResult(
+                output=RespondOutput(
+                    streamable_reply=(
+                        "I'm having trouble reaching my local inference server right now—"
+                        "please try again in a moment."
+                    )
+                ),
+                reasoning_trace=None,
+                thinking_capped=False,
+                wall_ms=wall_ms,
+                streamed_chars=streamed_chars,
+                input_trimmed=was_trimmed,
+                aborted=False,
+            )
 
         # Review HIGH-3: SpeechStop / abort MUST NOT fall through to ValidationError fallback
         # or mistakenly mark active_goal completed!
@@ -353,12 +606,18 @@ class ExecutiveFunction:
         policy = getattr(self._mcp, "policy", None)
         if policy is None:
             policy = getattr(self._mcp, "_policy", None)
-        has_mutating_success = any(
-            r.action.state == ActionState.SUCCEEDED
-            and policy is not None
-            and policy.risk_tier_for(r.action.tool_name) != ToolRiskTier.READ_ONLY
+        mutating_receipts = [
+            r
             for r in receipts
-        )
+            if policy is not None
+            and policy.risk_tier_for(r.action.tool_name) != ToolRiskTier.READ_ONLY
+        ]
+        succeeded_mutating = [
+            r for r in mutating_receipts if r.action.state == ActionState.SUCCEEDED
+        ]
+        unfulfilled_mutating = [
+            r for r in mutating_receipts if r.action.state != ActionState.SUCCEEDED
+        ]
         reply_text: str | None = None
         if isinstance(
             parsed, (RespondOutput, ClarifyOutput, AskConfirmOutput, AckAndWorkOutput)
@@ -366,8 +625,21 @@ class ExecutiveFunction:
             reply_text = parsed.streamable_reply or None
 
         ungrounded: str | None = None
-        if not has_mutating_success and reply_text:
-            ungrounded = detect_ungrounded_action_claim(reply_text)
+        if reply_text:
+            if not succeeded_mutating:
+                ungrounded = detect_ungrounded_action_claim(reply_text)
+                if ungrounded is None and unfulfilled_mutating:
+                    ungrounded = detect_ungrounded_receipt_claim(
+                        reply_text,
+                        succeeded_mutating=(),
+                        unfulfilled_mutating=unfulfilled_mutating,
+                    )
+            elif unfulfilled_mutating:
+                ungrounded = detect_ungrounded_receipt_claim(
+                    reply_text,
+                    succeeded_mutating=succeeded_mutating,
+                    unfulfilled_mutating=unfulfilled_mutating,
+                )
 
         return ExecutiveCallResult(
             output=parsed,

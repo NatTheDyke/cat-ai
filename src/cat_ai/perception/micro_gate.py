@@ -4,8 +4,11 @@ Stage 1 1-Token Pre-Sampling Logprob Micro-Gate on Pinned Slot 0 (ARCHITECTURE.m
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
+
+import httpx
 
 from cat_ai.config import RoleModelConfig, SalienceConfig
 from cat_ai.runtime.llama_client import (
@@ -14,6 +17,8 @@ from cat_ai.runtime.llama_client import (
 )
 from cat_ai.schemas.perception import MicroGateResult, Percept
 from cat_ai.schemas.state import AttentionAgenda, SituationalState, WatchItem
+
+logger = logging.getLogger(__name__)
 
 
 def build_stage1_messages(
@@ -138,17 +143,35 @@ class MicroGate:
             floor_holder=situation.floor_holder_person_id,
             in_active_latch=in_active_latch,
         )
-        res = await self._client.chat_complete(
-            messages=messages,
-            model=self._role.model,
-            id_slot=self._role.id_slot,
-            max_tokens=1,
-            temperature=self._role.temperature,
-            enable_thinking=False,
-            logprobs=True,
-            top_logprobs=self._role.top_logprobs or 5,
-            timeout_sec=self._role.timeout_sec,
-        )
+        try:
+            res = await self._client.chat_complete(
+                messages=messages,
+                model=self._role.model,
+                id_slot=self._role.id_slot,
+                max_tokens=1,
+                temperature=self._role.temperature,
+                enable_thinking=False,
+                logprobs=True,
+                top_logprobs=self._role.top_logprobs or 5,
+                timeout_sec=self._role.timeout_sec,
+            )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000.0)
+            logger.warning("Stage 1 MicroGate inference failed; degrading to silent: %s", exc)
+            return MicroGateOutput(
+                result=MicroGateResult(
+                    decision="S",
+                    prob_silent=1.0,
+                    prob_note=0.0,
+                    prob_engage=0.0,
+                    candidate_mass=0.0,
+                    low_confidence_fallback=False,
+                    triggered_by="logprob_gate",
+                    latency_ms=latency_ms,
+                ),
+                stage1_messages=messages,
+                matched_watch_items=(),
+            )
         probs, candidate_mass = normalize_candidate_logprobs_with_mass(
             res.first_token_top_logprobs, ("S", "N", "E")
         )

@@ -14,7 +14,8 @@ import asyncio
 import json
 import sqlite3
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -311,6 +312,7 @@ class SqliteCognitiveStore:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self._conn: aiosqlite.Connection | None = None
+        self._read_conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
         self._purge_fence_checker: Callable[[list[str]], bool] | None = None
 
@@ -318,6 +320,34 @@ class SqliteCognitiveStore:
     def write_lock(self) -> asyncio.Lock:
         """Serializes multi-statement SQLite transactions across concurrent async tasks (M1)."""
         return self._write_lock
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Run an atomic BEGIN IMMEDIATE ... COMMIT/ROLLBACK transaction under write_lock (H3)."""
+        async with self._write_lock:
+            conn = self.conn
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                await conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    if conn.in_transaction:
+                        await conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
+                raise
+
+    async def checkpoint_wal_truncate(self) -> bool:
+        """Run PRAGMA wal_checkpoint(TRUNCATE) under write_lock and verify clean truncation (H3)."""
+        async with (
+            self._write_lock,
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);") as cur,
+        ):
+            ckpt_row = await cur.fetchone()
+        return bool(
+            ckpt_row is not None and ckpt_row[0] == 0 and ckpt_row[1] == ckpt_row[2]
+        )
 
     def set_purge_fence_checker(self, checker: Callable[[list[str]], bool]) -> None:
         """Register a Purge Fence callback evaluated inside write_lock before writes (HIGH-1)."""
@@ -342,34 +372,54 @@ class SqliteCognitiveStore:
         if not clean:
             return False
         ph = ",".join("?" for _ in clean)
-        cur = await self.conn.execute(
+        async with self.conn.execute(
             f"SELECT 1 FROM {table} WHERE {id_col} IN ({ph}) AND tombstoned_at IS NOT NULL LIMIT 1",
             clean,
-        )
-        return (await cur.fetchone()) is not None
+        ) as cur:
+            return (await cur.fetchone()) is not None
 
     async def open(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(self.db_path)
-        await conn.execute("PRAGMA journal_mode = WAL;")
-        await conn.execute("PRAGMA secure_delete = ON;")
-        await conn.execute("PRAGMA foreign_keys = ON;")
-        await conn.executescript(SCHEMA_SQL)
-        # Enable FTS5 secure-delete if supported by the bundled SQLite build (3.42+)
+        conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
         try:
-            await conn.execute(
-                "INSERT INTO short_term_events_fts(short_term_events_fts, rank) "
-                "VALUES('secure-delete', 1);"
-            )
-        except sqlite3.OperationalError:
-            pass
-        await conn.commit()
+            await conn.execute("PRAGMA journal_mode = WAL;")
+            await conn.execute("PRAGMA busy_timeout = 5000;")
+            await conn.execute("PRAGMA secure_delete = ON;")
+            await conn.execute("PRAGMA foreign_keys = ON;")
+            await conn.executescript(SCHEMA_SQL)
+            # Enable FTS5 secure-delete if supported by the bundled SQLite build (3.42+)
+            try:
+                await conn.execute(
+                    "INSERT INTO short_term_events_fts(short_term_events_fts, rank) "
+                    "VALUES('secure-delete', 1);"
+                )
+            except sqlite3.OperationalError:
+                pass
+
+            read_conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
+            try:
+                await read_conn.execute("PRAGMA query_only = ON;")
+                await read_conn.execute("PRAGMA busy_timeout = 5000;")
+            except BaseException:
+                await read_conn.close()
+                raise
+        except BaseException:
+            await conn.close()
+            raise
         self._conn = conn
+        self._read_conn = read_conn
 
     async def close(self) -> None:
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
+        read_conn = self._read_conn
+        self._read_conn = None
+        conn = self._conn
+        self._conn = None
+        try:
+            if read_conn is not None:
+                await read_conn.close()
+        finally:
+            if conn is not None:
+                await conn.close()
 
     async def __aenter__(self) -> Self:
         await self.open()
@@ -383,6 +433,13 @@ class SqliteCognitiveStore:
         if self._conn is None:
             raise RuntimeError("SqliteCognitiveStore is not open.")
         return self._conn
+
+    @property
+    def read_conn(self) -> aiosqlite.Connection:
+        """Dedicated read-only WAL connection isolated from uncommitted write transactions (H3)."""
+        if self._read_conn is None:
+            raise RuntimeError("SqliteCognitiveStore is not open.")
+        return self._read_conn
 
     # ------------------------------------------------------------------
     # Persons & Identities (Static RBAC strictly config/admin managed)
@@ -398,8 +455,8 @@ class SqliteCognitiveStore:
         now: datetime | None = None,
     ) -> PersonRecord:
         ts = to_utc_iso(now or utc_now())
-        async with self._write_lock:
-            await self.conn.execute(
+        async with self.transaction() as conn:
+            await conn.execute(
                 """
                 INSERT INTO persons (
                     person_id, display_name, permission_tier, notes, first_seen_at, last_seen_at
@@ -412,7 +469,6 @@ class SqliteCognitiveStore:
                 """,
                 (person_id, display_name, permission_tier.value, notes, ts, ts),
             )
-            await self.conn.commit()
         return PersonRecord(person_id, display_name, permission_tier, notes, ts, ts)
 
     async def upsert_identity(
@@ -425,8 +481,8 @@ class SqliteCognitiveStore:
         confidence: float = 1.0,
     ) -> str:
         ident_id = f"{person_id}:{channel}:{external_id or alias or uuid4().hex[:8]}"
-        async with self._write_lock:
-            await self.conn.execute(
+        async with self.transaction() as conn:
+            await conn.execute(
                 """
                 INSERT INTO person_identities (
                     identity_id, person_id, channel, external_id, alias, confidence
@@ -437,18 +493,17 @@ class SqliteCognitiveStore:
                 """,
                 (ident_id, person_id, channel, external_id, alias, confidence),
             )
-            await self.conn.commit()
         return ident_id
 
     async def get_person(self, person_id: str) -> PersonRecord | None:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT person_id, display_name, permission_tier, notes, first_seen_at, last_seen_at
             FROM persons WHERE person_id = ?
             """,
             (person_id,),
-        )
-        row = await cur.fetchone()
+        ) as cur:
+            row = await cur.fetchone()
         if row is None:
             return None
         return PersonRecord(
@@ -463,7 +518,7 @@ class SqliteCognitiveStore:
     async def find_person_by_channel_external_id(
         self, channel: str, external_id: str
     ) -> tuple[PersonRecord, float] | None:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT p.person_id, p.display_name, p.permission_tier, p.notes,
                    p.first_seen_at, p.last_seen_at, pi.confidence
@@ -474,8 +529,8 @@ class SqliteCognitiveStore:
             LIMIT 1
             """,
             (channel, external_id),
-        )
-        row = await cur.fetchone()
+        ) as cur:
+            row = await cur.fetchone()
         if row is None:
             return None
         return (
@@ -485,7 +540,7 @@ class SqliteCognitiveStore:
 
     async def find_persons_by_alias(self, alias: str) -> list[tuple[PersonRecord, float]]:
         """Return ALL distinct persons matching alias or display_name, ordered by max confidence DESC (M8)."""
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT p.person_id, p.display_name, p.permission_tier, p.notes,
                    p.first_seen_at, p.last_seen_at,
@@ -498,13 +553,14 @@ class SqliteCognitiveStore:
             ORDER BY max_conf DESC, p.person_id ASC
             """,
             (alias, alias),
-        )
+        ) as cur:
+            rows = await cur.fetchall()
         return [
             (
                 PersonRecord(r[0], r[1], PermissionTier(r[2]), r[3], r[4], r[5]),
                 float(r[6]),
             )
-            for r in await cur.fetchall()
+            for r in rows
         ]
 
     async def find_person_by_alias(self, alias: str) -> tuple[PersonRecord, float] | None:
@@ -512,11 +568,11 @@ class SqliteCognitiveStore:
         return matches[0] if matches else None
 
     async def list_owners(self) -> tuple[str, ...]:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             "SELECT person_id FROM persons WHERE permission_tier = ? ORDER BY person_id",
             (PermissionTier.OWNER.value,),
-        )
-        rows = await cur.fetchall()
+        ) as cur:
+            rows = await cur.fetchall()
         return tuple(r[0] for r in rows)
 
     async def get_person_tiers(self, person_ids: tuple[str, ...]) -> dict[str, PermissionTier]:
@@ -524,11 +580,12 @@ class SqliteCognitiveStore:
         if not person_ids:
             return {}
         ph = ",".join("?" for _ in person_ids)
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             f"SELECT person_id, permission_tier FROM persons WHERE person_id IN ({ph})",
             list(person_ids),
-        )
-        return {r[0]: PermissionTier(r[1]) for r in await cur.fetchall()}
+        ) as cur:
+            rows = await cur.fetchall()
+        return {r[0]: PermissionTier(r[1]) for r in rows}
 
     # ------------------------------------------------------------------
     # Raw Short-Term Events + FTS5 + Derivation Lineage
@@ -557,7 +614,7 @@ class SqliteCognitiveStore:
             return False
         ts = to_utc_iso(event_timestamp)
         exp = to_utc_iso(retention_expires_at) if retention_expires_at is not None else None
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced([event_id, goal_id, *(str(p) for p in parent_event_ids)]):
                 return False
             if await self._any_row_tombstoned("goals", "goal_id", [goal_id]):
@@ -566,7 +623,7 @@ class SqliteCognitiveStore:
                 "short_term_events", "event_id", [event_id, *parent_event_ids]
             ):
                 return False
-            await self.conn.execute(
+            await conn.execute(
                 """
                 INSERT INTO short_term_events (
                     event_id, trace_id, goal_id, stream_id, visibility_scope,
@@ -590,33 +647,31 @@ class SqliteCognitiveStore:
                     exp,
                 ),
             )
-            await self.conn.execute(
+            await conn.execute(
                 """
                 INSERT INTO short_term_events_fts (event_id, stream_id, visibility_scope, raw_content)
                 VALUES (?, ?, ?, ?)
                 """,
                 (event_id, stream_id, visibility_scope, raw_content),
             )
-            await self.conn.commit()
         return True
 
     async def update_short_term_event_parsed(
         self, event_id: str, parsed_json: dict[str, Any]
     ) -> bool:
         """Persist Stage 2 FullParseLLMOutput onto an existing non-tombstoned STM row (Review S3 / HIGH-1)."""
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced([event_id]):
                 return False
-            cur = await self.conn.execute(
+            async with conn.execute(
                 """
                 UPDATE short_term_events
                 SET parsed_json = ?
                 WHERE event_id = ? AND tombstoned_at IS NULL
                 """,
                 (json.dumps(parsed_json, default=str), event_id),
-            )
-            await self.conn.commit()
-            return cur.rowcount > 0
+            ) as cur:
+                return cur.rowcount > 0
 
     async def search_stm_fts(
         self,
@@ -639,7 +694,7 @@ class SqliteCognitiveStore:
         joiner = " AND " if require_all_tokens else " OR "
         fts_query = joiner.join(safe_tokens)
         placeholders = ",".join("?" for _ in allowed_visibility_scopes)
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             f"""
             SELECT e.event_id, e.trace_id, e.goal_id, e.stream_id, e.visibility_scope,
                    e.speaker_person_id, e.raw_content, e.provenance,
@@ -653,8 +708,8 @@ class SqliteCognitiveStore:
             LIMIT ?
             """,
             [fts_query, *allowed_visibility_scopes, limit],
-        )
-        rows = await cur.fetchall()
+        ) as cur:
+            rows = await cur.fetchall()
         return [
             StoredEvent(
                 event_id=r[0],
@@ -681,7 +736,7 @@ class SqliteCognitiveStore:
         if not allowed_visibility_scopes:
             return []
         placeholders = ",".join("?" for _ in allowed_visibility_scopes)
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             f"""
             SELECT event_id, trace_id, goal_id, stream_id, visibility_scope,
                    speaker_person_id, raw_content, provenance,
@@ -694,8 +749,8 @@ class SqliteCognitiveStore:
             LIMIT ?
             """,
             [stream_id, *allowed_visibility_scopes, limit],
-        )
-        rows = await cur.fetchall()
+        ) as cur:
+            rows = await cur.fetchall()
         return [
             StoredEvent(
                 event_id=r[0],
@@ -712,6 +767,27 @@ class SqliteCognitiveStore:
             for r in reversed(rows)
         ]
 
+    async def recent_non_efference_event_ids(
+        self, stream_id: str, limit: int = 1
+    ) -> list[str]:
+        """Return the most recent non-tombstoned non-efference event IDs in `stream_id` (M5)."""
+        if limit <= 0:
+            return []
+        async with self.read_conn.execute(
+            """
+            SELECT event_id
+            FROM short_term_events
+            WHERE stream_id = ?
+              AND is_efference_copy = 0
+              AND tombstoned_at IS NULL
+            ORDER BY event_timestamp DESC, rowid DESC
+            LIMIT ?
+            """,
+            (stream_id, limit),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [str(r[0]) for r in rows]
+
     async def add_derivation_edge(
         self,
         *,
@@ -722,10 +798,10 @@ class SqliteCognitiveStore:
         now: datetime | None = None,
     ) -> bool:
         ts = to_utc_iso(now or utc_now())
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced([parent_id, child_id]):
                 return False
-            await self.conn.execute(
+            await conn.execute(
                 """
                 INSERT OR IGNORE INTO derivation_edges (
                     parent_id, parent_kind, child_id, child_kind, created_at
@@ -733,7 +809,6 @@ class SqliteCognitiveStore:
                 """,
                 (parent_id, parent_kind, child_id, child_kind, ts),
             )
-            await self.conn.commit()
         return True
 
     async def list_parent_events_for_node(self, child_id: str) -> tuple[str, ...]:
@@ -744,11 +819,12 @@ class SqliteCognitiveStore:
         seen_events: set[str] = set()
         while queue:
             cid = queue.popleft()
-            cur = await self.conn.execute(
+            async with self.read_conn.execute(
                 "SELECT parent_id, parent_kind FROM derivation_edges WHERE child_id = ?",
                 (cid,),
-            )
-            for parent_id, parent_kind in await cur.fetchall():
+            ) as cur:
+                rows = await cur.fetchall()
+            for parent_id, parent_kind in rows:
                 if parent_kind == "short_term_event" and parent_id not in seen_events:
                     seen_events.add(parent_id)
                     parent_events.append(parent_id)
@@ -764,11 +840,12 @@ class SqliteCognitiveStore:
         by_kind: dict[str, set[str]] = {}
         while queue:
             pid = queue.popleft()
-            cur = await self.conn.execute(
+            async with self.conn.execute(
                 "SELECT child_id, child_kind FROM derivation_edges WHERE parent_id = ?",
                 (pid,),
-            )
-            for child_id, child_kind in await cur.fetchall():
+            ) as cur:
+                rows = await cur.fetchall()
+            for child_id, child_kind in rows:
                 by_kind.setdefault(child_kind, set()).add(child_id)
                 if child_id not in visited:
                     visited.add(child_id)
@@ -785,12 +862,12 @@ class SqliteCognitiveStore:
         preapproved_json = json.dumps(
             [p.model_dump(mode="json") for p in goal.preapproved_actions]
         )
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced([str(goal.goal_id), *(str(e) for e in source_event_ids)]):
                 return False
             if await self._any_row_tombstoned("short_term_events", "event_id", source_event_ids):
                 return False
-            cur = await self.conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO goals (
                     goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
@@ -816,9 +893,8 @@ class SqliteCognitiveStore:
                     to_utc_iso(goal.created_at),
                     to_utc_iso(goal.updated_at),
                 ),
-            )
-            await self.conn.commit()
-            return cur.rowcount > 0
+            ) as cur:
+                return cur.rowcount > 0
 
     def _row_to_goal(self, row: tuple[Any, ...], action_ids: tuple[UUID, ...] = ()) -> GoalRecord:
         raw_pre = json.loads(row[6]) if row[6] else []
@@ -838,7 +914,7 @@ class SqliteCognitiveStore:
         )
 
     async def get_goal(self, goal_id: UUID) -> GoalRecord | None:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
                    summary, preapproved_actions_json, status, created_at, updated_at
@@ -846,8 +922,8 @@ class SqliteCognitiveStore:
             WHERE goal_id = ? AND tombstoned_at IS NULL
             """,
             (str(goal_id),),
-        )
-        row = await cur.fetchone()
+        ) as cur:
+            row = await cur.fetchone()
         if row is None:
             return None
         actions = await self.list_actions_for_goal(goal_id)
@@ -855,7 +931,7 @@ class SqliteCognitiveStore:
 
     async def list_active_goals(self, stream_id: str | None = None) -> list[GoalRecord]:
         if stream_id is not None:
-            cur = await self.conn.execute(
+            async with self.read_conn.execute(
                 """
                 SELECT goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
                        summary, preapproved_actions_json, status, created_at, updated_at
@@ -866,9 +942,10 @@ class SqliteCognitiveStore:
                 ORDER BY updated_at DESC
                 """,
                 (stream_id,),
-            )
+            ) as cur:
+                rows = await cur.fetchall()
         else:
-            cur = await self.conn.execute(
+            async with self.read_conn.execute(
                 """
                 SELECT goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
                        summary, preapproved_actions_json, status, created_at, updated_at
@@ -877,8 +954,8 @@ class SqliteCognitiveStore:
                   AND tombstoned_at IS NULL
                 ORDER BY updated_at DESC
                 """
-            )
-        rows = await cur.fetchall()
+            ) as cur:
+                rows = await cur.fetchall()
         out: list[GoalRecord] = []
         for r in rows:
             gid = UUID(r[0])
@@ -889,7 +966,7 @@ class SqliteCognitiveStore:
     async def upsert_action_record(
         self, action: ActionRecord, *, source_event_ids: Sequence[str] = ()
     ) -> bool:
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced(
                 [str(action.action_id), str(action.goal_id), *(str(e) for e in source_event_ids)]
             ):
@@ -898,7 +975,7 @@ class SqliteCognitiveStore:
                 return False
             if await self._any_row_tombstoned("short_term_events", "event_id", source_event_ids):
                 return False
-            cur = await self.conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO action_records (
                     action_id, idempotency_key, goal_id, goal_version, toolset, tool_name,
@@ -927,9 +1004,8 @@ class SqliteCognitiveStore:
                     to_utc_iso(action.created_at),
                     to_utc_iso(action.updated_at),
                 ),
-            )
-            await self.conn.commit()
-            return cur.rowcount > 0
+            ) as cur:
+                return cur.rowcount > 0
 
     def _row_to_action(self, r: tuple[Any, ...]) -> ActionRecord:
         return ActionRecord(
@@ -950,7 +1026,7 @@ class SqliteCognitiveStore:
         )
 
     async def get_action_record(self, action_id: UUID) -> ActionRecord | None:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT action_id, idempotency_key, goal_id, goal_version, toolset, tool_name,
                    target_resource, arguments_json, state, receipt_summary, reversible,
@@ -959,12 +1035,12 @@ class SqliteCognitiveStore:
             WHERE action_id = ? AND tombstoned_at IS NULL
             """,
             (str(action_id),),
-        )
-        row = await cur.fetchone()
+        ) as cur:
+            row = await cur.fetchone()
         return self._row_to_action(row) if row is not None else None
 
     async def list_actions_for_goal(self, goal_id: UUID) -> list[ActionRecord]:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT action_id, idempotency_key, goal_id, goal_version, toolset, tool_name,
                    target_resource, arguments_json, state, receipt_summary, reversible,
@@ -974,11 +1050,12 @@ class SqliteCognitiveStore:
             ORDER BY created_at ASC
             """,
             (str(goal_id),),
-        )
-        return [self._row_to_action(r) for r in await cur.fetchall()]
+        ) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_action(r) for r in rows]
 
     async def list_actions_by_state(self, state: ActionState) -> list[ActionRecord]:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT action_id, idempotency_key, goal_id, goal_version, toolset, tool_name,
                    target_resource, arguments_json, state, receipt_summary, reversible,
@@ -988,13 +1065,14 @@ class SqliteCognitiveStore:
             ORDER BY created_at ASC
             """,
             (state.value,),
-        )
-        return [self._row_to_action(r) for r in await cur.fetchall()]
+        ) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_action(r) for r in rows]
 
     async def upsert_pending_confirmation(
         self, conf: PendingConfirmation, *, source_event_ids: Sequence[str] = ()
     ) -> bool:
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced(
                 [
                     str(conf.confirmation_id),
@@ -1010,7 +1088,7 @@ class SqliteCognitiveStore:
                 return False
             if await self._any_row_tombstoned("short_term_events", "event_id", source_event_ids):
                 return False
-            cur = await self.conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO pending_confirmations (
                     confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
@@ -1036,23 +1114,21 @@ class SqliteCognitiveStore:
                     to_utc_iso(conf.created_at),
                     to_utc_iso(conf.expires_at),
                 ),
-            )
-            await self.conn.commit()
-            return cur.rowcount > 0
+            ) as cur:
+                return cur.rowcount > 0
 
     async def delete_pending_confirmation(self, confirmation_id: UUID) -> None:
-        async with self._write_lock:
-            await self.conn.execute(
+        async with self.transaction() as conn:
+            await conn.execute(
                 "DELETE FROM pending_confirmations WHERE confirmation_id = ?",
                 (str(confirmation_id),),
             )
-            await self.conn.commit()
 
     async def list_pending_confirmations(
         self, stream_id: str | None = None
     ) -> list[PendingConfirmation]:
         if stream_id is not None:
-            cur = await self.conn.execute(
+            async with self.read_conn.execute(
                 """
                 SELECT confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
                        tool_name, target_resource, arguments_json, action_summary,
@@ -1062,9 +1138,10 @@ class SqliteCognitiveStore:
                 ORDER BY created_at ASC
                 """,
                 (stream_id,),
-            )
+            ) as cur:
+                rows = await cur.fetchall()
         else:
-            cur = await self.conn.execute(
+            async with self.read_conn.execute(
                 """
                 SELECT confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
                        tool_name, target_resource, arguments_json, action_summary,
@@ -1072,9 +1149,10 @@ class SqliteCognitiveStore:
                 FROM pending_confirmations
                 ORDER BY created_at ASC
                 """
-            )
+            ) as cur:
+                rows = await cur.fetchall()
         out: list[PendingConfirmation] = []
-        for r in await cur.fetchall():
+        for r in rows:
             out.append(
                 PendingConfirmation(
                     confirmation_id=UUID(r[0]),
@@ -1104,7 +1182,7 @@ class SqliteCognitiveStore:
     ) -> bool:
         goal_id = str(item.source_goal_id) if item.source_goal_id else None
         event_id = str(item.source_event_id) if item.source_event_id else None
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced(
                 [str(item.watch_id), goal_id, event_id, *(str(e) for e in source_event_ids)]
             ):
@@ -1115,7 +1193,7 @@ class SqliteCognitiveStore:
                 "short_term_events", "event_id", [event_id, *source_event_ids]
             ):
                 return False
-            cur = await self.conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO watch_items (
                     watch_id, source_goal_id, source_event_id, owner_person_id, visibility_scope,
@@ -1143,9 +1221,8 @@ class SqliteCognitiveStore:
                     to_utc_iso(item.fired_at) if item.fired_at else None,
                     to_utc_iso(item.expires_at) if item.expires_at else None,
                 ),
-            )
-            await self.conn.commit()
-            return cur.rowcount > 0
+            ) as cur:
+                return cur.rowcount > 0
 
     async def mark_watch_item_fired(
         self, watch_id: UUID | str, *, fired_at: datetime | None = None
@@ -1153,27 +1230,26 @@ class SqliteCognitiveStore:
         """Update fired_at on an existing non-tombstoned WatchItem respecting Purge Fence (HIGH-1)."""
         ts = to_utc_iso(fired_at or utc_now())
         wid = str(watch_id)
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced([wid]):
                 return False
-            cur = await self.conn.execute(
+            async with conn.execute(
                 """
                 UPDATE watch_items
                 SET fired_at = ?
                 WHERE watch_id = ? AND tombstoned_at IS NULL
                 """,
                 (ts, wid),
-            )
-            await self.conn.commit()
-            return cur.rowcount > 0
+            ) as cur:
+                return cur.rowcount > 0
 
     async def tombstone_watch_item(
         self, watch_id: UUID | str, *, now: datetime | None = None
     ) -> None:
         """Tombstone an evicted WatchItem so it never resurrects on restart (M4)."""
         ts = to_utc_iso(now or utc_now())
-        async with self._write_lock:
-            await self.conn.execute(
+        async with self.transaction() as conn:
+            await conn.execute(
                 """
                 UPDATE watch_items
                 SET description = '', match_hints_json = '[]', tombstoned_at = ?
@@ -1181,10 +1257,9 @@ class SqliteCognitiveStore:
                 """,
                 (ts, str(watch_id)),
             )
-            await self.conn.commit()
 
     async def list_watch_items(self) -> list[WatchItem]:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT watch_id, source_goal_id, source_event_id, owner_person_id, visibility_scope,
                    delivery_policy, description, match_hints_json, priority, on_match,
@@ -1193,9 +1268,10 @@ class SqliteCognitiveStore:
             WHERE tombstoned_at IS NULL
             ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END
             """
-        )
+        ) as cur:
+            rows = await cur.fetchall()
         out: list[WatchItem] = []
-        for r in await cur.fetchall():
+        for r in rows:
             out.append(
                 WatchItem(
                     watch_id=UUID(r[0]),
@@ -1216,8 +1292,8 @@ class SqliteCognitiveStore:
         return out
 
     async def upsert_observed_entity(self, stream_id: str, entity: ObservedEntityState) -> None:
-        async with self._write_lock:
-            await self.conn.execute(
+        async with self.transaction() as conn:
+            await conn.execute(
                 """
                 INSERT INTO observed_entities (
                     entity_id, stream_id, state_json, source, observed_at, stale_after_sec, uncertainty
@@ -1240,18 +1316,18 @@ class SqliteCognitiveStore:
                     entity.uncertainty,
                 ),
             )
-            await self.conn.commit()
 
     async def list_observed_entities(self) -> list[tuple[str, ObservedEntityState]]:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT stream_id, entity_id, state_json, source, observed_at,
                    stale_after_sec, uncertainty
             FROM observed_entities
             """
-        )
+        ) as cur:
+            rows = await cur.fetchall()
         out: list[tuple[str, ObservedEntityState]] = []
-        for r in await cur.fetchall():
+        for r in rows:
             out.append(
                 (
                     r[0],
@@ -1276,8 +1352,8 @@ class SqliteCognitiveStore:
             if is_no_store or situation.last_ai_utterance_at is None
             else to_utc_iso(situation.last_ai_utterance_at)
         )
-        async with self._write_lock:
-            await self.conn.execute(
+        async with self.transaction() as conn:
+            await conn.execute(
                 """
                 INSERT INTO stream_situations (
                     stream_id, capture_policy, audience_mode, known_audience_ids_json,
@@ -1301,20 +1377,20 @@ class SqliteCognitiveStore:
                     to_utc_iso(situation.updated_at),
                 ),
             )
-            await self.conn.commit()
 
     async def list_stream_situations(self) -> list[SituationalState]:
         """Restore persisted per-stream SituationalState metadata on startup/restart (HIGH-5)."""
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT stream_id, capture_policy, audience_mode, known_audience_ids_json,
                    floor_holder_person_id, last_ai_utterance_at, updated_at
             FROM stream_situations
             ORDER BY stream_id ASC
             """
-        )
+        ) as cur:
+            rows = await cur.fetchall()
         out: list[SituationalState] = []
-        for r in await cur.fetchall():
+        for r in rows:
             out.append(
                 SituationalState(
                     stream_id=r[0],
@@ -1335,7 +1411,7 @@ class SqliteCognitiveStore:
     async def upsert_reminder(
         self, reminder: StoredReminder, *, source_event_ids: Sequence[str] = ()
     ) -> bool:
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced(
                 [
                     reminder.reminder_id,
@@ -1351,7 +1427,7 @@ class SqliteCognitiveStore:
                 "short_term_events", "event_id", [reminder.source_event_id, *source_event_ids]
             ):
                 return False
-            cur = await self.conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO reminders (
                     reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
@@ -1376,20 +1452,18 @@ class SqliteCognitiveStore:
                     reminder.status,
                     reminder.created_at,
                 ),
-            )
-            await self.conn.commit()
-            return cur.rowcount > 0
+            ) as cur:
+                return cur.rowcount > 0
 
     async def update_reminder_status(self, reminder_id: str, status: str) -> bool:
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced([reminder_id]):
                 return False
-            cur = await self.conn.execute(
+            async with conn.execute(
                 "UPDATE reminders SET status = ? WHERE reminder_id = ? AND tombstoned_at IS NULL",
                 (status, reminder_id),
-            )
-            await self.conn.commit()
-            return cur.rowcount > 0
+            ) as cur:
+                return cur.rowcount > 0
 
     async def list_reminders(
         self, *, owner_person_id: str | None = None, status: str | None = "pending"
@@ -1403,7 +1477,7 @@ class SqliteCognitiveStore:
             clauses.append("status = ?")
             params.append(status)
         where = " AND ".join(clauses)
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             f"""
             SELECT reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
                    visibility_scope, text, due_at_utc, due_at_label, status, created_at
@@ -1412,7 +1486,8 @@ class SqliteCognitiveStore:
             ORDER BY created_at ASC
             """,
             params,
-        )
+        ) as cur:
+            rows = await cur.fetchall()
         return [
             StoredReminder(
                 reminder_id=r[0],
@@ -1427,7 +1502,7 @@ class SqliteCognitiveStore:
                 status=r[9],
                 created_at=r[10],
             )
-            for r in await cur.fetchall()
+            for r in rows
         ]
 
     # ------------------------------------------------------------------
@@ -1450,14 +1525,14 @@ class SqliteCognitiveStore:
         row_id = str(uuid4())
         event_id_str = str(event_id) if event_id is not None else None
         ctx_strs = [str(cid) for cid in (context_event_ids or ())]
-        async with self._write_lock:
+        async with self.transaction() as conn:
             if self._is_fenced([event_id_str, *ctx_strs]):
                 return None
             if await self._any_row_tombstoned(
                 "short_term_events", "event_id", [event_id_str, *ctx_strs]
             ):
                 return None
-            await self.conn.execute(
+            await conn.execute(
                 """
                 INSERT INTO cognitive_traces (
                     trace_row_id, trace_id, event_id, stage, payload_json, trainable, created_at
@@ -1477,18 +1552,17 @@ class SqliteCognitiveStore:
             if event_id_str is not None:
                 linked.add(event_id_str)
             if linked:
-                await self.conn.executemany(
+                await conn.executemany(
                     """
                     INSERT OR IGNORE INTO trace_context_events (trace_row_id, context_event_id)
                     VALUES (?, ?)
                     """,
                     [(row_id, cid) for cid in linked],
                 )
-            await self.conn.commit()
         return row_id
 
     async def list_traces_by_trace_id(self, trace_id: UUID | str) -> list[dict[str, Any]]:
-        cur = await self.conn.execute(
+        async with self.read_conn.execute(
             """
             SELECT trace_row_id, trace_id, event_id, stage, payload_json, trainable, created_at
             FROM cognitive_traces
@@ -1496,7 +1570,8 @@ class SqliteCognitiveStore:
             ORDER BY created_at ASC
             """,
             (str(trace_id),),
-        )
+        ) as cur:
+            rows = await cur.fetchall()
         return [
             {
                 "trace_row_id": r[0],
@@ -1507,5 +1582,5 @@ class SqliteCognitiveStore:
                 "trainable": bool(r[5]),
                 "created_at": r[6],
             }
-            for r in await cur.fetchall()
+            for r in rows
         ]

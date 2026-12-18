@@ -111,11 +111,11 @@ class ActionLedger:
             return self._ephemeral_actions[action_id]
         return await self._store.get_action_record(action_id)
 
-    def evict_ids(self, purged_ids: set[str]) -> None:
+    def evict_ids(self, purged_ids: set[str], *, cascade: bool = True) -> None:
         for aid in [
             k
             for k, a in self._ephemeral_actions.items()
-            if str(k) in purged_ids or str(a.goal_id) in purged_ids
+            if str(k) in purged_ids or (cascade and str(a.goal_id) in purged_ids)
         ]:
             self._ephemeral_actions.pop(aid, None)
 

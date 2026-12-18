@@ -11,6 +11,7 @@ Distinguishes:
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ from typing import Literal
 from uuid import UUID
 
 from cat_ai.schemas.perception import InternalEvent, Percept
+
+logger = logging.getLogger(__name__)
 
 PerceptHandler = Callable[[Percept], Awaitable[None]]
 InternalHandler = Callable[[InternalEvent], Awaitable[None]]
@@ -64,10 +67,27 @@ class EventBus:
     def subscribe_control(self, handler: ControlHandler) -> None:
         self._control_handlers.append(handler)
 
+    @staticmethod
+    async def _invoke_safe[T](
+        handler: Callable[[T], Awaitable[None]],
+        item: T,
+        *,
+        channel: str,
+    ) -> None:
+        try:
+            await handler(item)
+        except Exception:  # Isolate failing subscribers from peers & bus (M7)
+            logger.exception("EventBus %s subscriber %r failed", channel, handler)
+
     async def publish_percept(self, percept: Percept) -> None:
         if not self._percept_handlers:
             return
-        await asyncio.gather(*(h(percept) for h in self._percept_handlers))
+        await asyncio.gather(
+            *(
+                self._invoke_safe(h, percept, channel="percept")
+                for h in list(self._percept_handlers)
+            )
+        )
 
     async def publish_internal(self, event: InternalEvent) -> bool:
         """
@@ -82,10 +102,20 @@ class EventBus:
             self._last_internal_at[event.rate_limit_key] = now_mono
 
         if self._internal_handlers:
-            await asyncio.gather(*(h(event) for h in self._internal_handlers))
+            await asyncio.gather(
+                *(
+                    self._invoke_safe(h, event, channel="internal")
+                    for h in list(self._internal_handlers)
+                )
+            )
         return True
 
     async def publish_control(self, signal: SpeechStopSignal | CancelGoalSignal) -> None:
         if not self._control_handlers:
             return
-        await asyncio.gather(*(h(signal) for h in self._control_handlers))
+        await asyncio.gather(
+            *(
+                self._invoke_safe(h, signal, channel="control")
+                for h in list(self._control_handlers)
+            )
+        )

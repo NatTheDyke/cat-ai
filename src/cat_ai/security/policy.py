@@ -47,9 +47,21 @@ def derive_target_resource(
     """
     if tool_name in ("home.get_thermostat", "home.set_thermostat"):
         raw_room = arguments.get("room")
-        room = str(raw_room).strip().lower() if raw_room is not None and str(raw_room).strip() else "living_room"
+        room = (
+            str(raw_room).strip().lower()
+            if raw_room is not None and str(raw_room).strip()
+            else "living_room"
+        )
         return f"home.thermostat:{room}"
-    if tool_name in ("home.get_lights", "home.toggle_light"):
+    if tool_name == "home.toggle_light":
+        raw_room = arguments.get("room")
+        room = (
+            str(raw_room).strip().lower()
+            if raw_room is not None and str(raw_room).strip()
+            else "living_room"
+        )
+        return f"home.light:{room}"
+    if tool_name == "home.get_lights":
         raw_room = arguments.get("room")
         if raw_room is not None and str(raw_room).strip():
             return f"home.light:{str(raw_room).strip().lower()}"
@@ -83,6 +95,12 @@ def canonicalize_tool_arguments(tool_name: str, arguments: dict[str, Any]) -> di
             if raw_room is not None and str(raw_room).strip()
             else "living_room"
         )
+    elif tool_name == "home.get_lights":
+        raw_room = out.get("room")
+        if raw_room is not None and str(raw_room).strip():
+            out["room"] = str(raw_room).strip().lower()
+        else:
+            out.pop("room", None)
     elif tool_name == "home.unlock_door":
         raw_door = out.get("door")
         out["door"] = (
@@ -120,20 +138,29 @@ def allowed_visibility_scopes(
     *,
     all_members_trusted: bool = False,
     room_has_untrusted_present: bool = False,
+    speaker_verified_member: bool = True,
 ) -> tuple[str, ...]:
     """
-    Compute permitted memory visibility scopes strictly from audience_mode (§6.3, CRITICAL-2).
+    Compute permitted memory visibility scopes strictly from audience_mode (§6.3, CRITICAL-2, Pass 3 C1).
     - `private:<person_id>` is ONLY permitted in single-peer `private_dm` or 1-member
-      `complete_member_list`, NEVER in `partial_unknown` rooms or multi-member channels.
-    - In `private_dm` and `complete_member_list`, `"household"` is ONLY included when
-      `known_audience_ids` is non-empty AND `all_members_trusted=True` (every peer/member
-      holds OWNER or HOUSEHOLD tier — never leaked to guest DMs or 1-member guest channels).
+      `complete_member_list` when `speaker_verified_member=True`, NEVER in `partial_unknown`
+      rooms, multi-member channels, or for unverified/non-member speakers.
+    - In `private_dm`, when `speaker_verified_member=False`, withhold BOTH `private:*`,
+      `"household"`, AND `stream:<id>`, returning ONLY `("public",)`.
+    - In `complete_member_list`, when `speaker_verified_member=False`, withhold BOTH `private:*`
+      AND `"household"`, returning ONLY `(f"stream:{situation.stream_id}", "public")`.
+    - In `private_dm` and `complete_member_list` with `speaker_verified_member=True`, `"household"`
+      is ONLY included when `known_audience_ids` is non-empty AND `all_members_trusted=True`
+      (every peer/member holds OWNER or HOUSEHOLD tier — never leaked to guest DMs or 1-member
+      guest channels).
     - In `partial_unknown` rooms, `"household"` is ONLY included when
       `room_has_untrusted_present=False` (no guest, untrusted, or low-confidence speaker
       present in the room or adjacency window).
     """
     base = [f"stream:{situation.stream_id}", "public"]
     if situation.audience_mode == "private_dm":
+        if not speaker_verified_member:
+            return ("public",)
         scopes: list[str] = []
         if len(situation.known_audience_ids) == 1 and situation.known_audience_ids[0]:
             scopes.append(f"private:{situation.known_audience_ids[0]}")
@@ -142,6 +169,8 @@ def allowed_visibility_scopes(
         scopes.extend(base)
         return tuple(scopes)
     if situation.audience_mode == "complete_member_list":
+        if not speaker_verified_member:
+            return tuple(base)
         scopes = []
         if len(situation.known_audience_ids) == 1 and situation.known_audience_ids[0]:
             scopes.append(f"private:{situation.known_audience_ids[0]}")
@@ -290,6 +319,24 @@ class SecurityPolicyEngine:
                     f"be accessed by {speaker_person_id or 'unknown'}."
                 )
         return None
+
+    def can_read_resource(
+        self,
+        resource: str,
+        *,
+        permission_tier: PermissionTier,
+        speaker_person_id: str | None = None,
+    ) -> bool:
+        """Return True iff `permission_tier` satisfies the static per-resource READ ACL (C2)."""
+        return (
+            self._check_resource_acl(
+                resource=resource,
+                is_write=False,
+                speaker_person_id=speaker_person_id,
+                speaker_permission=permission_tier,
+            )
+            is None
+        )
 
     def can_preapprove(
         self,

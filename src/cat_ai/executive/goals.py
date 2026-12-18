@@ -106,20 +106,20 @@ class GoalManager:
         self._conf_source_events.clear()
         for g in await self._store.list_active_goals():
             self._goals[g.goal_id] = g
-            cur = await self._store.conn.execute(
+            async with self._store.read_conn.execute(
                 """
                 SELECT parent_id FROM derivation_edges
                 WHERE child_id = ? AND child_kind = 'goal' AND parent_kind = 'short_term_event'
                 ORDER BY created_at ASC
                 """,
                 (str(g.goal_id),),
-            )
-            pids = list(dict.fromkeys(str(r[0]) for r in await cur.fetchall()))
+            ) as cur:
+                pids = list(dict.fromkeys(str(r[0]) for r in await cur.fetchall()))
             if pids:
                 self._goal_source_events[g.goal_id] = pids
         for c in await self._store.list_pending_confirmations():
             self._confirmations[c.confirmation_id] = c
-            cur = await self._store.conn.execute(
+            async with self._store.read_conn.execute(
                 """
                 SELECT parent_id FROM derivation_edges
                 WHERE child_id = ?
@@ -129,8 +129,8 @@ class GoalManager:
                 LIMIT 1
                 """,
                 (str(c.confirmation_id),),
-            )
-            row = await cur.fetchone()
+            ) as cur:
+                row = await cur.fetchone()
             if row is not None:
                 self._conf_source_events[c.confirmation_id] = str(row[0])
 
@@ -353,9 +353,17 @@ class GoalManager:
     def active_goal_ids(self) -> tuple[UUID, ...]:
         return tuple(self._goals.keys())
 
-    def assign_handles(self, stream_id: str) -> tuple[dict[str, UUID], str]:
-        """Map active stream goals to short handles ('g1', 'g2', ...) for Executive prompts."""
+    def assign_handles(
+        self,
+        stream_id: str,
+        *,
+        allowed_scopes: tuple[str, ...] | None = None,
+    ) -> tuple[dict[str, UUID], str]:
+        """Map active stream goals to short handles ('g1', 'g2', ...) for Executive prompts (H2)."""
         goals = self.active_goals_for_stream(stream_id)
+        if allowed_scopes is not None:
+            allowed_set = set(allowed_scopes)
+            goals = tuple(g for g in goals if g.visibility_scope in allowed_set)
         mapping: dict[str, UUID] = {}
         lines: list[str] = []
         for idx, g in enumerate(goals, start=1):
@@ -369,10 +377,25 @@ class GoalManager:
         return mapping, block
 
     def format_pending_confirmations(
-        self, stream_id: str, *, now: datetime | None = None
+        self,
+        stream_id: str,
+        *,
+        now: datetime | None = None,
+        allowed_scopes: tuple[str, ...] | None = None,
     ) -> str:
-        """Render unexpired PendingConfirmations for Executive visibility (Review M5)."""
+        """Render unexpired PendingConfirmations for Executive visibility (Review M5, Pass 3 H2)."""
         confs = self.pending_confirmations_for_stream(stream_id, now=now)
+        if allowed_scopes is not None:
+            allowed_set = set(allowed_scopes)
+            filtered: list[PendingConfirmation] = []
+            for c in confs:
+                parent_goal = self._goals.get(c.goal_id)
+                if parent_goal is not None:
+                    if parent_goal.visibility_scope in allowed_set:
+                        filtered.append(c)
+                elif "household" in allowed_set:
+                    filtered.append(c)
+            confs = tuple(filtered)
         if not confs:
             return ""
         lines = ["Open PendingConfirmations (require exact allowlist approval by listed approver):"]
@@ -601,13 +624,16 @@ class GoalManager:
         await self.update_status(conf.goal_id, next_status, now=ts)
         return conf, "approved"
 
-    def evict_ids(self, purged_ids: set[str]) -> set[str]:
+    def evict_ids(self, purged_ids: set[str], *, cascade: bool = True) -> set[str]:
         evicted_goals: set[str] = set()
         for gid in [
             g
             for g in self._goals
             if str(g) in purged_ids
-            or any(ev in purged_ids for ev in self._goal_source_events.get(g, ()))
+            or (
+                cascade
+                and any(ev in purged_ids for ev in self._goal_source_events.get(g, ()))
+            )
         ]:
             self._goals.pop(gid, None)
             self._ephemeral_goal_ids.discard(gid)
@@ -628,7 +654,7 @@ class GoalManager:
             for c_id, c in self._confirmations.items()
             if str(c_id) in expanded
             or str(c.goal_id) in expanded
-            or self._conf_source_events.get(c_id) in expanded
+            or (cascade and self._conf_source_events.get(c_id) in expanded)
         ]:
             self._confirmations.pop(cid, None)
             self._ephemeral_conf_ids.discard(cid)

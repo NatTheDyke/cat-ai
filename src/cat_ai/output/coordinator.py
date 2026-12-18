@@ -56,6 +56,7 @@ class OutputCoordinator:
         self._stream_end_sinks: list[StreamEndSink] = []
         self._stopped_streams: set[str] = set()
         self._active_streams: dict[str, dict[UUID, _ActiveStream]] = {}
+        self._active_emits: dict[str, int] = {}
 
     def _resolve_active_stream(
         self, stream_id: str, turn_token: UUID | None
@@ -70,6 +71,10 @@ class OutputCoordinator:
     def _has_running_stream(self, stream_id: str) -> bool:
         streams = self._active_streams.get(stream_id)
         return bool(streams) and any(not s.abort_event.is_set() for s in streams.values())
+
+    def _has_aborted_stream(self, stream_id: str) -> bool:
+        streams = self._active_streams.get(stream_id)
+        return bool(streams) and any(s.aborted_by_speech_stop for s in streams.values())
 
     def register_sink(self, sink: OutputSink) -> None:
         self._sinks.append(sink)
@@ -128,14 +133,15 @@ class OutputCoordinator:
             if not streams:
                 self._active_streams.pop(stream_id, None)
 
-        remaining = self._active_streams.get(stream_id)
-        # Clear _stopped_streams once all SpeechStop-aborted streams on stream_id have ended (HIGH-4)
-        if aborted and (
-            not remaining or not any(s.aborted_by_speech_stop for s in remaining.values())
+        # Clear _stopped_streams once all SpeechStop-aborted streams & active emits have ended (HIGH-4/M4)
+        if (
+            aborted
+            and self._active_emits.get(stream_id, 0) == 0
+            and not self._has_aborted_stream(stream_id)
         ):
             self._stopped_streams.discard(stream_id)
 
-        if not self._has_running_stream(stream_id):
+        if not self._has_running_stream(stream_id) and self._active_emits.get(stream_id, 0) == 0:
             self._world_state.set_output_active(stream_id, False)
 
         for end_sink in self._stream_end_sinks:
@@ -212,12 +218,24 @@ class OutputCoordinator:
             created_at=now,
         )
 
+        self._active_emits[target_stream_id] = self._active_emits.get(target_stream_id, 0) + 1
         self._world_state.set_output_active(target_stream_id, True)
         try:
             for sink in self._sinks:
+                if target_stream_id in self._stopped_streams:
+                    break
                 await sink(out_action)
         finally:
-            if not self._has_running_stream(target_stream_id):
+            remaining_emits = self._active_emits.get(target_stream_id, 1) - 1
+            if remaining_emits <= 0:
+                self._active_emits.pop(target_stream_id, None)
+                # Clear SpeechStop flag triggered during this active emit() once no aborted stream
+                # remains, so subsequent non-streaming emits are not silently swallowed (Pass 3 M4)
+                if not self._has_aborted_stream(target_stream_id):
+                    self._stopped_streams.discard(target_stream_id)
+            else:
+                self._active_emits[target_stream_id] = remaining_emits
+            if not self._has_running_stream(target_stream_id) and remaining_emits <= 0:
                 self._world_state.set_output_active(target_stream_id, False)
 
         # Record Efference Copy back into WorldState + Raw STM (respecting CapturePolicy & NO_STORE!)

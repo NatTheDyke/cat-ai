@@ -11,6 +11,7 @@ Maintains:
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -183,15 +184,24 @@ class WorldStateManager:
         ephemeral: bool = False,
     ) -> None:
         sit = self.ensure_stream(stream_id)
+        is_no_store = ephemeral or sit.capture_policy == CapturePolicy.NO_STORE
+        if is_no_store:
+            merged = dict(sit.observed_entities)
+            merged[entity.entity_id] = entity
+            self._situations[stream_id] = sit.model_copy(
+                update={"observed_entities": merged, "updated_at": entity.observed_at}
+            )
+            return
+
         self._global_entities[entity.entity_id] = entity
         for sid, s in list(self._situations.items()):
+            if sid != stream_id and s.capture_policy == CapturePolicy.NO_STORE:
+                continue
             merged = dict(s.observed_entities)
             merged[entity.entity_id] = entity
             self._situations[sid] = s.model_copy(
                 update={"observed_entities": merged, "updated_at": entity.observed_at}
             )
-        if ephemeral or sit.capture_policy == CapturePolicy.NO_STORE:
-            return
         await self._store.upsert_observed_entity(sit.stream_id, entity)
         await self._store.upsert_stream_situation(self._situations[sit.stream_id])
 
@@ -236,7 +246,13 @@ class WorldStateManager:
             checkpointed_at=now,
         )
 
-    def format_present_snapshot(self, stream_id: str, *, now: datetime | None = None) -> str:
+    def format_present_snapshot(
+        self,
+        stream_id: str,
+        *,
+        now: datetime | None = None,
+        entity_filter: Callable[[str], bool] | None = None,
+    ) -> str:
         """Render a compact (~150-250 token) present-tense operational snapshot for Executive."""
         ts = now or utc_now()
         sit = self.ensure_stream(stream_id)
@@ -253,12 +269,18 @@ class WorldStateManager:
         if sit.known_audience_ids:
             lines.append(f"Known audience: {', '.join(sit.known_audience_ids)}")
         if sit.observed_entities:
-            lines.append("Observed device/resource states:")
-            for eid, ent in sorted(sit.observed_entities.items()):
-                age_s = int((ts - ent.observed_at).total_seconds())
-                stale_tag = " [STALE]" if age_s > ent.stale_after_sec else ""
-                lines.append(
-                    f"  - {eid}: {ent.state} (source={ent.source}, {age_s}s ago, "
-                    f"{ent.uncertainty}{stale_tag})"
-                )
+            visible_entities = [
+                (eid, ent)
+                for eid, ent in sorted(sit.observed_entities.items())
+                if entity_filter is None or entity_filter(eid)
+            ]
+            if visible_entities:
+                lines.append("Observed device/resource states:")
+                for eid, ent in visible_entities:
+                    age_s = int((ts - ent.observed_at).total_seconds())
+                    stale_tag = " [STALE]" if age_s > ent.stale_after_sec else ""
+                    lines.append(
+                        f"  - {eid}: {ent.state} (source={ent.source}, {age_s}s ago, "
+                        f"{ent.uncertainty}{stale_tag})"
+                    )
         return "\n".join(lines)

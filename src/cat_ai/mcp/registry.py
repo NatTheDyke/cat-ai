@@ -37,6 +37,7 @@ from cat_ai.schemas.state import ObservedEntityState, SituationalState
 from cat_ai.security.policy import (
     SecurityPolicyEngine,
     allowed_visibility_scopes,
+    canonicalize_tool_arguments,
     derive_target_resource,
 )
 from cat_ai.state.world_state import WorldStateManager
@@ -94,18 +95,37 @@ class MCPRegistry:
         self,
         sit: SituationalState,
         *,
+        speaker_person_id: str | None = None,
         speaker_permission: PermissionTier | None = None,
         identity_confidence: float = 1.0,
     ) -> tuple[str, ...]:
-        """Compute fail-closed audience scopes when caller omitted allowed_scopes (CRITICAL-2)."""
+        """Compute fail-closed audience scopes when caller omitted allowed_scopes (CRITICAL-2, C1)."""
         all_trusted = False
-        if sit.audience_mode in ("private_dm", "complete_member_list") and len(
-            sit.known_audience_ids
-        ) >= 1:
-            tiers = await self._store.get_person_tiers(sit.known_audience_ids)
-            all_trusted = all(
-                tiers.get(pid) in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
-                for pid in sit.known_audience_ids
+        speaker_verified_member = True
+        if sit.audience_mode in ("private_dm", "complete_member_list"):
+            if len(sit.known_audience_ids) >= 1:
+                tiers = await self._store.get_person_tiers(sit.known_audience_ids)
+                all_trusted = all(
+                    tiers.get(pid) in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+                    for pid in sit.known_audience_ids
+                )
+            recent = self._world_state.get_recent_turns(sit.stream_id, limit=8)
+            has_untrusted_recent = any(
+                (not t.is_efference_copy)
+                and (
+                    t.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
+                    or t.identity_confidence < 0.80
+                    or t.speaker_person_id is None
+                    or t.speaker_person_id not in sit.known_audience_ids
+                )
+                for t in recent
+            )
+            speaker_verified_member = (
+                speaker_person_id is not None
+                and speaker_person_id in sit.known_audience_ids
+                and speaker_permission != PermissionTier.UNTRUSTED
+                and identity_confidence >= 0.80
+                and not has_untrusted_recent
             )
         room_has_untrusted = False
         if sit.audience_mode == "partial_unknown":
@@ -128,6 +148,7 @@ class MCPRegistry:
             sit,
             all_members_trusted=all_trusted,
             room_has_untrusted_present=room_has_untrusted,
+            speaker_verified_member=speaker_verified_member,
         )
 
     async def execute_call(
@@ -155,14 +176,17 @@ class MCPRegistry:
         )
         call_source_ids: tuple[str, ...] = (source_event_id,) if source_event_id is not None else ()
 
-        # Derive target_resource strictly in code from tool_name + arguments (Review N7)
+        # Canonicalize arguments and derive target_resource strictly in code (Review N7, Pass 3 M2)
+        canon_args = canonicalize_tool_arguments(call.tool_name, call.arguments)
         derived_res = derive_target_resource(
             call.tool_name,
-            call.arguments,
+            canon_args,
             caller_person_id=speaker_person_id,
             reminder_owner_lookup=self.personal.get_reminder_owner,
         )
-        normalized_call = call.model_copy(update={"target_resource": derived_res})
+        normalized_call = call.model_copy(
+            update={"arguments": canon_args, "target_resource": derived_res}
+        )
 
         action = await self._actions.propose(
             goal_id=goal.goal_id,
@@ -227,12 +251,13 @@ class MCPRegistry:
                 source_event_ids=call_source_ids,
             )
 
-        # Compute audience-filtered scopes for read tools like personal.list_reminders (CRITICAL-2)
+        # Compute audience-filtered scopes for read tools like personal.list_reminders (CRITICAL-2, C1)
         scopes = (
             allowed_scopes
             if allowed_scopes is not None
             else await self._fallback_allowed_scopes(
                 sit,
+                speaker_person_id=speaker_person_id,
                 speaker_permission=speaker_permission,
                 identity_confidence=identity_confidence,
             )
@@ -281,7 +306,7 @@ class MCPRegistry:
         orig_source_event_id = self._goals.source_event_for_confirmation(confirmation_id)
         goal_src_ids = self._goals.source_events_for_goal(pending.goal_id)
         if orig_source_event_id is None and not is_eph:
-            cur = await self._store.conn.execute(
+            async with self._store.read_conn.execute(
                 """
                 SELECT parent_id FROM derivation_edges
                 WHERE parent_kind = 'short_term_event'
@@ -297,8 +322,8 @@ class MCPRegistry:
                 END, created_at ASC
                 """,
                 (str(confirmation_id), str(pending.action_id), str(pending.goal_id)),
-            )
-            db_parents = list(dict.fromkeys(str(r[0]) for r in await cur.fetchall()))
+            ) as cur:
+                db_parents = list(dict.fromkeys(str(r[0]) for r in await cur.fetchall()))
             if db_parents:
                 orig_source_event_id = db_parents[0]
                 if not goal_src_ids:
@@ -322,6 +347,9 @@ class MCPRegistry:
         action = await self._actions.get(conf.action_id)
         if action is None:
             return None
+        canon_args = canonicalize_tool_arguments(action.tool_name, action.arguments)
+        if canon_args != action.arguments:
+            action = action.model_copy(update={"arguments": canon_args})
         goal = self._goals.get_goal(conf.goal_id) or (
             None if is_eph else await self._store.get_goal(conf.goal_id)
         )
@@ -335,6 +363,7 @@ class MCPRegistry:
             if allowed_scopes is not None
             else await self._fallback_allowed_scopes(
                 sit,
+                speaker_person_id=approver_person_id,
                 speaker_permission=approver_tier,
                 identity_confidence=approver_confidence,
             )
@@ -503,9 +532,10 @@ class MCPRegistry:
         hint = action.reconciliation_hint or ""
         if hint.startswith("read_back:home."):
             read_tool = hint.removeprefix("read_back:")
-            room_arg = {"room": action.arguments["room"]} if "room" in action.arguments else {}
+            canon_args = canonicalize_tool_arguments(action.tool_name, action.arguments)
+            read_args = {k: canon_args[k] for k in ("room", "door") if k in canon_args}
             try:
-                _, entity_update = await self.home.invoke(read_tool, room_arg)
+                _, entity_update = await self.home.invoke(read_tool, read_args)
             except Exception:  # noqa: BLE001 — best-effort read-back must never mask original timeout
                 return None
             if entity_update is None:

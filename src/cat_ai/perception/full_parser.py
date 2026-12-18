@@ -7,11 +7,16 @@ Slot 0's cached KV prefix, then selects the Executive's pre-generation thinking 
 
 from __future__ import annotations
 
+import logging
+
+import httpx
 from pydantic import ValidationError
 
 from cat_ai.config import RoleModelConfig
 from cat_ai.runtime.llama_client import LlamaServerClient
 from cat_ai.schemas.perception import FullParseLLMOutput, IntentType
+
+logger = logging.getLogger(__name__)
 
 STAGE2_SUFFIX_INSTRUCTION = (
     "\n\nNow extract structured context for the Latest message ONLY. "
@@ -53,6 +58,16 @@ class FullParser:
         self._client = client
         self._role = role_config
 
+    @staticmethod
+    def _fallback_parse(summary: str) -> FullParseLLMOutput:
+        return FullParseLLMOutput(
+            target_kind="unknown",
+            intent=IntentType.QUESTION,
+            fact_worthiness="low",
+            complexity_hint="trivial",
+            topic_summary=summary,
+        )
+
     async def parse(self, *, stage1_messages: list[dict[str, str]]) -> FullParseLLMOutput:
         """Append Stage 2 extraction instructions as a strict suffix to reuse Slot 0 KV."""
         extended = [dict(m) for m in stage1_messages]
@@ -60,31 +75,29 @@ class FullParser:
             "role": extended[-1]["role"],
             "content": extended[-1]["content"] + STAGE2_SUFFIX_INSTRUCTION,
         }
-        res = await self._client.chat_complete(
-            messages=extended,
-            model=self._role.model,
-            id_slot=self._role.id_slot,
-            max_tokens=self._role.max_tokens,
-            temperature=self._role.temperature,
-            enable_thinking=False,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "full_parse",
-                    "strict": True,
-                    "schema": FullParseLLMOutput.model_json_schema(),
+        try:
+            res = await self._client.chat_complete(
+                messages=extended,
+                model=self._role.model,
+                id_slot=self._role.id_slot,
+                max_tokens=self._role.max_tokens,
+                temperature=self._role.temperature,
+                enable_thinking=False,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "full_parse",
+                        "strict": True,
+                        "schema": FullParseLLMOutput.model_json_schema(),
+                    },
                 },
-            },
-            timeout_sec=self._role.timeout_sec,
-        )
+                timeout_sec=self._role.timeout_sec,
+            )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            logger.warning("Stage 2 FullParser inference failed; using fallback parse: %s", exc)
+            return self._fallback_parse("Fallback parse after Stage 2 inference error")
         try:
             return FullParseLLMOutput.model_validate_json(res.content)
         except ValidationError:
             # Safe degradation rather than crashing the event loop
-            return FullParseLLMOutput(
-                target_kind="unknown",
-                intent=IntentType.QUESTION,
-                fact_worthiness="low",
-                complexity_hint="trivial",
-                topic_summary="Fallback parse after malformed Stage 2 JSON",
-            )
+            return self._fallback_parse("Fallback parse after malformed Stage 2 JSON")
