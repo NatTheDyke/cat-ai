@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime artifacts & databases (never commit raw ambient logs or weights!)
+data/
+models/
+*.db
+*.db-wal
+*.db-shm
+*.gguf
+*.jsonl
+!tests/eval_conversations/**/*.jsonl
+
+# OS / IDE
+.DS_Store
+.env

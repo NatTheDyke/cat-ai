@@ -1,0 +1,55 @@
+# Provisional Stage 0 / Stage 1 Salience & Attention Gate Settings (ARCHITECTURE.md v2.2 §8)
+#
+# NOTE: Phase 0 thresholds are PROVISIONAL until calibrated on held-out conversations
+# and expanded with live Phase 1-2 interaction traces (report 95% CIs + Cohen's kappa).
+
+assistant_names:
+  - "cat"
+  - "cat-ai"
+  - "@cat"
+
+stage0_shortcuts:
+  latch_window_sec: 45
+  speech_stop_phrases:
+    - "quiet"
+    - "hold on"
+    - "shh"
+    - "pause"
+    - "wait a sec"
+  singular_cancel_phrases:
+    - "never mind"
+    - "nevermind"
+    - "stop that"
+    - "cancel"
+    - "cancel that"
+    - "forget it"
+  plural_cancel_phrases:
+    - "cancel all"
+    - "cancel everything"
+    - "cancel all of that"
+    - "stop everything"
+  confirmation_allowlist:
+    - "yes"
+    - "yeah"
+    - "yep"
+    - "confirm"
+    - "confirmed"
+    - "yeah, go ahead"
+    - "yes, go ahead"
+    - "go ahead"
+    - "do it"
+    - "approved"
+
+stage1_micro_gate:
+  # Single-token BPE labels verified by Phase 0 probe
+  labels:
+    silent: "S"
+    note: "N"
+    engage: "E"
+  # Provisional probability cutoffs tuned via Phase 0 calibration split
+  provisional_thresholds:
+    engage_min_prob: 0.95
+    note_min_prob: 0.50
+    proactive_cooldown_sec: 30
+  adjacency_window_turns: 8
+  max_watch_items: 12

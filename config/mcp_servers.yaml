@@ -1,0 +1,34 @@
+# Scoped MCP Server & Toolset Configuration (ARCHITECTURE.md v2.2 §9)
+#
+# Fixed canonical ordering for Executive fast toolsets (`personal`, `home`) ensures
+# KV prefix cache invariance across turns. High-noise toolsets (`web_research`,
+# `dev_tools`) are strictly quarantined to isolated workers (id_slot=2).
+
+executive_fixed_toolsets:
+  - "personal"
+  - "home"
+
+worker_toolsets:
+  research:
+    - "web_research"
+  coding:
+    - "dev_tools"
+
+servers:
+  personal:
+    transport: "builtin"
+    module: "cat_ai.mcp.builtin_servers.personal"
+    enabled: true
+  home:
+    transport: "builtin"
+    module: "cat_ai.mcp.builtin_servers.virtual_home"
+    enabled: true
+  web_research:
+    transport: "builtin"
+    module: "cat_ai.mcp.builtin_servers.readability_fetch"
+    enabled: false  # Activated in Phase 2
+    max_tokens_per_page: 2000
+  dev_tools:
+    transport: "builtin"
+    module: "cat_ai.mcp.builtin_servers.dev_readonly"
+    enabled: false  # Activated in Phase 2

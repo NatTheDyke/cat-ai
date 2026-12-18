@@ -1,0 +1,50 @@
+# Static Security, RBAC, Per-Resource ACLs & Privacy Defaults (ARCHITECTURE.md v2.2 §6-7)
+#
+# Security tables are strictly config/admin-managed — NEVER mutable by LLMs or Consolidator.
+
+default_capture_policy:
+  private_dm: "private_only"
+  shared_room: "normal"
+  unknown_bystander: "no_store"
+
+retention_days:
+  owner: null          # Indefinite unless explicitly forgotten
+  household: 90
+  guest: 7
+  untrusted: 1
+
+confirmation:
+  default_ttl_sec: 120
+  high_risk_ttl_sec: 60
+
+identity_confidence_floors:
+  read_only: 0.50
+  low_impact_write: 0.75
+  medium_impact_write: 0.80
+  high_risk_write: 0.90
+
+tool_risk_tiers:
+  personal.list_reminders: "read_only"
+  personal.create_reminder: "low_impact_write"
+  personal.delete_reminder: "low_impact_write"
+  home.get_thermostat: "read_only"
+  home.get_lights: "read_only"
+  home.toggle_light: "low_impact_write"
+  home.set_thermostat: "medium_impact_write"
+  home.unlock_door: "high_risk_write"
+  home.disarm_alarm: "high_risk_write"
+
+# Sample static bootstrap personas for CLI simulator & Phase 0/1 testing
+bootstrap_persons:
+  alice:
+    display_name: "Alice"
+    permission_tier: "owner"
+    aliases: ["alice", "@alice"]
+  bob:
+    display_name: "Bob"
+    permission_tier: "household"
+    aliases: ["bob", "@bob"]
+  charlie:
+    display_name: "Charlie"
+    permission_tier: "guest"
+    aliases: ["charlie", "@charlie"]

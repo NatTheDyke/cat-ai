@@ -1,0 +1,120 @@
+# cat-ai Model & Slot Routing Configuration (ARCHITECTURE.md v2.2 §4)
+#
+# Profile A (Default): Single RTX 4090 (24.00 GiB), single llama-server process
+# running Qwen3-30B-A3B (Q4_K_M) across 3 explicitly pinned slots (id_slot 0/1/2).
+#
+# Profile B (Optional upgrade): Point perception_micro and perception_full to a
+# second llama-server on :8081 (CUDA_VISIBLE_DEVICES=1) running Qwen3-4B-Instruct,
+# and RECALIBRATE Stage 1 thresholds in config/salience.yaml via the eval harness.
+
+active_profile: "profile_a_4090_moe"
+
+profiles:
+  profile_a_4090_moe:
+    description: "Single RTX 4090 (24 GiB) — Qwen3-30B-A3B across 3 pinned slots"
+    server:
+      base_url: "http://127.0.0.1:8080"
+      # Measured Phase 0: 17.28 GiB weights + 1.20 GiB unified KV (24576 @ q8_0) = 22.87 GiB
+      # total alongside ~4 GiB desktop usage (Qwen3-30B-A3B native n_ctx_train = 40960).
+      # Headless 4090 rigs can raise ctx_size to 32768-40960.
+      ctx_size: 24576
+      parallel_slots: 3
+      kv_unified: true
+      kv_unified_per_slot: 16384
+      flash_attn: "on"
+      cache_type_k: "q8_0"
+      cache_type_v: "q8_0"
+      reasoning_format: "deepseek"
+      slot_save_path: null  # Privacy invariant: keep KV caches strictly in RAM
+    roles:
+      perception_micro:
+        base_url: "http://127.0.0.1:8080"
+        model: "qwen3-30b-a3b"
+        id_slot: 0
+        enable_thinking: false
+        max_tokens: 1
+        temperature: 1.0      # Raw pre-sampling distribution for calibrated S/N/E logprobs
+        top_logprobs: 5
+        timeout_sec: 15.0
+      perception_full:
+        base_url: "http://127.0.0.1:8080"
+        model: "qwen3-30b-a3b"
+        id_slot: 0            # Suffix extension of perception_micro -> ~100% Slot 0 KV reuse
+        enable_thinking: false
+        max_tokens: 320
+        temperature: 0.1
+        timeout_sec: 20.0
+      executive:
+        base_url: "http://127.0.0.1:8080"
+        model: "qwen3-30b-a3b"
+        id_slot: 1
+        enable_thinking: true
+        thinking_budgets:
+          trivial: 0
+          tool_simple: 256
+          complex: 768
+        max_tokens: 1536
+        temperature: 0.3
+        timeout_sec: 60.0
+      worker_research:
+        base_url: "http://127.0.0.1:8080"
+        model: "qwen3-30b-a3b"
+        id_slot: 2
+        enable_thinking: true
+        thinking_budget: 512
+        max_tokens: 1024
+        max_input_tokens: 12000  # Strict <=12k cap inside 16k slot
+        temperature: 0.2
+        timeout_sec: 90.0
+      worker_coding:
+        base_url: "http://127.0.0.1:8080"
+        model: "qwen3-30b-a3b"
+        id_slot: 2
+        enable_thinking: true
+        thinking_budget: 1024
+        max_tokens: 2048
+        temperature: 0.2
+        timeout_sec: 90.0
+      consolidator:
+        base_url: "http://127.0.0.1:8080"
+        model: "qwen3-30b-a3b"
+        id_slot: 2            # Preemptible via SSE stream close when live/worker traffic arrives
+        enable_thinking: true
+        thinking_budget: 384
+        max_tokens: 1024
+        temperature: 0.2
+        timeout_sec: 60.0
+
+  profile_b_4090_plus_secondary:
+    description: "RTX 4090 (Executive/Workers) + Secondary GPU (2080 Super / 3060 12GB for Perception)"
+    note: "Requires re-running Stage 1 calibration on the 4B perception model."
+    roles:
+      perception_micro:
+        base_url: "http://127.0.0.1:8081"
+        model: "qwen3-4b-instruct"
+        id_slot: 0
+        enable_thinking: false
+        max_tokens: 1
+        temperature: 1.0
+        top_logprobs: 5
+        timeout_sec: 10.0
+      perception_full:
+        base_url: "http://127.0.0.1:8081"
+        model: "qwen3-4b-instruct"
+        id_slot: 0
+        enable_thinking: false
+        max_tokens: 320
+        temperature: 0.1
+        timeout_sec: 15.0
+      executive:
+        base_url: "http://127.0.0.1:8080"
+        model: "qwen3-30b-a3b"
+        id_slot: 1
+        enable_thinking: true
+        thinking_budgets:
+          trivial: 0
+          tool_simple: 256
+          complex: 768
+        max_tokens: 1536
+        temperature: 0.3
+        timeout_sec: 60.0
