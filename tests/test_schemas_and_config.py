@@ -14,7 +14,7 @@ from cat_ai.schemas import (
     ActionState,
     AttentionAgenda,
     DirectToolCallSpec,
-    ExecutiveLLMOutput,
+    ExecuteToolsOutput,
     FullParseLLMOutput,
     GoalRecord,
     IntentType,
@@ -25,9 +25,12 @@ from cat_ai.schemas import (
     PendingConfirmation,
     PermissionTier,
     PreApprovedAction,
+    RespondOutput,
     SituationalState,
     WatchItem,
     WorldState,
+    executive_output_json_schema,
+    parse_executive_output_json,
     to_utc_iso,
     utc_now,
 )
@@ -46,11 +49,45 @@ def test_load_project_configs() -> None:
     assert profile.server.slot_save_path is None
     assert cfg.security.bootstrap_persons["alice"].permission_tier == PermissionTier.OWNER
 
+    # ServerLaunchConfig.build_command() wires every server YAML field into CLI args
+    cmd = profile.server.build_command("./models/Qwen3-30B-A3B-Q4_K_M.gguf")
+    assert "--ctx-size" in cmd and cmd[cmd.index("--ctx-size") + 1] == "24576"
+    assert "--parallel" in cmd and cmd[cmd.index("--parallel") + 1] == "3"
+    assert "--kv-unified" in cmd
+    assert "--kv-unified-per-slot" in cmd and cmd[cmd.index("--kv-unified-per-slot") + 1] == "16384"
+    assert "--cache-type-k" in cmd and cmd[cmd.index("--cache-type-k") + 1] == "q8_0"
+    assert "--slot-save-path" not in cmd
+
+    # RoleModelConfig.max_input_tokens budget helper is actively wired & sums safely < 24,576 pool
+    worker = profile.roles["worker_research"]
+    exec_role = profile.roles["executive"]
+    assert worker.effective_input_budget(profile.server) == 10000
+    assert exec_role.effective_input_budget(profile.server) == 6500
+    assert (
+        worker.effective_input_budget(profile.server)
+        + worker.max_tokens
+        + exec_role.effective_input_budget(profile.server)
+        + exec_role.max_tokens
+        + 2048
+        <= profile.server.ctx_size
+    )
+    huge = "x" * 60000
+    truncated = worker.truncate_to_input_budget(huge, server=profile.server)
+    assert len(truncated) < len(huge)
+    assert "truncated" in truncated
+
 
 def test_aware_datetime_and_utc_normalization() -> None:
     pst = timezone(timedelta(hours=-8))
     dt = datetime(2026, 5, 1, 16, 0, 0, tzinfo=pst)
-    assert to_utc_iso(dt) == "2026-05-02T00:00:00Z"
+    assert to_utc_iso(dt) == "2026-05-02T00:00:00.000000Z"
+
+    # Sub-second fixed-width microsecond timestamps sort deterministically within the same second
+    t1 = datetime(2026, 5, 2, 0, 0, 0, 1500, tzinfo=UTC)
+    t2 = datetime(2026, 5, 2, 0, 0, 0, 250000, tzinfo=UTC)
+    assert to_utc_iso(t1) == "2026-05-02T00:00:00.001500Z"
+    assert to_utc_iso(t2) == "2026-05-02T00:00:00.250000Z"
+    assert to_utc_iso(t1) < to_utc_iso(t2)
 
     with pytest.raises(ValueError, match="Naive datetimes"):
         to_utc_iso(datetime(2026, 5, 1, 16, 0, 0))
@@ -64,7 +101,7 @@ def test_aware_datetime_and_utc_normalization() -> None:
         )
 
 
-def test_executive_stream_safety_validator() -> None:
+def test_executive_stream_safety_discriminated_union() -> None:
     tool = DirectToolCallSpec(
         toolset="home",
         tool_name="home.set_thermostat",
@@ -73,34 +110,56 @@ def test_executive_stream_safety_validator() -> None:
     )
 
     # Valid tool-free streamable reply
-    ok_reply = ExecutiveLLMOutput(stance="respond", streamable_reply="Hello Alice!")
+    ok_reply = parse_executive_output_json('{"stance":"respond","streamable_reply":"Hello Alice!"}')
+    assert isinstance(ok_reply, RespondOutput)
     assert ok_reply.streamable_reply == "Hello Alice!"
 
     # Valid execute_tools without premature streamable_reply
-    ok_tool = ExecutiveLLMOutput(stance="execute_tools", direct_tool_calls=(tool,))
+    ok_tool = ExecuteToolsOutput(direct_tool_calls=(tool,))
     assert len(ok_tool.direct_tool_calls) == 1
 
-    # Forbidden: tool calls on a tool-free stance
-    with pytest.raises(ValidationError, match="direct_tool_calls only permitted"):
-        ExecutiveLLMOutput(
-            stance="respond",
-            streamable_reply="Done!",
-            direct_tool_calls=(tool,),
+    # GBNF JSON Schema itself encodes discriminated union (oneOf / anyOf) without cross-fields,
+    # AND puts `stance` FIRST in both properties & required on EVERY branch for llama.cpp GBNF!
+    schema = executive_output_json_schema()
+    assert "oneOf" in schema or "anyOf" in schema
+    assert "streamable_reply" not in ExecuteToolsOutput.model_json_schema()["properties"]
+    assert "direct_tool_calls" not in RespondOutput.model_json_schema()["properties"]
+    for branch_name in (
+        "RespondOutput",
+        "ClarifyOutput",
+        "AckAndWorkOutput",
+        "AskConfirmOutput",
+        "ExecuteToolsOutput",
+        "ObserveOnlyOutput",
+        "EscalateThinkOutput",
+        "RequestMoreMemoryOutput",
+    ):
+        b = schema["$defs"][branch_name]
+        assert next(iter(b["properties"])) == "stance"
+        assert b["required"][0] == "stance"
+    for stream_branch in ("RespondOutput", "ClarifyOutput", "AckAndWorkOutput", "AskConfirmOutput"):
+        b = schema["$defs"][stream_branch]
+        assert list(b["properties"].keys())[1] == "streamable_reply"
+        assert b["required"][1] == "streamable_reply"
+
+    # Forbidden: tool calls on a tool-free stance (extra="forbid")
+    with pytest.raises(ValidationError):
+        parse_executive_output_json(
+            '{"stance":"respond","streamable_reply":"Done!","direct_tool_calls":[]}'
         )
 
     # Forbidden: streamable_reply alongside execute_tools (premature success claim!)
-    with pytest.raises(ValidationError, match="streamable_reply forbidden"):
-        ExecutiveLLMOutput(
-            stance="execute_tools",
-            streamable_reply="I set the thermostat to 70!",
-            direct_tool_calls=(tool,),
+    with pytest.raises(ValidationError):
+        parse_executive_output_json(
+            '{"stance":"execute_tools","streamable_reply":"I set the thermostat!",'
+            '"direct_tool_calls":[{"toolset":"home","tool_name":"home.set_thermostat"}]}'
         )
 
     # Frozen + extra="forbid"
     with pytest.raises(ValidationError):
         ok_reply.stance = "clarify"  # type: ignore[misc]
     with pytest.raises(ValidationError):
-        ExecutiveLLMOutput(stance="respond", requires_confirmation=True)  # type: ignore[call-arg]
+        RespondOutput(streamable_reply="hi", requires_confirmation=True)  # type: ignore[call-arg]
 
 
 def test_world_state_attention_agenda_and_envelopes() -> None:

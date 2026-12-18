@@ -54,6 +54,7 @@ profiles:
           tool_simple: 256
           complex: 768
         max_tokens: 1536
+        max_input_tokens: 6500   # Keeps Slot 0 (~2k) + Slot 1 (~8k) + Slot 2 (~11.5k) < 24,576 unified KV pool
         temperature: 0.3
         timeout_sec: 60.0
       worker_research:
@@ -63,7 +64,7 @@ profiles:
         enable_thinking: true
         thinking_budget: 512
         max_tokens: 1024
-        max_input_tokens: 12000  # Strict <=12k cap inside 16k slot
+        max_input_tokens: 10000  # Measured Phase 0: exceeding 24,576 across concurrent slots triggers HTTP 500
         temperature: 0.2
         timeout_sec: 90.0
       worker_coding:
@@ -73,6 +74,7 @@ profiles:
         enable_thinking: true
         thinking_budget: 1024
         max_tokens: 2048
+        max_input_tokens: 9500
         temperature: 0.2
         timeout_sec: 90.0
       consolidator:

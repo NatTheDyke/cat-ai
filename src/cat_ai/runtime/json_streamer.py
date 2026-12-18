@@ -7,7 +7,6 @@ has been completely parsed and verified to be a tool-free streamable stance.
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Iterable
 
@@ -34,6 +33,7 @@ class SafeReplyStreamer:
         self._scan_pos = 0
         self._escape_pending = False
         self._unicode_buf: str | None = None
+        self._pending_high_surrogate: int | None = None
 
     @property
     def stance(self) -> str | None:
@@ -82,7 +82,7 @@ class SafeReplyStreamer:
             self._reply_started = True
             self._scan_pos = val_pos + 1
 
-        # Step 3: Incrementally decode JSON string escapes until closing quote.
+        # Step 3: Incrementally decode JSON string escapes (including UTF-16 surrogate pairs).
         out: list[str] = []
         n = len(self._buf)
         i = self._scan_pos
@@ -92,15 +92,42 @@ class SafeReplyStreamer:
             if self._unicode_buf is not None:
                 self._unicode_buf += ch
                 if len(self._unicode_buf) == 4:
-                    out.append(json.loads(f'"\\u{self._unicode_buf}"'))
+                    code = int(self._unicode_buf, 16)
                     self._unicode_buf = None
+                    if self._pending_high_surrogate is not None:
+                        if 0xDC00 <= code <= 0xDFFF:
+                            cp = (
+                                0x10000
+                                + ((self._pending_high_surrogate - 0xD800) << 10)
+                                + (code - 0xDC00)
+                            )
+                            out.append(chr(cp))
+                            self._pending_high_surrogate = None
+                        else:
+                            # Unpaired high surrogate followed by non-low -> replacement char
+                            out.append("\ufffd")
+                            self._pending_high_surrogate = None
+                            if 0xD800 <= code <= 0xDBFF:
+                                self._pending_high_surrogate = code
+                            else:
+                                out.append(chr(code))
+                    elif 0xD800 <= code <= 0xDBFF:
+                        self._pending_high_surrogate = code
+                    elif 0xDC00 <= code <= 0xDFFF:
+                        out.append("\ufffd")
+                    else:
+                        out.append(chr(code))
                 continue
 
             if self._escape_pending:
                 self._escape_pending = False
                 if ch == "u":
                     self._unicode_buf = ""
-                elif ch == "n":
+                    continue
+                if self._pending_high_surrogate is not None:
+                    out.append("\ufffd")
+                    self._pending_high_surrogate = None
+                if ch == "n":
                     out.append("\n")
                 elif ch == "r":
                     out.append("\r")
@@ -119,9 +146,15 @@ class SafeReplyStreamer:
             if ch == "\\":
                 self._escape_pending = True
             elif ch == '"':
+                if self._pending_high_surrogate is not None:
+                    out.append("\ufffd")
+                    self._pending_high_surrogate = None
                 self._reply_finished = True
                 break
             else:
+                if self._pending_high_surrogate is not None:
+                    out.append("\ufffd")
+                    self._pending_high_surrogate = None
                 out.append(ch)
 
         self._scan_pos = i

@@ -36,13 +36,16 @@ async def test_trace_store_record_no_store_purge_and_opt_in_export(tmp_path: Pat
             payload={"secret": "Alice birthday Oct 14"},
             trainable=True,
         )
+        # Downstream trace for a LATER event whose 8-turn prompt window contained secret_event_id
         await store.record(
             trace_id=trace_id,
             event_id=public_event_id,
             stage="stage1_micro_gate",
-            payload={"decision": "S"},
+            payload={"decision": "S", "window_quote": "Alice birthday Oct 14"},
             trainable=False,
+            context_event_ids=[str(secret_event_id), str(public_event_id)],
         )
+        # Unrelated later trace that did NOT include secret_event_id
         await store.record(
             trace_id=trace_id,
             event_id=uuid4(),
@@ -54,12 +57,13 @@ async def test_trace_store_record_no_store_purge_and_opt_in_export(tmp_path: Pat
         rows = await store.list_by_trace(trace_id)
         assert len(rows) == 3
 
-        # Atomic purge of secret_event_id wipes payload & excludes from reads + exports
-        purged = await store.purge_by_event_ids([str(secret_event_id)])
-        assert purged == 1
+        # Atomic purge of secret_event_id wipes BOTH direct AND window-referenced traces + checks WAL!
+        purged, wal_ok = await store.purge_by_event_ids([str(secret_event_id)])
+        assert purged == 2
+        assert wal_ok is True
 
         remaining = await store.list_by_trace(trace_id)
-        assert len(remaining) == 2
+        assert len(remaining) == 1
         assert all("Oct 14" not in json.dumps(r) for r in remaining)
 
         # Opt-in export emits ONLY trainable=1 non-tombstoned rows (1 row)

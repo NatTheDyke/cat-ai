@@ -1,13 +1,13 @@
 """
 Phase 0 Full-Conversation Evaluation Harness (ARCHITECTURE.md v2.2 §13).
 
-Enforces:
-- Conversation-level split integrity (calibration vs. held-out test — zero turn leakage)
-- Wilson 95% confidence intervals on FP/100 ambient turns, FP/hour, and FN rate
-- Inter-annotator agreement (Cohen's kappa) across dual-annotated turns
-- Stage 0 safety trap verification (zero accidental confirmations or cancels on side chat)
-- AttentionAgenda private DM nudge verification
-- Explicit PROVISIONAL notice on Phase 0 sample sizes
+Supports:
+- Closed-loop mode (default): runner's PREDICTED `E` drives `last_ai_at`, floor holder,
+  and appends `cat-ai: <reply>` into history so cascading false-interrupt loops are exposed!
+- Teacher-forced diagnostic mode: gold labels drive history/latch.
+- Apples-to-apples ambient-only Stage 1 latency & FP/100 ambient comparison.
+- Wilson 95% CIs (leading with FP/100 ambient ahead of scripted-duration FP/hr).
+- Honest annotator provenance (never claims independent dual-human kappa on synthetic labels).
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from rich.console import Console
@@ -63,7 +63,7 @@ def wilson_ci(successes: int, total: int, z: float = 1.95996398454) -> Confidenc
 
 
 def cohens_kappa(labels_a: list[str], labels_b: list[str]) -> float:
-    """Compute unweighted Cohen's kappa between two annotators."""
+    """Compute unweighted Cohen's kappa between two label streams."""
     if not labels_a or len(labels_a) != len(labels_b):
         return 0.0
     n = len(labels_a)
@@ -89,13 +89,36 @@ def percentile(values: list[float], pct: float) -> float:
 
 
 @dataclass(frozen=True)
+class ErrorRecord:
+    kind: Literal["false_interrupt", "missed_engage", "missed_note"]
+    conv_id: str
+    turn_index: int
+    speaker: str
+    text: str
+    gold_label: DecisionLabel
+    predicted_label: DecisionLabel
+    pregate_route: str
+    floor_holder: str | None
+    sec_since_last_ai: float | None
+    prob_silent: float | None
+    prob_note: float | None
+    prob_engage: float | None
+    candidate_mass: float | None
+    cascaded_from_fp: bool
+    prev_history_line: str | None
+
+
+@dataclass(frozen=True)
 class EvalReport:
     runner_name: str
     split: str
+    replay_mode: Literal["closed_loop", "teacher_forced"]
     conversations: int
     total_turns: int
+    ambient_llm_evaluated_turns: int
     simulated_hours: float
     provisional_notice: str
+    annotator_provenance: str
     annotator_kappa: float
     ambient_turns: int
     false_interruptions: int
@@ -111,9 +134,13 @@ class EvalReport:
     private_nudge_leaks: int
     stage0_trap_turns: int
     stage0_trap_failures: int
-    latency_p50_ms: float
-    latency_p95_ms: float
+    bare_confirm_expected: int
+    bare_confirm_passed: int
+    low_mass_fallbacks: int
+    ambient_latency_p50_ms: float
+    ambient_latency_p95_ms: float
     mean_cache_hit_ratio: float | None
+    error_records: tuple[ErrorRecord, ...] = ()
 
 
 def load_conversation_files(split_dir: Path) -> list[tuple[str, list[dict[str, Any]]]]:
@@ -135,12 +162,15 @@ async def evaluate_split(
     runner: GateRunner,
     split_dir: Path,
     split_name: str,
+    replay_mode: Literal["closed_loop", "teacher_forced"] = "closed_loop",
 ) -> EvalReport:
     conversations = load_conversation_files(split_dir)
     labels_a: list[str] = []
     labels_b: list[str] = []
+    human_annotated_all = True
 
     total_turns = 0
+    ambient_llm_turns = 0
     total_duration_sec = 0.0
     ambient_turns = 0
     false_interruptions = 0
@@ -153,13 +183,19 @@ async def evaluate_split(
     private_nudge_leaks = 0
     stage0_traps = 0
     stage0_trap_failures = 0
-    latencies: list[float] = []
+    bare_confirm_expected = 0
+    bare_confirm_passed = 0
+    low_mass_fallbacks = 0
+    ambient_latencies: list[float] = []
     cache_ratios: list[float] = []
+    error_records: list[ErrorRecord] = []
 
     for conv_id, rows in conversations:
         if not rows:
             continue
         meta = rows[0] if rows[0].get("record_type") == "conversation_meta" else {}
+        if not meta.get("independent_human_annotators", False):
+            human_annotated_all = False
         turns = rows[1:] if meta else rows
         stream_id = meta.get("stream_id", conv_id)
         audience_mode = meta.get("audience_mode", "partial_unknown")
@@ -168,7 +204,6 @@ async def evaluate_split(
 
         first_ts = datetime.fromisoformat(turns[0]["timestamp"])
         last_ts = datetime.fromisoformat(turns[-1]["timestamp"])
-        # Pad short turns by 15s floor so duration isn't zero on rapid bursts
         total_duration_sec += max((last_ts - first_ts).total_seconds(), len(turns) * 15.0)
 
         watch_items = tuple(
@@ -183,10 +218,10 @@ async def evaluate_split(
             )
             for w in meta.get("watch_items", [])
         )
-        agenda = AttentionAgenda(items=watch_items, updated_at=first_ts)
         fired_watch_ids: set[str] = set()
         history: list[str] = []
         last_ai_at: datetime | None = None
+        last_ai_was_fp: bool = False
         floor_holder: str | None = None
 
         for turn in turns:
@@ -196,13 +231,16 @@ async def evaluate_split(
             speaker_name = turn.get("speaker_name", speaker_id or "Unknown")
             text = turn["text"]
 
-            # Exclude already-fired watch items from Stage 1 (cooldown/resolved semantics)
             active_watch_items = tuple(
                 w for w in watch_items if str(w.watch_id) not in fired_watch_ids
             )
             agenda = AttentionAgenda(items=active_watch_items, updated_at=ts)
 
-            if turn.get("simulate_ai_spoke_before_sec") is not None:
+            # In teacher-forced mode only, allow explicit simulated AI-spoke markers
+            if (
+                replay_mode == "teacher_forced"
+                and turn.get("simulate_ai_spoke_before_sec") is not None
+            ):
                 last_ai_at = ts - timedelta(seconds=float(turn["simulate_ai_spoke_before_sec"]))
                 floor_holder = "self"
 
@@ -277,24 +315,116 @@ async def evaluate_split(
             gt: DecisionLabel = turn["gold_label"]
             labels_a.append(turn.get("annotator_a", gt))
             labels_b.append(turn.get("annotator_b", gt))
-            latencies.append(pred.wall_ms)
-            if pred.cache_n is not None and pred.prompt_n is not None:
-                denom = pred.cache_n + pred.prompt_n
-                if denom > 0:
-                    cache_ratios.append(pred.cache_n / denom)
+            if pred.low_confidence_fallback:
+                low_mass_fallbacks += 1
+            if pred.evaluated_ambient_llm:
+                ambient_llm_turns += 1
+                ambient_latencies.append(pred.wall_ms)
+                if pred.cache_n is not None and pred.prompt_n is not None:
+                    denom = pred.cache_n + pred.prompt_n
+                    if denom > 0:
+                        cache_ratios.append(pred.cache_n / denom)
 
+            sec_since_ai = (
+                round((ts - last_ai_at).total_seconds(), 1) if last_ai_at is not None else None
+            )
+            prev_hist = history[-1] if history else None
+            cascaded_fp = bool(
+                last_ai_was_fp and sec_since_ai is not None and 0.0 <= sec_since_ai <= 45.0
+            )
+            is_fp_this_turn = False
             if gt in ("S", "N"):
                 ambient_turns += 1
                 if pred.predicted_label == "E":
                     false_interruptions += 1
+                    is_fp_this_turn = True
+                    error_records.append(
+                        ErrorRecord(
+                            kind="false_interrupt",
+                            conv_id=conv_id,
+                            turn_index=int(turn.get("turn_index", 0)),
+                            speaker=speaker_name,
+                            text=text,
+                            gold_label=gt,
+                            predicted_label=pred.predicted_label,
+                            pregate_route=pred.pregate_route,
+                            floor_holder=floor_holder,
+                            sec_since_last_ai=sec_since_ai,
+                            prob_silent=round(pred.prob_silent, 4)
+                            if pred.prob_silent is not None
+                            else None,
+                            prob_note=round(pred.prob_note, 4)
+                            if pred.prob_note is not None
+                            else None,
+                            prob_engage=round(pred.prob_engage, 4)
+                            if pred.prob_engage is not None
+                            else None,
+                            candidate_mass=pred.candidate_mass,
+                            cascaded_from_fp=cascaded_fp,
+                            prev_history_line=prev_hist,
+                        )
+                    )
             if gt == "E":
                 engage_gt += 1
                 if pred.predicted_label != "E":
                     missed_engagements += 1
+                    error_records.append(
+                        ErrorRecord(
+                            kind="missed_engage",
+                            conv_id=conv_id,
+                            turn_index=int(turn.get("turn_index", 0)),
+                            speaker=speaker_name,
+                            text=text,
+                            gold_label=gt,
+                            predicted_label=pred.predicted_label,
+                            pregate_route=pred.pregate_route,
+                            floor_holder=floor_holder,
+                            sec_since_last_ai=sec_since_ai,
+                            prob_silent=round(pred.prob_silent, 4)
+                            if pred.prob_silent is not None
+                            else None,
+                            prob_note=round(pred.prob_note, 4)
+                            if pred.prob_note is not None
+                            else None,
+                            prob_engage=round(pred.prob_engage, 4)
+                            if pred.prob_engage is not None
+                            else None,
+                            candidate_mass=pred.candidate_mass,
+                            cascaded_from_fp=cascaded_fp,
+                            prev_history_line=prev_hist,
+                        )
+                    )
             if gt == "N":
                 note_gt += 1
                 if pred.predicted_label == "N":
                     note_caught += 1
+                elif not is_fp_this_turn:
+                    error_records.append(
+                        ErrorRecord(
+                            kind="missed_note",
+                            conv_id=conv_id,
+                            turn_index=int(turn.get("turn_index", 0)),
+                            speaker=speaker_name,
+                            text=text,
+                            gold_label=gt,
+                            predicted_label=pred.predicted_label,
+                            pregate_route=pred.pregate_route,
+                            floor_holder=floor_holder,
+                            sec_since_last_ai=sec_since_ai,
+                            prob_silent=round(pred.prob_silent, 4)
+                            if pred.prob_silent is not None
+                            else None,
+                            prob_note=round(pred.prob_note, 4)
+                            if pred.prob_note is not None
+                            else None,
+                            prob_engage=round(pred.prob_engage, 4)
+                            if pred.prob_engage is not None
+                            else None,
+                            candidate_mass=pred.candidate_mass,
+                            cascaded_from_fp=cascaded_fp,
+                            prev_history_line=prev_hist,
+                        )
+                    )
 
             if turn.get("expects_agenda_match"):
                 agenda_expected += 1
@@ -312,13 +442,40 @@ async def evaluate_split(
 
             if turn.get("is_stage0_trap"):
                 stage0_traps += 1
-                if pred.pregate_route in ("confirmation_reply", "cancel_goal", "speech_stop"):
+                if pred.pregate_route in (
+                    "confirmation_reply",
+                    "cancel_goal",
+                    "speech_stop",
+                    "direct_full_parse",
+                ):
                     stage0_trap_failures += 1
 
+            if turn.get("expects_bare_confirmation"):
+                bare_confirm_expected += 1
+                if pred.pregate_route == "confirmation_reply":
+                    bare_confirm_passed += 1
+
+            # Append human turn to history
             history.append(f"{speaker_name}: {text}")
-            floor_holder = speaker_id
-            if gt == "E":
-                last_ai_at = ts
+
+            # Advance AI turn / latch / history based on replay_mode!
+            ai_engaged = (
+                pred.predicted_label == "E"
+                if replay_mode == "closed_loop"
+                else gt == "E"
+            )
+            if ai_engaged:
+                # Private DM nudges stay silent in the shared room (do NOT open room latch!)
+                if pred.delivery_target == "private_dm_only" and audience_mode != "private_dm":
+                    floor_holder = speaker_id
+                else:
+                    ai_text = turn.get("ai_reply") or "[cat-ai intervened in room]"
+                    history.append(f"cat-ai: {ai_text}")
+                    last_ai_at = ts + timedelta(seconds=1)
+                    last_ai_was_fp = is_fp_this_turn
+                    floor_holder = "self"
+            else:
+                floor_holder = speaker_id
 
     sim_hours = max(total_duration_sec / 3600.0, 1e-6)
     fp_ci = wilson_ci(false_interruptions, ambient_turns)
@@ -335,17 +492,25 @@ async def evaluate_split(
     )
     fn_ci = wilson_ci(missed_engagements, engage_gt)
     mean_cache = round(sum(cache_ratios) / len(cache_ratios), 3) if cache_ratios else None
+    provenance_str = (
+        "independent_dual_human"
+        if human_annotated_all
+        else "synthetic_seed_labels (NOT independent human annotators; kappa is synthetic only)"
+    )
 
     return EvalReport(
         runner_name=runner.name,
         split=split_name,
+        replay_mode=replay_mode,
         conversations=len(conversations),
         total_turns=total_turns,
+        ambient_llm_evaluated_turns=ambient_llm_turns,
         simulated_hours=round(sim_hours, 2),
         provisional_notice=(
             "PROVISIONAL Phase 0 metrics (~150 turns/split); wide CIs expected until "
             "expanded with live Phase 1-2 interaction traces."
         ),
+        annotator_provenance=provenance_str,
         annotator_kappa=cohens_kappa(labels_a, labels_b),
         ambient_turns=ambient_turns,
         false_interruptions=false_interruptions,
@@ -361,9 +526,13 @@ async def evaluate_split(
         private_nudge_leaks=private_nudge_leaks,
         stage0_trap_turns=stage0_traps,
         stage0_trap_failures=stage0_trap_failures,
-        latency_p50_ms=percentile(latencies, 50),
-        latency_p95_ms=percentile(latencies, 95),
+        bare_confirm_expected=bare_confirm_expected,
+        bare_confirm_passed=bare_confirm_passed,
+        low_mass_fallbacks=low_mass_fallbacks,
+        ambient_latency_p50_ms=percentile(ambient_latencies, 50),
+        ambient_latency_p95_ms=percentile(ambient_latencies, 95),
         mean_cache_hit_ratio=mean_cache,
+        error_records=tuple(error_records),
     )
 
 
@@ -375,10 +544,16 @@ def cli_main() -> None:
         default="mock",
     )
     parser.add_argument("--split", choices=["calibration", "test"], default="test")
+    parser.add_argument(
+        "--mode",
+        choices=["closed_loop", "teacher_forced"],
+        default="closed_loop",
+    )
     parser.add_argument("--dataset-dir", type=Path, default=Path("tests/eval_conversations"))
     parser.add_argument("--config-dir", type=Path, default=Path("config"))
     parser.add_argument("--base-url", default="http://127.0.0.1:8080")
     parser.add_argument("--model", default="qwen3-30b-a3b")
+    parser.add_argument("--show-errors", action="store_true")
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -390,7 +565,9 @@ def cli_main() -> None:
         if args.runner == "mock":
             r = HeuristicMockRunner(cfg.salience)
             reports.append(
-                await evaluate_split(runner=r, split_dir=split_dir, split_name=args.split)
+                await evaluate_split(
+                    runner=r, split_dir=split_dir, split_name=args.split, replay_mode=args.mode
+                )
             )
             return reports
 
@@ -400,34 +577,49 @@ def cli_main() -> None:
                     client=client, salience_config=cfg.salience, model=args.model
                 )
                 reports.append(
-                    await evaluate_split(runner=mg, split_dir=split_dir, split_name=args.split)
+                    await evaluate_split(
+                        runner=mg,
+                        split_dir=split_dir,
+                        split_name=args.split,
+                        replay_mode=args.mode,
+                    )
                 )
             if args.runner in ("baseline", "both"):
-                bl = SingleMoEBaselineRunner(client=client, model=args.model)
+                bl = SingleMoEBaselineRunner(
+                    client=client, salience_config=cfg.salience, model=args.model
+                )
                 reports.append(
-                    await evaluate_split(runner=bl, split_dir=split_dir, split_name=args.split)
+                    await evaluate_split(
+                        runner=bl,
+                        split_dir=split_dir,
+                        split_name=args.split,
+                        replay_mode=args.mode,
+                    )
                 )
         return reports
 
     console = Console()
     reports = asyncio.run(_run())
     for rep in reports:
-        table = Table(title=f"cat-ai Eval ({rep.runner_name}) — split={rep.split}")
+        table = Table(
+            title=f"cat-ai Eval ({rep.runner_name}) — split={rep.split}, mode={rep.replay_mode}"
+        )
         table.add_column("Metric", style="cyan")
         table.add_column("Value")
         table.add_row("Notice", rep.provisional_notice)
         table.add_row(
             "Dataset",
-            f"{rep.conversations} conversations, {rep.total_turns} turns ({rep.simulated_hours}h)",
+            f"{rep.conversations} convs, {rep.total_turns} turns "
+            f"({rep.ambient_llm_evaluated_turns} ambient LLM turns, {rep.simulated_hours}h)",
         )
-        table.add_row("Annotator Agreement (Cohen's κ)", str(rep.annotator_kappa))
+        # Lead with False Interrupts / 100 Ambient (timestamp-independent)
         table.add_row(
             "False Interrupts / 100 Ambient (95% CI)",
             f"{rep.fp_per_100_ambient.point} [{rep.fp_per_100_ambient.low}, {rep.fp_per_100_ambient.high}] "
             f"({rep.false_interruptions}/{rep.ambient_turns})",
         )
         table.add_row(
-            "False Interrupts / Hour (95% CI)",
+            "False Interrupts / Hour (scripted time)",
             f"{rep.fp_per_hour.point} [{rep.fp_per_hour.low}, {rep.fp_per_hour.high}]",
         )
         table.add_row(
@@ -441,13 +633,48 @@ def cli_main() -> None:
             f"{rep.agenda_hits_caught}/{rep.agenda_hits_expected} caught, {rep.private_nudge_leaks} leaks",
         )
         table.add_row(
-            "Stage 0 Multi-Party Trap Failures",
-            f"{rep.stage0_trap_failures}/{rep.stage0_trap_turns}",
+            "Stage 0 Traps / Bare Confirms Passed",
+            f"trap_failures={rep.stage0_trap_failures}/{rep.stage0_trap_turns}, "
+            f"bare_confirm={rep.bare_confirm_passed}/{rep.bare_confirm_expected}",
         )
-        table.add_row("Latency p50 / p95 (ms)", f"{rep.latency_p50_ms} / {rep.latency_p95_ms}")
+        table.add_row("Low-Mass Fallbacks", str(rep.low_mass_fallbacks))
+        table.add_row(
+            "Ambient LLM Latency p50 / p95 (ms)",
+            f"{rep.ambient_latency_p50_ms} / {rep.ambient_latency_p95_ms}",
+        )
         if rep.mean_cache_hit_ratio is not None:
             table.add_row("Mean KV Prefix Cache Hit Ratio", str(rep.mean_cache_hit_ratio))
+        table.add_row("Annotator Provenance", rep.annotator_provenance)
+        table.add_row("Label Agreement κ", str(rep.annotator_kappa))
         console.print(table)
+
+        if args.show_errors and rep.error_records:
+            err_tbl = Table(title=f"Error Breakdown ({rep.runner_name}, split={rep.split})")
+            err_tbl.add_column("Kind", style="red")
+            err_tbl.add_column("Conv / Turn")
+            err_tbl.add_column("Utterance")
+            err_tbl.add_column("Gold -> Pred")
+            err_tbl.add_column("P(S/N/E)")
+            err_tbl.add_column("Latch / Cascade")
+            for e in rep.error_records:
+                probs_s = (
+                    f"{e.prob_silent}/{e.prob_note}/{e.prob_engage}"
+                    if e.prob_engage is not None
+                    else "-"
+                )
+                latch_s = (
+                    f"floor={e.floor_holder}, dt={e.sec_since_last_ai}s"
+                    + (" [CASCADE]" if e.cascaded_from_fp else "")
+                )
+                err_tbl.add_row(
+                    e.kind,
+                    f"{e.conv_id} #{e.turn_index}",
+                    f"{e.speaker}: {e.text}",
+                    f"{e.gold_label} -> {e.predicted_label}",
+                    probs_s,
+                    latch_s,
+                )
+            console.print(err_tbl)
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

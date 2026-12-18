@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -84,14 +85,18 @@ class StreamDelta:
     timings: dict[str, Any] | None = None
 
 
-def normalize_candidate_logprobs(
+def normalize_candidate_logprobs_with_mass(
     top_logprobs: Sequence[TokenLogprob],
     candidates: Sequence[str],
     floor_logprob: float = -20.0,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], float]:
     """
-    Compute a normalized probability distribution over exact candidate labels
+    Compute (normalized_probs, combined_candidate_mass) over exact candidate labels
     (e.g., ('S', 'N', 'E')) from raw top-k token logprobs.
+
+    `combined_candidate_mass` is the raw un-rescaled sum of exp(logprob) across
+    matched candidate tokens in `top_logprobs`; low mass signals the model placed
+    most probability on unexpected non-candidate tokens.
     """
     lp_map: dict[str, float] = {}
     for entry in top_logprobs:
@@ -99,14 +104,25 @@ def normalize_candidate_logprobs(
         if tok in candidates and (tok not in lp_map or entry.logprob > lp_map[tok]):
             lp_map[tok] = entry.logprob
 
+    candidate_mass = min(1.0, sum(math.exp(lp) for lp in lp_map.values()))
     raw_lps = {c: lp_map.get(c, floor_logprob) for c in candidates}
     max_lp = max(raw_lps.values())
     exps = {c: math.exp(lp - max_lp) for c, lp in raw_lps.items()}
     total = sum(exps.values())
     if total <= 0.0:
         uniform = 1.0 / len(candidates)
-        return dict.fromkeys(candidates, uniform)
-    return {c: exps[c] / total for c in candidates}
+        return dict.fromkeys(candidates, uniform), 0.0
+    return {c: exps[c] / total for c in candidates}, candidate_mass
+
+
+def normalize_candidate_logprobs(
+    top_logprobs: Sequence[TokenLogprob],
+    candidates: Sequence[str],
+    floor_logprob: float = -20.0,
+) -> dict[str, float]:
+    """Compute a normalized probability distribution over exact candidate labels."""
+    probs, _ = normalize_candidate_logprobs_with_mass(top_logprobs, candidates, floor_logprob)
+    return probs
 
 
 def _extract_top_logprobs(choice: dict[str, Any]) -> tuple[TokenLogprob, ...]:
@@ -173,6 +189,69 @@ class LlamaServerClient:
         )
         resp.raise_for_status()
         return list(resp.json().get("tokens", []))
+
+    async def apply_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool = True,
+    ) -> str:
+        """Render messages using llama-server's native POST /apply-template endpoint."""
+        resp = await self._client.post(
+            "/apply-template",
+            json={
+                "messages": messages,
+                "add_generation_prompt": add_generation_prompt,
+                "chat_template_kwargs": {"enable_thinking": enable_thinking},
+            },
+        )
+        resp.raise_for_status()
+        return str(resp.json()["prompt"])
+
+    async def raw_complete(
+        self,
+        *,
+        prompt: str,
+        id_slot: int | None = None,
+        n_predict: int = 1024,
+        temperature: float = 0.3,
+        json_schema: dict[str, Any] | None = None,
+        grammar: str | None = None,
+        cache_prompt: bool = True,
+        timeout_sec: float | None = None,
+    ) -> CompletionResult:
+        """Execute a raw POST /completion request with optional json_schema or GBNF grammar."""
+        payload: dict[str, Any] = {
+            "prompt": prompt,
+            "n_predict": n_predict,
+            "temperature": temperature,
+            "cache_prompt": cache_prompt,
+            "stream": False,
+        }
+        if id_slot is not None:
+            payload["id_slot"] = id_slot
+        if json_schema is not None:
+            payload["json_schema"] = json_schema
+        if grammar is not None:
+            payload["grammar"] = grammar
+
+        t0 = time.perf_counter()
+        resp = await self._client.post("/completion", json=payload, timeout=timeout_sec)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        resp.raise_for_status()
+        data = resp.json()
+        return CompletionResult(
+            content=data.get("content") or "",
+            reasoning_content=None,
+            finish_reason=data.get("stop_type"),
+            id_slot=data.get("id_slot", id_slot),
+            timings=LlamaTimings.from_raw(
+                wall_ms=wall_ms,
+                ttft_ms=None,
+                raw_timings=data.get("timings"),
+            ),
+        )
 
     def _build_chat_payload(
         self,
@@ -372,12 +451,16 @@ class LlamaServerClient:
         timeout_sec: float | None = None,
     ) -> CompletionResult:
         """
-        Qwen-documented 3-step client thinking-cap fallback (ARCHITECTURE.md v2.2 §4.3):
-        1. If thinking_cap_tokens == 0, disable thinking directly.
-        2. Otherwise stream reasoning deltas on `id_slot`; if reasoning chunks exceed
-           `thinking_cap_tokens` before answer tokens start, abort the stream.
-        3. Continue on the SAME `id_slot` with the partial `<think>...</think>` prefilled
-           and `enable_thinking=False` (or grammar/schema applied) to finish cleanly.
+        Unified thinking-cap execution (Phase 0 code-review Bug #1 fix):
+        - If thinking_cap_tokens <= 0: single constrained non-thinking pass.
+        - If thinking_cap_tokens > 0:
+          1. Stream reasoning on `id_slot` wrapped in `contextlib.aclosing(...)` so the
+             HTTP stream closes immediately upon break, stopping at the first answer token
+             OR when `thinking_cap_tokens` is reached.
+          2. Render the prompt via `/apply-template`, pre-fill the model's reasoning strictly
+             inside the **assistant's** `<think>...</think>` block (never as a `user` message),
+             and finish via `/completion` with `json_schema` / `grammar` on the SAME `id_slot`.
+             This guarantees schema enforcement on BOTH capped and uncapped turns!
         """
         if thinking_cap_tokens <= 0:
             return await self.chat_complete(
@@ -395,114 +478,85 @@ class LlamaServerClient:
         t0 = time.perf_counter()
         ttft_ms: float | None = None
         reasoning_parts: list[str] = []
-        content_parts: list[str] = []
         reasoning_chunks = 0
         capped = False
-        finish_reason: str | None = None
         last_timings: dict[str, Any] | None = None
         local_abort = asyncio.Event()
 
-        async for delta in self.chat_stream(
+        stream_gen = self.chat_stream(
             messages=messages,
             model=model,
             id_slot=id_slot,
-            max_tokens=max_tokens + thinking_cap_tokens,
+            max_tokens=thinking_cap_tokens + 16,
             temperature=temperature,
             enable_thinking=True,
             abort_event=local_abort,
             timeout_sec=timeout_sec,
-        ):
-            if abort_event is not None and abort_event.is_set():
-                local_abort.set()
-                return CompletionResult(
-                    content="".join(content_parts),
-                    reasoning_content="".join(reasoning_parts) or None,
-                    finish_reason="aborted",
-                    id_slot=id_slot,
-                    timings=LlamaTimings.from_raw(
-                        wall_ms=(time.perf_counter() - t0) * 1000.0,
-                        ttft_ms=ttft_ms,
-                        raw_timings=last_timings,
-                    ),
-                    aborted=True,
-                )
+        )
+        async with contextlib.aclosing(stream_gen) as stream:
+            async for delta in stream:
+                if abort_event is not None and abort_event.is_set():
+                    local_abort.set()
+                    return CompletionResult(
+                        content="",
+                        reasoning_content="".join(reasoning_parts) or None,
+                        finish_reason="aborted",
+                        id_slot=id_slot,
+                        timings=LlamaTimings.from_raw(
+                            wall_ms=(time.perf_counter() - t0) * 1000.0,
+                            ttft_ms=ttft_ms,
+                            raw_timings=last_timings,
+                        ),
+                        aborted=True,
+                    )
 
-            if ttft_ms is None and (delta.reasoning_content or delta.content):
-                ttft_ms = (time.perf_counter() - t0) * 1000.0
-            if delta.timings:
-                last_timings = delta.timings
-            if delta.finish_reason:
-                finish_reason = delta.finish_reason
+                if ttft_ms is None and (delta.reasoning_content or delta.content):
+                    ttft_ms = (time.perf_counter() - t0) * 1000.0
+                if delta.timings:
+                    last_timings = delta.timings
 
-            if delta.reasoning_content:
-                reasoning_parts.append(delta.reasoning_content)
-                reasoning_chunks += 1
-                if reasoning_chunks >= thinking_cap_tokens and not content_parts:
-                    capped = True
+                if delta.reasoning_content:
+                    reasoning_parts.append(delta.reasoning_content)
+                    reasoning_chunks += 1
+                    if reasoning_chunks >= thinking_cap_tokens:
+                        capped = True
+                        local_abort.set()
+                        break
+
+                # Stop Pass 1 as soon as the model transitions past </think> into answer tokens
+                if delta.content:
                     local_abort.set()
                     break
-            if delta.content:
-                content_parts.append(delta.content)
 
-        if not capped:
-            return CompletionResult(
-                content="".join(content_parts),
-                reasoning_content="".join(reasoning_parts) or None,
-                finish_reason=finish_reason,
-                id_slot=id_slot,
-                timings=LlamaTimings.from_raw(
-                    wall_ms=(time.perf_counter() - t0) * 1000.0,
-                    ttft_ms=ttft_ms,
-                    raw_timings=last_timings,
-                ),
-                thinking_capped=False,
-            )
-
-        # Step 3: Continue on the SAME slot with truncated reasoning closed.
-        # Note: llama-server's sampler throws 400 when `continue_final_message` is combined
-        # with `response_format` / `grammar`, so for structured outputs we inject the capped
-        # reasoning as a compact non-thinking finalization turn on the same `id_slot`.
-        partial_thought = "".join(reasoning_parts).strip()
-        if response_format is not None or grammar is not None:
-            continuation_messages = [
-                *messages,
-                {
-                    "role": "user",
-                    "content": (
-                        f"[Internal reasoning budget reached]\n{partial_thought}\n\n"
-                        "Stop thinking and output ONLY the final structured JSON response now."
-                    ),
-                },
-            ]
-            extra_follow: dict[str, Any] | None = None
+        # Pass 2 (Unified for BOTH capped and uncapped turns):
+        # Pre-fill reasoning strictly as assistant `<think>...</think>\n` via /apply-template + /completion
+        partial_thought = "".join(reasoning_parts).replace("</think>", "").strip()
+        rendered_prompt = await self.apply_template(
+            messages, add_generation_prompt=True, enable_thinking=True
+        )
+        suffix_note = "\n[Thinking budget reached.]" if capped else ""
+        if rendered_prompt.rstrip().endswith("<think>"):
+            full_prompt = f"{rendered_prompt}\n{partial_thought}{suffix_note}\n</think>\n"
         else:
-            continuation_messages = [
-                *messages,
-                {
-                    "role": "assistant",
-                    "content": f"<think>\n{partial_thought}\n[Thinking budget reached.]\n</think>\n",
-                },
-            ]
-            extra_follow = {
-                "continue_final_message": True,
-                "add_generation_prompt": False,
-            }
-        follow_up = await self.chat_complete(
-            messages=continuation_messages,
-            model=model,
+            full_prompt = f"{rendered_prompt}<think>\n{partial_thought}{suffix_note}\n</think>\n"
+
+        json_schema: dict[str, Any] | None = None
+        if response_format is not None and response_format.get("type") == "json_schema":
+            json_schema = response_format.get("json_schema", {}).get("schema")
+
+        follow_up = await self.raw_complete(
+            prompt=full_prompt,
             id_slot=id_slot,
-            max_tokens=max_tokens,
+            n_predict=max_tokens,
             temperature=temperature,
-            enable_thinking=False,
-            response_format=response_format,
+            json_schema=json_schema,
             grammar=grammar,
             timeout_sec=timeout_sec,
-            extra_params=extra_follow,
         )
         total_wall = (time.perf_counter() - t0) * 1000.0
         return CompletionResult(
             content=follow_up.content,
-            reasoning_content=partial_thought,
+            reasoning_content=partial_thought or None,
             finish_reason=follow_up.finish_reason,
             id_slot=follow_up.id_slot,
             timings=LlamaTimings(
@@ -515,5 +569,5 @@ class LlamaServerClient:
                 predicted_ms=follow_up.timings.predicted_ms,
                 predicted_per_second=follow_up.timings.predicted_per_second,
             ),
-            thinking_capped=True,
+            thinking_capped=capped,
         )

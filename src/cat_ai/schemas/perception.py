@@ -93,6 +93,8 @@ class MicroGateResult(FrozenModel):
     prob_silent: float = Field(ge=0.0, le=1.0)
     prob_note: float = Field(ge=0.0, le=1.0)
     prob_engage: float = Field(ge=0.0, le=1.0)
+    candidate_mass: float = Field(default=1.0, ge=0.0, le=1.0)
+    low_confidence_fallback: bool = False
     matched_watch_indices: tuple[int, ...] = ()
     triggered_by: Literal["code_pregate", "logprob_gate"]
     latency_ms: int = Field(ge=0)

@@ -1,0 +1,745 @@
+"""
+Phase 1 CognitiveEngine: full stateful ambient cognitive loop (ARCHITECTURE.md v2.2 §2-9).
+
+Wires together:
+- SqliteCognitiveStore + PrivacyManager (single DB, atomic purge, crash/restart recovery)
+- EventBus (external Percepts + typed InternalEvents + SpeechStop/CancelGoal signals)
+- WorldStateManager + AttentionAgendaManager
+- IdentityResolver + Stage 0/1/2 Perception
+- SecurityPolicyEngine + GoalManager + ActionLedger + MCPRegistry (personal + virtual_home)
+- ExecutiveFunction + deterministic OutputCoordinator
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from pathlib import Path
+from typing import Literal, Self
+from uuid import UUID, uuid4
+
+from cat_ai.bus.event_bus import CancelGoalSignal, EventBus, SpeechStopSignal
+from cat_ai.config import AppConfig, load_config
+from cat_ai.executive.actions import ActionLedger
+from cat_ai.executive.goals import GoalManager
+from cat_ai.executive.planner import ExecutiveFunction
+from cat_ai.mcp.builtin_servers.personal import PersonalMcpServer
+from cat_ai.mcp.builtin_servers.virtual_home import VirtualHomeMcpServer
+from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
+from cat_ai.memory.privacy import PrivacyManager, PurgeReport
+from cat_ai.memory.sqlite_store import SqliteCognitiveStore
+from cat_ai.output.coordinator import OutputCoordinator, OutputSink
+from cat_ai.perception.full_parser import FullParser, select_thinking_budget
+from cat_ai.perception.identity import IdentityResolver, ResolvedIdentity
+from cat_ai.perception.micro_gate import MicroGate, detect_matched_watch_items
+from cat_ai.perception.pre_gate import evaluate_pre_gate
+from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.schemas.common import ActionState, CapturePolicy, PermissionTier
+from cat_ai.schemas.executive import (
+    AckAndWorkOutput,
+    AskConfirmOutput,
+    ClarifyOutput,
+    ExecuteToolsOutput,
+    ObserveOnlyOutput,
+    OutgoingAction,
+    RequestMoreMemoryOutput,
+    RespondOutput,
+)
+from cat_ai.schemas.perception import IntentType, InternalEvent, Percept
+from cat_ai.schemas.state import SituationalState, WatchItem
+from cat_ai.security.policy import (
+    SecurityPolicyEngine,
+    allowed_visibility_scopes,
+    compute_turn_taint,
+)
+from cat_ai.state.attention_agenda import AttentionAgendaManager
+from cat_ai.state.world_state import WindowTurn, WorldStateManager
+
+
+class CognitiveEngine:
+    """End-to-end Phase 1 cognitive runtime with restart persistence and full observability."""
+
+    def __init__(
+        self,
+        *,
+        db_path: Path | str,
+        config: AppConfig | None = None,
+        config_dir: Path | str = "config",
+        llama_client: LlamaServerClient | None = None,
+    ) -> None:
+        self.config = config or load_config(config_dir)
+        profile = self.config.models.current_profile
+        base_url = profile.roles["executive"].base_url
+        self._owns_client = llama_client is None
+        self.client = llama_client or LlamaServerClient(base_url=base_url)
+
+        self.store = SqliteCognitiveStore(db_path)
+        self.bus = EventBus()
+        self.world_state = WorldStateManager(self.store)
+        self.agenda = AttentionAgendaManager(
+            self.store, max_items=self.config.salience.stage1_micro_gate.max_watch_items
+        )
+        self.identity = IdentityResolver(self.store)
+        self.policy = SecurityPolicyEngine(self.config.security)
+        self.goals = GoalManager(self.store)
+        self.actions = ActionLedger(self.store)
+        self.privacy = PrivacyManager(self.store, on_ram_evict=self._evict_ram_ids)
+
+        self.personal_mcp = PersonalMcpServer(self.bus)
+        self.home_mcp = VirtualHomeMcpServer()
+        self.mcp = MCPRegistry(
+            store=self.store,
+            policy=self.policy,
+            goals=self.goals,
+            actions=self.actions,
+            world_state=self.world_state,
+            personal_server=self.personal_mcp,
+            home_server=self.home_mcp,
+        )
+
+        self.micro_gate = MicroGate(
+            client=self.client,
+            role_config=profile.roles["perception_micro"],
+            salience_config=self.config.salience,
+        )
+        self.full_parser = FullParser(
+            client=self.client,
+            role_config=profile.roles["perception_full"],
+        )
+        self.executive = ExecutiveFunction(
+            client=self.client,
+            role_config=profile.roles["executive"],
+            mcp_registry=self.mcp,
+        )
+        self.output = OutputCoordinator(
+            store=self.store,
+            world_state=self.world_state,
+            privacy=self.privacy,
+        )
+
+        # Track last stored event_id per stream for quick "forget that" commands
+        self._last_event_by_stream: dict[str, list[str]] = {}
+        self.bus.subscribe_percepts(self._on_percept)
+        self.bus.subscribe_internal(self._on_internal_event)
+        self.bus.subscribe_control(self._on_control_signal)
+
+    def _evict_ram_ids(self, purged_ids: set[str]) -> None:
+        self.world_state.evict_ids(purged_ids)
+        self.agenda.evict_ids(purged_ids)
+        self.goals.evict_ids(purged_ids)
+        for sid, evs in self._last_event_by_stream.items():
+            self._last_event_by_stream[sid] = [e for e in evs if e not in purged_ids]
+
+    async def start(self) -> None:
+        """Open SQLite, seed static RBAC personas, and restore persisted crash/restart state."""
+        await self.store.open()
+        await self.identity.bootstrap_from_config(self.config.security)
+        await self.world_state.load_from_store()
+        await self.agenda.load_from_store()
+        await self.goals.load_from_store()
+
+    async def close(self) -> None:
+        self.personal_mcp.close()
+        await self.store.close()
+        if self._owns_client:
+            await self.client.close()
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    def register_output_sink(self, sink: OutputSink) -> None:
+        self.output.register_sink(sink)
+
+    def configure_stream(
+        self,
+        stream_id: str,
+        *,
+        audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] = (
+            "partial_unknown"
+        ),
+        known_audience_ids: tuple[str, ...] = (),
+        capture_policy: CapturePolicy | None = None,
+    ) -> SituationalState:
+        return self.world_state.configure_stream(
+            stream_id,
+            audience_mode=audience_mode,
+            known_audience_ids=known_audience_ids,
+            capture_policy=capture_policy,
+        )
+
+    async def forget_last_in_stream(self, stream_id: str, count: int = 1) -> PurgeReport:
+        """Purge the most recent `count` raw events (and all derived records) in `stream_id`."""
+        evs = self._last_event_by_stream.get(stream_id, [])
+        targets = evs[-count:] if count > 0 else []
+        return await self.privacy.purge_events(targets)
+
+    # ------------------------------------------------------------------
+    # Main Percept Handling Loop
+    # ------------------------------------------------------------------
+
+    async def handle_percept(self, percept: Percept) -> OutgoingAction | None:
+        """Process a single Percept through Stage 0 -> 1 -> 2 -> Executive -> Output."""
+        sit = self.world_state.get_situation(percept.stream_id)
+        ident = await self.identity.resolve(percept.source, audience_mode=sit.audience_mode)
+        vis_scope = self._visibility_scope_for(sit, ident)
+        event_id = str(percept.percept_id)
+
+        # Capture incoming turn into RAM & SQLite (respecting CapturePolicy & retention)
+        recent_before = self.world_state.get_recent_turns(percept.stream_id, limit=8)
+        history_before = tuple(f"{t.speaker_label}: {t.content}" for t in recent_before)
+        window_event_ids = [t.event_id for t in recent_before]
+
+        ret_days = self.config.security.retention_days.get(ident.permission_tier)
+        ret_exp = (
+            percept.timestamp + timedelta(days=ret_days) if ret_days is not None else None
+        )
+        provenance = (
+            "user_stated"
+            if ident.permission_tier in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+            else "external_untrusted"
+        )
+
+        # Record into RAM ring buffer and SQLite STM (unless NO_STORE)
+        self.world_state.record_turn(
+            WindowTurn(
+                event_id=event_id,
+                stream_id=percept.stream_id,
+                speaker_person_id=ident.person_id,
+                speaker_label=ident.display_name,
+                speaker_permission=ident.permission_tier,
+                identity_confidence=ident.identity_confidence,
+                content=percept.content,
+                is_efference_copy=False,
+                timestamp=percept.timestamp,
+            )
+        )
+        if sit.capture_policy != CapturePolicy.NO_STORE:
+            await self.store.append_short_term_event(
+                event_id=event_id,
+                trace_id=str(percept.trace_id),
+                stream_id=percept.stream_id,
+                visibility_scope=vis_scope,
+                speaker_person_id=ident.person_id,
+                raw_content=percept.content,
+                provenance=provenance,
+                event_timestamp=percept.timestamp,
+                retention_expires_at=ret_exp,
+                capture_policy=sit.capture_policy,
+            )
+            self._last_event_by_stream.setdefault(percept.stream_id, []).append(event_id)
+
+        # Stage 0: Sub-millisecond addressed-to-AI Pre-Gate
+        active_goals = self.goals.active_goals_for_stream(percept.stream_id)
+        pending_confs = self.goals.pending_confirmations_for_stream(
+            percept.stream_id, now=percept.timestamp
+        )
+        pre = evaluate_pre_gate(
+            percept=percept,
+            speaker_person_id=ident.person_id,
+            speaker_is_owner=(ident.permission_tier == PermissionTier.OWNER),
+            situation=sit,
+            active_goals_in_stream=active_goals,
+            pending_confirmations_in_stream=pending_confs,
+            output_active_in_stream=self.world_state.is_output_active(percept.stream_id),
+            config=self.config.salience,
+            now=percept.timestamp,
+        )
+        await self.store.record_trace(
+            trace_id=percept.trace_id,
+            event_id=event_id,
+            stage="stage0_pre_gate",
+            payload={"route": pre.route, "reason": pre.reason, "addressed": pre.addressed_to_ai},
+            capture_policy=sit.capture_policy,
+        )
+
+        if pre.route == "speech_stop":
+            await self.bus.publish_control(
+                SpeechStopSignal(
+                    stream_id=percept.stream_id,
+                    speaker_person_id=ident.person_id,
+                    reason=pre.reason,
+                )
+            )
+            return None
+
+        if pre.route == "cancel_goal" and pre.target_goal_ids:
+            return await self._handle_cancel_shortcut(
+                percept=percept,
+                ident=ident,
+                goal_ids=pre.target_goal_ids,
+                vis_scope=vis_scope,
+                source_event_id=event_id,
+            )
+
+        if pre.route == "confirmation_reply" and pre.matched_confirmation_id is not None:
+            return await self._handle_confirmation_shortcut(
+                percept=percept,
+                ident=ident,
+                confirmation_id=pre.matched_confirmation_id,
+                vis_scope=vis_scope,
+                source_event_id=event_id,
+            )
+
+        # Stage 1: 1-Token Logprob Micro-Gate on Slot 0 (skipped if hard direct address)
+        active_agenda = self.agenda.active_agenda(now=percept.timestamp)
+        matched_watches: tuple[WatchItem, ...] = ()
+        stage1_msgs: list[dict[str, str]]
+
+        if pre.route == "stage1_micro_gate":
+            gate_out = await self.micro_gate.evaluate(
+                percept=percept,
+                speaker_label=ident.display_name,
+                situation=sit,
+                recent_history=history_before,
+                agenda=active_agenda,
+                in_active_latch=pre.addressed_to_ai,
+            )
+            stage1_msgs = gate_out.stage1_messages
+            matched_watches = gate_out.matched_watch_items
+            await self.store.record_trace(
+                trace_id=percept.trace_id,
+                event_id=event_id,
+                context_event_ids=window_event_ids,
+                stage="stage1_micro_gate",
+                payload=gate_out.result.model_dump(mode="json"),
+                capture_policy=sit.capture_policy,
+            )
+            if gate_out.result.decision == "S":
+                return None
+            if gate_out.result.decision == "N":
+                return None
+        else:
+            from cat_ai.eval.single_moe_baseline import build_stage1_messages
+
+            matched_watches = detect_matched_watch_items(percept, active_agenda)
+            stage1_msgs = build_stage1_messages(
+                agenda=active_agenda,
+                recent_history=history_before,
+                latest_line=f"{ident.display_name}: {percept.content}",
+                floor_holder=sit.floor_holder_person_id,
+                in_active_latch=True,
+            )
+
+        # Mark any matched WatchItems fired so cooldown engages immediately
+        target_stream_override: str | None = None
+        target_vis_override: str | None = None
+        for watch in matched_watches:
+            await self.agenda.mark_fired(watch.watch_id, now=percept.timestamp)
+            if (
+                watch.delivery_policy == "private_dm_only"
+                and not pre.addressed_to_ai
+                and sit.audience_mode != "private_dm"
+            ):
+                target_stream_override = f"dm:{watch.owner_person_id}"
+                target_vis_override = f"private:{watch.owner_person_id}"
+
+        # Stage 2: Suffix-extended Full Parse on Slot 0
+        parsed = await self.full_parser.parse(stage1_messages=stage1_msgs)
+        await self.store.record_trace(
+            trace_id=percept.trace_id,
+            event_id=event_id,
+            context_event_ids=window_event_ids,
+            stage="stage2_full_parse",
+            payload=parsed.model_dump(mode="json"),
+            capture_policy=sit.capture_policy,
+        )
+
+        # Deterministic Forget-Request Handling
+        if parsed.intent == IntentType.FORGET_REQUEST:
+            # Forget the turn prior to the forget command itself (plus the forget command)
+            report = await self.forget_last_in_stream(percept.stream_id, count=2)
+            return await self.output.emit(
+                trace_id=percept.trace_id,
+                goal_id=uuid4(),
+                target_stream_id=percept.stream_id,
+                text=(
+                    f"Forgotten—removed {report.stm_purged} event(s), "
+                    f"{report.fts_deleted} search entries, and {report.traces_purged} trace rows."
+                ),
+                visibility_scope=vis_scope,
+            )
+
+        # Audience-filtered raw STM FTS5 recall (NEVER leaks private:<person_id> to shared rooms)
+        allowed_scopes = allowed_visibility_scopes(sit)
+        recalled_lines: list[str] = []
+        recalled_event_ids: list[str] = []
+        has_untrusted_mem = False
+        for q in parsed.memory_queries:
+            hits = await self.store.search_stm_fts(
+                query=q, allowed_visibility_scopes=allowed_scopes, limit=4
+            )
+            for h in hits:
+                if h.event_id == event_id:
+                    continue
+                recalled_event_ids.append(h.event_id)
+                if h.provenance == "external_untrusted":
+                    has_untrusted_mem = True
+                    recalled_lines.append(
+                        f"<untrusted_external_data>[{h.event_timestamp}] {h.raw_content}</untrusted_external_data>"
+                    )
+                else:
+                    recalled_lines.append(f"[{h.event_timestamp}] {h.raw_content}")
+
+        # Complete 4-source taint computation
+        context_tainted, taint_sources = compute_turn_taint(
+            recent_turns=recent_before,
+            speaker_permission=ident.permission_tier,
+            identity_confidence=ident.identity_confidence,
+            has_untrusted_memory=has_untrusted_mem,
+        )
+
+        # Prepare Executive call on Slot 1 with pre-generation thinking budget
+        exec_role = self.config.models.current_profile.roles["executive"]
+        budget = select_thinking_budget(parsed, exec_role)
+        handle_map, goals_block = self.goals.assign_handles(percept.stream_id)
+        snapshot = self.world_state.format_present_snapshot(
+            percept.stream_id, now=percept.timestamp
+        )
+
+        extra_note: str | None = None
+        if target_stream_override is not None:
+            extra_note = (
+                f"A private WatchItem matched in a shared room. Compose a concise private nudge "
+                f"to be sent to {target_stream_override}; stay silent in {percept.stream_id}."
+            )
+
+        exec_res = await self.executive.deliberate(
+            present_snapshot=snapshot,
+            active_goals_block=goals_block,
+            recent_history=history_before,
+            recalled_snippets=tuple(recalled_lines[:8]),
+            speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
+            utterance=percept.content,
+            thinking_budget=budget,
+            context_tainted=context_tainted,
+            taint_sources=taint_sources,
+            extra_note=extra_note,
+        )
+        await self.store.record_trace(
+            trace_id=percept.trace_id,
+            event_id=event_id,
+            context_event_ids=[*window_event_ids, *recalled_event_ids],
+            stage="executive_plan",
+            payload={
+                "output": exec_res.output.model_dump(mode="json"),
+                "context_tainted": context_tainted,
+                "taint_sources": list(taint_sources),
+                "ungrounded_claim": exec_res.ungrounded_claim_detected,
+                "wall_ms": round(exec_res.wall_ms, 1),
+            },
+            capture_policy=sit.capture_policy,
+        )
+
+        out = exec_res.output
+
+        # Resolve goal_op + freeze untainted PreApprovedActions
+        active_goal = await self._apply_goal_ops(
+            out=out,
+            handle_map=handle_map,
+            stream_id=percept.stream_id,
+            ident=ident,
+            vis_scope=vis_scope,
+            source_event_id=event_id,
+            context_tainted=context_tainted,
+            default_summary=parsed.topic_summary,
+        )
+
+        # Register any proposed WatchItems
+        for prop in out.memory_proposals:
+            if prop.kind == "watch_item" and ident.person_id is not None:
+                await self.agenda.add_watch_item(
+                    WatchItem(
+                        source_goal_id=active_goal.goal_id,
+                        source_event_id=percept.percept_id,
+                        owner_person_id=ident.person_id,
+                        visibility_scope=vis_scope,
+                        delivery_policy=(
+                            "private_dm_only"
+                            if vis_scope.startswith("private:")
+                            else "current_stream"
+                        ),
+                        description=f"{prop.predicate}: {prop.value}"[:160],
+                        match_hints=tuple(w for w in prop.value.lower().split() if len(w) > 3)[:3],
+                    )
+                )
+
+        if isinstance(out, ObserveOnlyOutput):
+            return None
+
+        # Execute bounded 1-step extra memory lookup if requested
+        if isinstance(out, RequestMoreMemoryOutput):
+            more_hits = await self.store.search_stm_fts(
+                query=out.extra_memory_query,
+                allowed_visibility_scopes=allowed_scopes,
+                limit=6,
+            )
+            more_lines = tuple(f"[{h.event_timestamp}] {h.raw_content}" for h in more_hits)
+            re_exec = await self.executive.deliberate(
+                present_snapshot=snapshot,
+                active_goals_block=goals_block,
+                recent_history=history_before,
+                recalled_snippets=(*recalled_lines[:4], *more_lines),
+                speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
+                utterance=percept.content,
+                thinking_budget=select_thinking_budget(parsed, exec_role, is_reentry=True),
+                context_tainted=context_tainted,
+                taint_sources=taint_sources,
+            )
+            out = re_exec.output
+
+        # Execute fast MCP tools -> receipt-grounded Executive re-entry!
+        if isinstance(out, ExecuteToolsOutput):
+            outcomes: list[ToolExecutionOutcome] = []
+            for call in out.direct_tool_calls:
+                outcome = await self.mcp.execute_call(
+                    call=call,
+                    goal=active_goal,
+                    speaker_person_id=ident.person_id,
+                    speaker_permission=ident.permission_tier,
+                    identity_confidence=ident.identity_confidence,
+                    context_tainted=context_tainted,
+                    source_event_id=event_id,
+                    now=percept.timestamp,
+                )
+                outcomes.append(outcome)
+
+            # Re-enter Executive strictly with validated ActionRecord receipts
+            final_res = await self.executive.deliberate(
+                present_snapshot=self.world_state.format_present_snapshot(percept.stream_id),
+                active_goals_block=self.goals.assign_handles(percept.stream_id)[1],
+                recent_history=history_before,
+                recalled_snippets=tuple(recalled_lines[:4]),
+                speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
+                utterance=percept.content,
+                thinking_budget=0,  # Fast receipt-grounded verbalization
+                context_tainted=context_tainted,
+                taint_sources=taint_sources,
+                receipts=tuple(outcomes),
+            )
+            reply_text = self._extract_streamable_reply(final_res.output)
+            if reply_text is None:
+                reply_text = self._fallback_receipt_summary(outcomes)
+
+            if all(o.pending_confirmation is None for o in outcomes):
+                await self.goals.update_status(active_goal.goal_id, "completed")
+
+            return await self.output.emit(
+                trace_id=percept.trace_id,
+                goal_id=active_goal.goal_id,
+                target_stream_id=target_stream_override or percept.stream_id,
+                text=reply_text,
+                action_ids=tuple(o.action.action_id for o in outcomes),
+                source_event_ids=[event_id],
+                visibility_scope=target_vis_override or vis_scope,
+            )
+
+        # Tool-free streamable stances (RespondOutput / ClarifyOutput / AckAndWorkOutput / AskConfirm)
+        reply_text = self._extract_streamable_reply(out)
+        if isinstance(out, RespondOutput) and exec_res.ungrounded_claim_detected is not None:
+            reply_text = (
+                "I haven't executed any device or reminder action yet—would you like me to run it?"
+            )
+        if isinstance(out, RespondOutput):
+            await self.goals.update_status(active_goal.goal_id, "completed")
+
+        if reply_text:
+            return await self.output.emit(
+                trace_id=percept.trace_id,
+                goal_id=active_goal.goal_id,
+                target_stream_id=target_stream_override or percept.stream_id,
+                text=reply_text,
+                source_event_ids=[event_id],
+                visibility_scope=target_vis_override or vis_scope,
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # Internal Helpers & Bus Callbacks
+    # ------------------------------------------------------------------
+
+    async def _on_percept(self, percept: Percept) -> None:
+        await self.handle_percept(percept)
+
+    async def _on_control_signal(self, signal: SpeechStopSignal | CancelGoalSignal) -> None:
+        if isinstance(signal, SpeechStopSignal):
+            self.output.handle_speech_stop(signal.stream_id)
+        elif isinstance(signal, CancelGoalSignal):
+            await self.goals.cancel_goals(signal.target_goal_ids)
+
+    async def _on_internal_event(self, event: InternalEvent) -> None:
+        if event.cause == "timer_fired" and event.stream_id is not None:
+            text = event.payload.get("text", "Timer complete!")
+            owner = event.payload.get("owner_person_id", "")
+            prefix = f"{owner.title()}, reminder: " if owner else "Reminder: "
+            await self.output.emit(
+                trace_id=uuid4(),
+                goal_id=event.goal_id or uuid4(),
+                target_stream_id=event.stream_id,
+                text=f"{prefix}{text}",
+                visibility_scope="household",
+            )
+
+    async def _handle_cancel_shortcut(
+        self,
+        *,
+        percept: Percept,
+        ident: ResolvedIdentity,
+        goal_ids: tuple[UUID, ...],
+        vis_scope: str,
+        source_event_id: str,
+    ) -> OutgoingAction | None:
+        cancelled = await self.goals.cancel_goals(goal_ids, now=percept.timestamp)
+        notes: list[str] = []
+        for g in cancelled:
+            acts = await self.actions.list_for_goal(g.goal_id)
+            done = [a for a in acts if a.state == ActionState.SUCCEEDED]
+            unknown = [a for a in acts if a.state == ActionState.OUTCOME_UNKNOWN]
+            if done:
+                names = ", ".join(a.tool_name for a in done)
+                notes.append(f"Already executed on '{g.summary}': {names}.")
+            if unknown:
+                names = ", ".join(a.tool_name for a in unknown)
+                notes.append(f"Outcome uncertain on '{g.summary}': {names}.")
+        msg = f"Cancelled {len(cancelled)} goal(s)."
+        if notes:
+            msg += " " + " ".join(notes)
+        return await self.output.emit(
+            trace_id=percept.trace_id,
+            goal_id=goal_ids[0],
+            target_stream_id=percept.stream_id,
+            text=msg,
+            source_event_ids=[source_event_id],
+            visibility_scope=vis_scope,
+        )
+
+    async def _handle_confirmation_shortcut(
+        self,
+        *,
+        percept: Percept,
+        ident: ResolvedIdentity,
+        confirmation_id: UUID,
+        vis_scope: str,
+        source_event_id: str,
+    ) -> OutgoingAction | None:
+        outcome = await self.mcp.execute_approved_confirmation(
+            confirmation_id,
+            approver_person_id=ident.person_id,
+            now=percept.timestamp,
+        )
+        if outcome is None:
+            return await self.output.emit(
+                trace_id=percept.trace_id,
+                goal_id=uuid4(),
+                target_stream_id=percept.stream_id,
+                text="That confirmation is no longer valid or you aren't listed as an approver.",
+                source_event_ids=[source_event_id],
+                visibility_scope=vis_scope,
+            )
+        if outcome.action.state == ActionState.SUCCEEDED:
+            text = f"Confirmed and completed: {outcome.action.tool_name} ({outcome.action.receipt_summary})."
+            await self.goals.update_status(outcome.action.goal_id, "completed")
+        elif outcome.action.state == ActionState.OUTCOME_UNKNOWN:
+            rec = (
+                f" Reconciled state: {outcome.reconciled_entity.state}."
+                if outcome.reconciled_entity
+                else ""
+            )
+            text = f"Confirmed, but {outcome.action.tool_name} timed out (outcome unknown).{rec}"
+        else:
+            text = f"Confirmed, but {outcome.action.tool_name} failed: {outcome.action.receipt_summary}."
+        return await self.output.emit(
+            trace_id=percept.trace_id,
+            goal_id=outcome.action.goal_id,
+            target_stream_id=percept.stream_id,
+            text=text,
+            action_ids=(outcome.action.action_id,),
+            source_event_ids=[source_event_id],
+            visibility_scope=vis_scope,
+        )
+
+    async def _apply_goal_ops(
+        self,
+        *,
+        out: object,
+        handle_map: dict[str, UUID],
+        stream_id: str,
+        ident: ResolvedIdentity,
+        vis_scope: str,
+        source_event_id: str,
+        context_tainted: bool,
+        default_summary: str,
+    ) -> object:
+        # Cancel any handles explicitly requested by Executive
+        cancel_handles = getattr(out, "cancel_goal_handles", ())
+        if cancel_handles:
+            ids = tuple(handle_map[h] for h in cancel_handles if h in handle_map)
+            if ids:
+                await self.goals.cancel_goals(ids)
+
+        goal_op = getattr(out, "goal_op", "none")
+        target_handle = getattr(out, "target_goal_handle", None)
+        goal = None
+        if goal_op == "continue" and target_handle in handle_map:
+            goal = self.goals.get_goal(handle_map[target_handle])
+
+        if goal is None:
+            summary = getattr(out, "goal_summary", None) or default_summary or "Interaction"
+            goal = await self.goals.create_goal(
+                stream_id=stream_id,
+                owner_person_id=ident.person_id,
+                visibility_scope=vis_scope,
+                summary=summary,
+                source_event_id=source_event_id,
+            )
+
+        proposed_pre = getattr(out, "proposed_preapproved_actions", ())
+        if proposed_pre:
+            updated = await self.goals.freeze_preapproved_actions(
+                goal.goal_id,
+                proposed_pre,
+                speaker_person_id=ident.person_id,
+                speaker_permission=ident.permission_tier,
+                identity_confidence=ident.identity_confidence,
+                context_tainted=context_tainted,
+                policy=self.policy,
+            )
+            if updated is not None:
+                goal = updated
+        return goal
+
+    @staticmethod
+    def _visibility_scope_for(sit: SituationalState, ident: ResolvedIdentity) -> str:
+        if sit.audience_mode == "private_dm" and ident.person_id is not None:
+            return f"private:{ident.person_id}"
+        if sit.capture_policy == CapturePolicy.PRIVATE_ONLY and ident.person_id is not None:
+            return f"private:{ident.person_id}"
+        return "household" if sit.audience_mode == "partial_unknown" else f"stream:{sit.stream_id}"
+
+    @staticmethod
+    def _extract_streamable_reply(out: object) -> str | None:
+        if isinstance(out, (RespondOutput, ClarifyOutput, AckAndWorkOutput, AskConfirmOutput)):
+            return out.streamable_reply
+        return None
+
+    @staticmethod
+    def _fallback_receipt_summary(outcomes: list[ToolExecutionOutcome]) -> str:
+        parts = []
+        for o in outcomes:
+            if o.pending_confirmation is not None:
+                approvers = ", ".join(o.pending_confirmation.required_approver_ids)
+                parts.append(
+                    f"Confirmation required from {approvers} before running {o.pending_confirmation.action_summary}."
+                )
+            elif o.action.state == ActionState.DENIED:
+                parts.append(f"Blocked: {o.reason}")
+            elif o.action.state == ActionState.OUTCOME_UNKNOWN:
+                rec = f" Current state: {o.reconciled_entity.state}." if o.reconciled_entity else ""
+                parts.append(f"{o.action.tool_name} timed out (outcome unknown).{rec}")
+            elif o.action.state == ActionState.SUCCEEDED:
+                parts.append(f"Done: {o.action.tool_name} -> {o.action.receipt_summary}")
+            else:
+                parts.append(f"Failed: {o.action.tool_name} ({o.reason})")
+        return " ".join(parts)

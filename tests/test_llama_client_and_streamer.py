@@ -12,7 +12,9 @@ from cat_ai.runtime.llama_client import (
     LlamaServerClient,
     TokenLogprob,
     normalize_candidate_logprobs,
+    normalize_candidate_logprobs_with_mass,
 )
+from cat_ai.schemas.executive import executive_output_json_schema
 
 
 def test_safe_reply_streamer_streams_only_tool_free_stances() -> None:
@@ -47,7 +49,33 @@ def test_safe_reply_streamer_streams_only_tool_free_stances() -> None:
     assert text_obs == ""
 
 
-def test_normalize_candidate_logprobs() -> None:
+def test_safe_reply_streamer_utf16_surrogate_pairs_and_lone_surrogates() -> None:
+    # Bug #5 regression: emoji encoded as \ud83d\ude00 split across chunks must decode to valid UTF-8 😀
+    chunks = [
+        '{"stance":"respond","streamable_reply":"Hi \\ud83d',
+        '\\ude00 and rocket \\ud83d\\ude80!"}',
+    ]
+    stance, text = SafeReplyStreamer.collect_chunks(chunks)
+    assert stance == "respond"
+    assert text == "Hi 😀 and rocket 🚀!"
+    assert text.encode("utf-8")  # Must never raise UnicodeEncodeError!
+
+    # Lone high surrogate before normal text or closing quote -> replaced with U+FFFD, never crashes UTF-8
+    _, lone_mid = SafeReplyStreamer.collect_chunks(
+        ['{"stance":"respond","streamable_reply":"bad \\ud83d ok"}']
+    )
+    assert lone_mid == "bad \ufffd ok"
+    assert lone_mid.encode("utf-8")
+
+    _, lone_end = SafeReplyStreamer.collect_chunks(
+        ['{"stance":"respond","streamable_reply":"end \\ud83d"}']
+    )
+    assert lone_end == "end \ufffd"
+    assert lone_end.encode("utf-8")
+
+
+def test_normalize_candidate_logprobs_and_mass() -> None:
+    # High candidate mass (S/N/E dominate distribution)
     lps = (
         TokenLogprob(token="S", logprob=-0.1),
         TokenLogprob(token="N", logprob=-2.5),
@@ -59,52 +87,79 @@ def test_normalize_candidate_logprobs() -> None:
     assert probs["S"] > 0.85
     assert probs["N"] > probs["E"]
 
+    probs2, high_mass = normalize_candidate_logprobs_with_mass(lps, ("S", "N", "E"))
+    assert probs2 == probs
+    assert high_mass > 0.90
 
-async def test_llama_client_id_slot_logprobs_and_thinking_cap_fallback() -> None:
-    seen_requests: list[dict] = []
+    # Low candidate mass: top token is off-schema ("Sure"), S/N/E carry <0.10 total mass
+    off_schema = (
+        TokenLogprob(token="Sure", logprob=-0.05),
+        TokenLogprob(token="S", logprob=-3.5),
+        TokenLogprob(token="E", logprob=-4.2),
+    )
+    _, low_mass = normalize_candidate_logprobs_with_mass(off_schema, ("S", "N", "E"))
+    assert low_mass < 0.10
+
+
+async def test_llama_client_unified_thinking_cap_capped_and_uncapped() -> None:
+    seen_requests: list[tuple[str, dict]] = []
+    stream_call_count = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/health":
+        nonlocal stream_call_count
+        path = request.url.path
+        if path == "/health":
             return httpx.Response(200, json={"status": "ok"})
-        if request.url.path == "/slots":
+        if path == "/slots":
             return httpx.Response(200, json=[{"id": 0, "n_ctx": 16384, "is_processing": False}])
-        if request.url.path == "/tokenize":
+        if path == "/tokenize":
             return httpx.Response(200, json={"tokens": [42]})
 
         body = json.loads(request.content.decode("utf-8"))
-        seen_requests.append(body)
+        seen_requests.append((path, body))
 
-        # Streaming thinking request (triggers client cap abort at 3 chunks)
+        if path == "/apply-template":
+            return httpx.Response(
+                200,
+                json={"prompt": "<|im_start|>user\nWhat is 17*24?<|im_end|>\n<|im_start|>assistant\n"},
+            )
+
+        if path == "/completion":
+            return httpx.Response(
+                200,
+                json={
+                    "id_slot": body["id_slot"],
+                    "content": '{"stance":"respond","streamable_reply":"408"}',
+                    "stop_type": "eos",
+                    "timings": {"cache_n": 120, "prompt_n": 10, "predicted_n": 12},
+                },
+            )
+
+        # Streaming thinking request on /v1/chat/completions
         if body.get("stream"):
+            stream_call_count += 1
             sse_lines = []
-            for i in range(6):
-                chunk = {
-                    "choices": [
-                        {"delta": {"reasoning_content": f"step{i} "}, "finish_reason": None}
-                    ]
-                }
-                sse_lines.append(f"data: {json.dumps(chunk)}\n\n")
+            if stream_call_count == 1:
+                # Call 1 (Capped at 3): 6 reasoning chunks including injected </think> attempt
+                for i in range(6):
+                    tok = "step</think>" if i == 1 else f"step{i} "
+                    chunk = {"choices": [{"delta": {"reasoning_content": tok}, "finish_reason": None}]}
+                    sse_lines.append(f"data: {json.dumps(chunk)}\n\n")
+            else:
+                # Call 2 (Uncapped, cap=10): 2 reasoning chunks then transitions to answer content!
+                for i in range(2):
+                    chunk = {
+                        "choices": [{"delta": {"reasoning_content": f"quick{i} "}, "finish_reason": None}]
+                    }
+                    sse_lines.append(f"data: {json.dumps(chunk)}\n\n")
+                sse_lines.append(
+                    f"data: {json.dumps({'choices': [{'delta': {'content': 'unconstrained text'}, 'finish_reason': None}]})}\n\n"
+                )
             sse_lines.append("data: [DONE]\n\n")
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 content="".join(sse_lines).encode("utf-8"),
-            )
-
-        # Non-streaming continuation or micro-gate
-        if body.get("continue_final_message"):
-            return httpx.Response(
-                200,
-                json={
-                    "id_slot": body["id_slot"],
-                    "choices": [
-                        {
-                            "message": {"content": '{"stance":"respond","streamable_reply":"408"}'},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "timings": {"cache_n": 120, "prompt_n": 10, "predicted_n": 12},
-                },
             )
 
         return httpx.Response(
@@ -134,6 +189,10 @@ async def test_llama_client_id_slot_logprobs_and_thinking_cap_fallback() -> None
             },
         )
 
+    exec_fmt = {
+        "type": "json_schema",
+        "json_schema": {"name": "exec", "strict": True, "schema": executive_output_json_schema()},
+    }
     transport = httpx.MockTransport(handler)
     async with LlamaServerClient(base_url="http://mock", transport=transport) as client:
         assert (await client.health())["status"] == "ok"
@@ -151,24 +210,48 @@ async def test_llama_client_id_slot_logprobs_and_thinking_cap_fallback() -> None
         )
         assert gate.id_slot == 0
         assert gate.timings.cache_n == 80
-        assert seen_requests[0]["id_slot"] == 0
-        assert seen_requests[0]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert seen_requests[0][1]["id_slot"] == 0
+        assert seen_requests[0][1]["chat_template_kwargs"] == {"enable_thinking": False}
 
-        # 2. Client 3-step thinking cap triggers at 3 chunks and continues on SAME id_slot=1
+        # 2. Capped turn (cap=3): stops Pass 1, uses /apply-template + /completion with json_schema!
         capped = await client.chat_complete_with_thinking_cap(
             messages=[{"role": "user", "content": "What is 17*24?"}],
             thinking_cap_tokens=3,
             id_slot=1,
             max_tokens=100,
+            response_format=exec_fmt,
         )
         assert capped.thinking_capped is True
         assert capped.id_slot == 1
         assert '"408"' in capped.content
-        assert seen_requests[-1]["id_slot"] == 1
-        assert seen_requests[-1]["continue_final_message"] is True
-        assert "</think>" in seen_requests[-1]["messages"][-1]["content"]
+        path_tpl, body_tpl = seen_requests[-2]
+        path_cmp, body_cmp = seen_requests[-1]
+        assert path_tpl == "/apply-template"
+        # Reasoning is NEVER injected as a user message!
+        assert all("step0" not in str(m) for m in body_tpl["messages"])
+        assert path_cmp == "/completion"
+        assert body_cmp["id_slot"] == 1
+        assert "json_schema" in body_cmp
+        assert "<|im_start|>assistant\n<think>\n" in body_cmp["prompt"]
+        assert "[Thinking budget reached.]" in body_cmp["prompt"]
+        # Ensure injected </think> inside reasoning was stripped so only 1 closing </think> exists!
+        assert body_cmp["prompt"].count("</think>") == 1
 
-        # 3. Abort event stops SSE stream cleanly
+        # 3. Uncapped turn (cap=10): Pass 1 stops at first answer token, STILL runs Pass 2 /completion w/ schema!
+        uncapped = await client.chat_complete_with_thinking_cap(
+            messages=[{"role": "user", "content": "What is 17*24?"}],
+            thinking_cap_tokens=10,
+            id_slot=1,
+            max_tokens=100,
+            response_format=exec_fmt,
+        )
+        assert uncapped.thinking_capped is False
+        assert '"408"' in uncapped.content  # Came from schema-constrained Pass 2, NOT unconstrained Pass 1!
+        assert seen_requests[-1][0] == "/completion"
+        assert "json_schema" in seen_requests[-1][1]
+        assert "[Thinking budget reached.]" not in seen_requests[-1][1]["prompt"]
+
+        # 4. Abort event stops SSE stream cleanly
         abort = asyncio.Event()
         abort.set()
         deltas = [

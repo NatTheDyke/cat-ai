@@ -3,10 +3,11 @@
 # NOTE: Phase 0 thresholds are PROVISIONAL until calibrated on held-out conversations
 # and expanded with live Phase 1-2 interaction traces (report 95% CIs + Cohen's kappa).
 
+# Note: bare "cat" is intentionally omitted so talking to/about an actual pet cat
+# ("Cat, stop that!", "cat food is running low") never triggers Stage 0 shortcuts.
 assistant_names:
-  - "cat"
-  - "cat-ai"
   - "@cat"
+  - "cat-ai"
 
 stage0_shortcuts:
   latch_window_sec: 45
@@ -50,6 +51,7 @@ stage1_micro_gate:
   provisional_thresholds:
     engage_min_prob: 0.95
     note_min_prob: 0.50
+    min_candidate_mass: 0.50
     proactive_cooldown_sec: 30
   adjacency_window_turns: 8
   max_watch_items: 12

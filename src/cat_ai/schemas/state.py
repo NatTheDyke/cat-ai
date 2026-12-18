@@ -38,7 +38,7 @@ class SituationalState(FrozenModel):
 
 
 class WatchItem(FrozenModel):
-    """Persisted commitment steering Stage 1 perception."""
+    """Persisted commitment steering Stage 1 perception (with cooldown after firing)."""
 
     watch_id: UUID = Field(default_factory=uuid4)
     source_goal_id: UUID | None = None
@@ -50,6 +50,8 @@ class WatchItem(FrozenModel):
     match_hints: tuple[str, ...] = ()
     priority: Literal["low", "normal", "high"] = "normal"
     on_match: Literal["note", "engage"] = "engage"
+    cooldown_sec: int = Field(default=300, ge=0)
+    fired_at: AwareDatetime | None = None
     expires_at: AwareDatetime | None = None
 
 

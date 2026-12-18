@@ -64,23 +64,15 @@ def _strip_leading_mention(normalized: str, assistant_names: tuple[str, ...]) ->
 
 def _mentions_assistant(text: str, assistant_names: tuple[str, ...]) -> bool:
     """
-    Detect explicit assistant mentions without false-triggering on casual nouns like
-    'your cat' or 'smart cat'. Prefixed '@name' and compound names ('cat-ai') match
-    anywhere; short bare names match only in vocative position ('hey cat,', 'cat, ...').
+    Detect explicit assistant mentions (`@cat`, `cat-ai`, etc.).
+    Avoids false triggers on common nouns like 'cat food' or 'Cat, stop that!'.
     """
     lowered = text.lower().strip()
     for name in assistant_names:
         nl = name.lower()
         escaped = re.escape(nl)
-        if nl.startswith("@") or "-" in nl:
-            if re.search(rf"(?<![a-z0-9_]){escaped}(?![a-z0-9_])", lowered):
-                return True
-        else:
-            if re.search(
-                rf"^(?:hey\s+|ok\s+|okay\s+|yo\s+)?{escaped}(?:[\s,:!?]|$)",
-                lowered,
-            ):
-                return True
+        if re.search(rf"(?<![a-z0-9_]){escaped}(?![a-z0-9_])", lowered):
+            return True
     return False
 
 
@@ -108,7 +100,7 @@ def evaluate_pre_gate(
         elapsed = (ts - situation.last_ai_utterance_at).total_seconds()
         if 0.0 <= elapsed <= config.stage0_shortcuts.latch_window_sec and (
             speaker_person_id is not None
-            and situation.floor_holder_person_id in (None, "self", speaker_person_id)
+            and situation.floor_holder_person_id in ("self", speaker_person_id)
         ):
             in_latch = True
 

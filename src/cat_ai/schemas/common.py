@@ -21,10 +21,10 @@ def utc_now() -> datetime:
 
 
 def to_utc_iso(dt: datetime) -> str:
-    """Normalize any timezone-aware datetime to full UTC ISO-8601 for safe SQL comparisons."""
+    """Normalize any timezone-aware datetime to fixed-width UTC ISO-8601 with microseconds."""
     if dt.tzinfo is None:
         raise ValueError("Naive datetimes are forbidden; pass a timezone-aware datetime.")
-    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 class Modality(str, Enum):

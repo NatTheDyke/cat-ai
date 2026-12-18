@@ -249,22 +249,24 @@ $$\text{KV Bytes / Token} = 2 \times L \times n_{\text{kv}} \times d_{\text{head
 
 #### Profile A (Default Day 1) — Single RTX 4090 (**24.00 GiB**), Single-Process MoE
 
-| Component | Typical Estimate (GiB) | Upper-Bound Estimate (GiB) | Notes |
+*Measured in Phase 0 on RTX 4090 (`Qwen3-30B-A3B-Q4_K_M`, native `n_ctx_train = 40960`, `llama-server` build 12977):*
+
+| Component | Desktop 4090 (Measured Default) | Headless / iGPU Display 4090 | Notes |
 | :--- | :--- | :--- | :--- |
-| `Qwen3-30B-A3B` (`Q4_K_M`) weights | ~17.30 GiB | ~18.60 GiB | Upper bound reflects heavier imatrix / Q4_K_L quants |
-| KV cache (`-c 49152 -np 3`, `q8_0`, 51 KiB/tok) | ~2.39 GiB | ~2.39 GiB | 16,384 tokens/slot static (or pooled via `--kv-unified`) |
-| CUDA context + compute scratchpad (1 process) | ~0.80 GiB | ~1.00 GiB | Single server process avoids duplicate CUDA contexts |
-| Desktop compositor headroom (if monitor on 4090) | ~0.50 GiB | ~1.00 GiB | ~0 GiB if headless / iGPU display |
+| `Qwen3-30B-A3B` (`Q4_K_M`) weights | **17.28 GiB** | **17.28 GiB** | 18,556,685,824 bytes (100% GPU offload, `--gpu-layers 99`) |
+| Unified KV cache (`q8_0`, ~51 KiB/tok) | **1.20 GiB** (`-c 24576`) | **1.60–2.00 GiB** (`-c 32768–40960`) | `--kv-unified --kv-unified-per-slot 16384` shared across 3 slots |
+| CUDA context + compute scratchpad (1 process) | ~0.40–0.80 GiB | ~0.40–0.80 GiB | Single server process avoids duplicate CUDA contexts |
+| Desktop compositor / IDE (when display on 4090) | ~3.5–4.0 GiB | ~0.00 GiB | Desktop VRAM drove desktop default from `49152` → `24576` |
 | CPU Embedder (`bge-small-en-v1.5` ONNX) | **0.00 GiB** | **0.00 GiB** | ~150 MiB system RAM |
-| **Estimated Peak VRAM** | **~20.99 GiB** | **~22.99 GiB** | **Upper bound sits right at the 23.0 GiB gate—Phase 0 `nvidia-smi` probe verifies exact quant choice** |
+| **Peak VRAM** | **22.87 GiB** *(passes <23.0 GiB gate)* | **~19.7–20.1 GiB** | Configured via `ServerLaunchConfig` in `config/models.yaml` |
 
 **Explicitly Pinned Logical Slots (`id_slot` sent on every request):**
 
 | `id_slot` | Dedicated Role | Prompt / Cache Strategy |
 | :--- | :--- | :--- |
-| **`id_slot = 0`** | **Perception (Stage 1 + Stage 2)** | Stage 2 prompt is a **strict suffix extension** of Stage 1's prompt (same static instructions + `AttentionAgenda` + 8-turn window + new message, with Stage 2 JSON extraction instructions appended *after* the new message) so switching Stage 1 → Stage 2 achieves ~100% KV prefix reuse! |
+| **`id_slot = 0`** | **Perception (Stage 1 + Stage 2)** | Stage 1 puts static rules + few-shot examples FIRST and mutable `AttentionAgenda` AFTER so agenda updates never bust the static prefix. Stage 2 is a **strict suffix extension** of Stage 1 for ~100% Slot 0 KV prefix reuse. |
 | **`id_slot = 1`** | **Interactive Executive Reasoning** | Fixed canonical prefix (`persona + home MCPs + personal MCPs`); dynamic suffix holds `WorldState` snapshot + `MemoryMerger` packet + active goals. |
-| **`id_slot = 2`** | **Async Workers OR Deferrable Sleep Consolidation** | Shared between `research`/`coding` workers (≤12k readability-stripped budget) and 5–10 event consolidation batches (aborted via SSE stream close when a worker or live traffic arrives). |
+| **`id_slot = 2`** | **Async Workers OR Deferrable Sleep Consolidation** | Shared between `research`/`coding` workers (bounded by `max_input_tokens: 10000` alongside Executive `6500` + Slot 0 `~2000`, keeping concurrent sum `< 24,576` so `llama-server` never hits HTTP 500 unified KV overflow) and 5–10 event consolidation batches (aborted via SSE stream close when a worker or live traffic arrives). |
 
 #### Profile B (Measurement-Gated Optional Upgrade) — RTX 4090 + Secondary Perception GPU
 - **GPU 0 (`RTX 4090`, `:8080`):** 100% dedicated to `Qwen3-30B-A3B` (`id_slot=1,2` with larger context or `Q5_K_M`).
@@ -275,25 +277,31 @@ $$\text{KV Bytes / Token} = 2 \times L \times n_{\text{kv}} \times d_{\text{head
 ### 4.3 `llama.cpp` Launch Template & Phase 0 Verification Probes
 
 ```bash
-# Profile A — Single 4090 (Phase 0 probes test both static slots and --kv-unified)
+# Profile A — Single 4090 desktop-safe default (built by ServerLaunchConfig.build_command())
+# Headless rigs can raise --ctx-size to 32768–40960 (native Qwen3-30B-A3B n_ctx_train = 40960).
 llama-server \
   -m ./models/Qwen3-30B-A3B-Q4_K_M.gguf \
+  --alias qwen3-30b-a3b \
   --host 127.0.0.1 --port 8080 \
   --gpu-layers 99 \
-  --ctx-size 49152 \
+  --ctx-size 24576 \
   --parallel 3 \
+  --kv-unified --kv-unified-per-slot 16384 \
   --flash-attn on \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --reasoning-format deepseek
 ```
 *(Privacy invariant: `--slot-save-path` is intentionally omitted so raw conversation KV caches never persist on disk.)*
 
-#### Five Mandatory Phase 0 `llama-server` Probes (`tests/probes/`)
-1. **Static Partitioning vs. `--kv-unified` (+ `--kv-unified-per-slot`):** Verify whether your `llama-server` build uses unified KV pooling by default, whether explicit `id_slot` pinning honors Slot 0 admission, and measure actual `nvidia-smi` peak GiB.
-2. **Contention Breakdown:** Separately measure (a) slot/batch wait time, (b) prompt-eval time on changing windows (and Stage 1 → Stage 2 prefix hit rate on Slot 0), (c) TTFT & first useful word under concurrent Slot 0 + Slot 1 + Slot 2 load, (d) cancel-to-slot-release latency on HTTP SSE close, and (e) output-stop vs. tool-cancellation latency. Treat 20–40 ms Micro-Gate latency as a *target to measure*, not a guarantee.
-3. **Thinking-Budget Enforcement:** Test whether per-request `reasoning_budget` is accepted by your build's HTTP API (server-level `--reasoning-budget N` exists in recent builds). If per-request caps are not supported, implement and benchmark the Qwen-documented 3-step client fallback: **(1) stream `<think>` tokens → (2) abort stream at cap → (3) continue on the same `id_slot` with `</think>\n` appended**.
-4. **Pre-Sampling Logprobs & Single-Token Labels:** Confirm `S`, `N`, `E` encode as single BPE tokens, verify `logprobs` capture pre-sampling distributions (temperature = 1.0, no top-k/top-p clipping), and inspect raw probability spread on held-out turns.
-5. **Hybrid Thinking + Structured Output & LoRA Batching:** Verify `chat_template_kwargs: {"enable_thinking": false}` for Stage 1/2 and zero-think turns; compare custom `<think>` GBNF vs. validate-and-repair for Executive planning; check whether differing per-request LoRAs batch or serialize under `-np 3`.
+#### Six Mandatory Phase 0 `llama-server` Probes (`src/cat_ai/probes/runner.py`)
+1. **VRAM & Unified KV Slots (`vram`):** Verify `--kv-unified --kv-unified-per-slot 16384`, explicit `id_slot` pinning, and actual `nvidia-smi` peak GiB (<23.0 GiB gate).
+2. **Pre-Sampling Logprobs & Candidate Mass (`logprobs`):** Confirm `S`, `N`, `E` encode as single BPE tokens, verify pre-sampling `logprobs` (`temperature=1.0`) using the real `build_stage1_messages()` prompt, and record combined `S/N/E` probability mass (`candidate_mass`).
+3. **Stage 1 → Stage 2 Prefix Reuse (`prefix`):** Verify Slot 0 suffix-extension cache hit ratio and strict `FullParseLLMOutput` schema compliance.
+4. **Unified Thinking-Cap & Discriminated-Union Grammar (`thinking`):** Because `llama-server` build 12977 ignores per-request `reasoning_budget` in JSON and rejects `continue_final_message` + `response_format` with HTTP 400, **both capped and uncapped thinking turns use one unified 2-pass client path**:
+   - **Pass 1:** Stream reasoning on `id_slot` wrapped in `contextlib.aclosing(...)` (ensuring immediate HTTP close before Pass 2), stopping at the first answer token OR `thinking_cap_tokens`.
+   - **Pass 2:** Render the prompt via `POST /apply-template`, pre-fill the sanitized reasoning strictly inside the **assistant's** `<think>...</think>\n` block (never as a `user` message), and finish via `POST /completion` with `json_schema` / `grammar` on the same `id_slot`. This guarantees discriminated-union schema enforcement on *every* turn without tainting the user role.
+5. **50-Sample Contention & SSE Abort (`contention`):** Run 50 real `build_stage1_messages()` Micro-Gate calls on Slot 0 while Slots 1 & 2 continuously decode (reporting `p50`, `p95`, `max`, cache hit ratio), plus Slot 2 HTTP SSE abort-to-slot-release latency.
+6. **Concurrent KV Pool Pressure (`kv_pool`):** Run Slot 2 (bounded by `worker_research.max_input_tokens`) + Slot 1 + Slot 0 concurrently inside the `24,576` pool, plus an over-budget saturation probe recording exact `llama-server` queueing/eviction/error behavior.
 
 ---
 
@@ -466,6 +474,8 @@ class MicroGateResult(FrozenModel):
     prob_silent: float = Field(ge=0.0, le=1.0)
     prob_note: float = Field(ge=0.0, le=1.0)
     prob_engage: float = Field(ge=0.0, le=1.0)
+    candidate_mass: float = Field(default=1.0, ge=0.0, le=1.0)
+    low_confidence_fallback: bool = False
     matched_watch_indices: tuple[int, ...] = ()
     triggered_by: Literal["code_pregate", "logprob_gate"]
     latency_ms: int
@@ -567,39 +577,21 @@ class MemoryProposalSpec(FrozenModel):
     valid_time_precision: Literal["exact", "day", "month", "year", "approx", "unknown"] = "exact"
 
 
-class ExecutiveLLMOutput(FrozenModel):
-    """
-    LLM-generated schema ONLY (zero raw UUIDs; short handles 'g1', 'g2' mapped by runtime).
-    Invariant enforced below: streamable_reply is allowed ONLY on tool-free stances.
-    """
-    stance: Literal[
-        "respond",
-        "clarify",
-        "ack_and_work",
-        "execute_tools",
-        "ask_confirm",
-        "observe_only",
-        "escalate_think",
-        "request_more_memory",
-    ]
-    streamable_reply: str | None = None        # Streamed ONLY when direct_tool_calls is empty!
-    goal_op: Literal["create", "continue", "none"] = "none"
-    target_goal_handle: str | None = None      # Short prompt handle e.g. "g1" (never a raw UUID)
-    goal_summary: str | None = None
-    proposed_preapproved_actions: tuple[DirectToolCallSpec, ...] = ()  # Accepted ONLY if untainted!
-    direct_tool_calls: tuple[DirectToolCallSpec, ...] = ()
-    worker_jobs: tuple[WorkerJobSpec, ...] = ()
-    cancel_goal_handles: tuple[str, ...] = ()  # Short handles e.g. ("g1",) mapped by runtime
-    memory_proposals: tuple[MemoryProposalSpec, ...] = ()
-    extra_memory_query: str | None = None
-
-    @model_validator(mode="after")
-    def enforce_stream_safety(self) -> "ExecutiveLLMOutput":
-        if self.direct_tool_calls and self.stance != "execute_tools":
-            raise ValueError("direct_tool_calls only permitted when stance == 'execute_tools'")
-        if self.stance == "execute_tools" and self.streamable_reply is not None:
-            raise ValueError("streamable_reply forbidden on 'execute_tools' (no premature action claims)")
-        return self
+# Discriminated-union ExecutiveLLMOutput (src/cat_ai/schemas/executive.py):
+# Encoding per-stance structure directly in the JSON Schema / GBNF grammar prevents
+# a tool-free stance from emitting `direct_tool_calls` AND forbids `streamable_reply`
+# on `execute_tools` BEFORE the reply streamer can emit a single token!
+ExecutiveLLMOutput = Annotated[
+    RespondOutput           # stance="respond", streamable_reply: str (no direct_tool_calls)
+    | ClarifyOutput         # stance="clarify", streamable_reply: str (no direct_tool_calls)
+    | AckAndWorkOutput      # stance="ack_and_work", streamable_reply: str + worker_jobs (no direct_tool_calls)
+    | AskConfirmOutput      # stance="ask_confirm", streamable_reply: str (no direct_tool_calls)
+    | ExecuteToolsOutput    # stance="execute_tools", direct_tool_calls (NO streamable_reply field!)
+    | ObserveOnlyOutput     # stance="observe_only" (silent, no reply, no tool calls)
+    | EscalateThinkOutput   # stance="escalate_think" (no reply, no tool calls)
+    | RequestMoreMemoryOutput,  # stance="request_more_memory", extra_memory_query: str
+    Field(discriminator="stance"),
+]
 
 
 class ExecutivePlanEnvelope(FrozenModel):
@@ -757,7 +749,7 @@ Because "who spoke" does **not** equal "who can see or hear", `MemoryMerger` gat
 
 ### 7.1 Three Times (Normalized UTC ISO-8601) & Competing Beliefs
 
-Every SQLite timestamp column is normalized to a full **UTC ISO-8601 string** (`YYYY-MM-DDTHH:MM:SSZ`, e.g., `2025-05-01T00:00:00Z`) so lexical SQL ordering is always exact; coarseness is stored separately in `valid_time_precision` (`exact | day | month | year | approx | unknown`).
+Every SQLite timestamp column is normalized to a full **UTC ISO-8601 string with fixed-width microseconds** (`YYYY-MM-DDTHH:MM:SS.ffffffZ`, e.g., `2025-05-01T00:00:00.000000Z`) so lexical SQL ordering is always exact even for events and traces recorded within the same second; coarseness is stored separately in `valid_time_precision` (`exact | day | month | year | approx | unknown`).
 
 1. **Event time (`source_event_time`):** When uttered/observed.
 2. **Valid time (`valid_from`, `valid_until`, `valid_time_precision`):** When true in the world (*"I moved to Seattle in May 2025"* → `valid_from = '2025-05-01T00:00:00Z'`, `valid_time_precision = 'month'`; defaults to `source_event_time` only for present-tense statements).
@@ -938,6 +930,8 @@ erDiagram
         text match_hints_json
         text priority
         text on_match
+        text fired_at
+        integer cooldown_sec
         text expires_at
         text tombstoned_at
     }
@@ -962,16 +956,21 @@ erDiagram
         text created_at
         text tombstoned_at
     }
+
+    TRACE_CONTEXT_EVENTS {
+        text trace_row_id FK
+        text context_event_id
+    }
 ```
 
 ### 7.3 Complete Cascading Deletion & SQLite Privacy Hardening
 1. **Pre-Capture Enforcement:** `CapturePolicy.NO_STORE` streams never write to SQLite (not even `COGNITIVE_TRACES`).
-2. **Expanded `DERIVATION_EDGES`:** Links source `short_term_events` to **every derived representation**: AI efference copies (which may quote the secret), `GOALS`, `ACTION_RECORDS`, `WATCH_ITEMS`, `PENDING_CONFIRMATIONS`, `LTM_EPISODES`, `BELIEF_ASSERTIONS`, and `COGNITIVE_TRACES`.
+2. **Expanded `DERIVATION_EDGES` & `TRACE_CONTEXT_EVENTS`:** Links source `short_term_events` to **every derived representation**: AI efference copies (which may quote the secret), `GOALS`, `ACTION_RECORDS`, `WATCH_ITEMS`, `PENDING_CONFIRMATIONS`, `LTM_EPISODES`, `BELIEF_ASSERTIONS`, and `COGNITIVE_TRACES`—plus `TRACE_CONTEXT_EVENTS` tracks every event ID included in downstream 8-turn prompt windows or recalled memory snippets so later traces quoting a forgotten line are purged too.
 3. **Atomic SQLite Purge (`PrivacyManager.purge()`):** Inside one transaction:
    - Evicts matching records from RAM (`WorkingMemory`, `WorldState`, `AttentionAgenda`).
-   - Walks `DERIVATION_EDGES` recursively to tombstone/wipe derived rows across `short_term_events`, `short_term_events_fts`, `ltm_episodes`, `ltm_episodes_fts`, `ltm_episodes_vec`, `belief_assertions`, `goals`, `action_records`, `watch_items`, `pending_confirmations`, and `cognitive_traces`.
+   - Walks `DERIVATION_EDGES` recursively and `TRACE_CONTEXT_EVENTS` to tombstone/wipe derived rows across `short_term_events`, `short_term_events_fts`, `ltm_episodes`, `ltm_episodes_fts`, `ltm_episodes_vec`, `belief_assertions`, `goals`, `action_records`, `watch_items`, `pending_confirmations`, `cognitive_traces`, and `trace_context_events`.
    - Registers purged IDs in an in-RAM **Purge Fence** so in-flight workers/consolidators cannot re-insert deleted data.
-   - Commits with `PRAGMA secure_delete = ON;`, FTS5 `secure-delete`, and immediately runs **`PRAGMA wal_checkpoint(TRUNCATE);`**.
+   - Commits with `PRAGMA secure_delete = ON;`, FTS5 `secure-delete`, immediately runs **`PRAGMA wal_checkpoint(TRUNCATE);`**, and inspects the returned `(busy, log_frames, checkpointed_frames)` row to verify truncation actually succeeded (`wal_truncated = (busy == 0 and log_frames == checkpointed_frames)`).
 4. **Opt-In Export:** `trainable` defaults to `0`; JSONL dataset export queries strictly `WHERE trainable = 1 AND tombstoned_at IS NULL`.
 
 ---
@@ -980,7 +979,7 @@ erDiagram
 
 ### 8.1 Stage 0 — Safe Multi-Party Shortcuts (<1 ms, Zero LLM)
 Stage 0 shortcuts (`speech_stop`, `goal_cancel`, `confirmation_reply`) **never** fire on unaddressed room chatter. Every shortcut requires **both**:
-1. **Addressed to the AI:** explicit `@mention`, explicit reply-to-AI, `audience_mode == "private_dm"`, **or** speaker is inside the active AI conversational latch window (`seconds_since_last_ai_turn <= latch_window_sec` in that stream), **AND**
+1. **Addressed to the AI:** explicit `@mention` (configured as `@cat` / `cat-ai`; bare `"cat"` is intentionally excluded so pet utterances like *"Cat, stop that!"* or *"cat food"* never false-trigger), explicit reply-to-AI, `audience_mode == "private_dm"`, **or** speaker is inside the active AI conversational latch window (`seconds_since_last_ai_turn <= latch_window_sec` AND `floor_holder_person_id in ("self", speaker_person_id)` — an unknown `None` floor holder does NOT count as latched), **AND**
 2. **Active Target in That Exact `stream_id`:** an actively streaming output, an active `GoalRecord`, or an unexpired `PendingConfirmation`.
 
 - **Speech-Stop (`"quiet"`, `"hold on"`):** Halts output playback only; active goals continue.
@@ -991,8 +990,9 @@ Stage 0 shortcuts (`speech_stop`, `goal_cancel`, `confirmation_reply`) **never**
 
 ### 8.2 Stage 1 → Stage 2 Suffix-Extended Flow (Pinned Slot 0)
 - **Stage 1 (`id_slot=0`, `enable_thinking=false`, `max_tokens=1`, `logprobs=true`):**
-  - Prompt: `[Static Perception Instructions] + [All Active WatchItems (incl. private)] + [8-Turn Adjacency Window + Floor] + [New Burst]`.
-  - Reads pre-sampling logprobs for single-token `{S, N, E}`.
+  - Prompt order: `[Static Perception Instructions + Few-Shot Examples] + [Active WatchItems (incl. private)] + [8-Turn Adjacency Window + Floor] + [New Burst]` (mutable agenda sits *after* static rules/examples so agenda edits never bust the static prefix cache).
+  - Reads pre-sampling logprobs for single-token `{S, N, E}` AND records their combined probability mass (`candidate_mass`). When `candidate_mass < min_candidate_mass` (`0.50` default), Stage 1 falls back to Stage 2 Full Parse instead of trusting rescaled noise.
+  - **Structural empty-agenda silence invariant:** Because Stage 0 already catches explicit `@cat`/`cat-ai` mentions, replies-to-AI, and `private_dm`, any unaddressed shared-room turn reaching Stage 1 with `in_active_latch == False` AND an empty `AttentionAgenda` can only resolve to `S` or `N`—never an unsolicited `E`. *(Note: multi-person joint-conversation latch groups—representing multiple participants engaged with the AI together—are intentionally preserved over single-interlocutor locking and can be refined as an active-participant set in Phase 2–3.)*
 - **Stage 2 (`id_slot=0`, runs ONLY on `N` or `E`, `enable_thinking=false`):**
   - Prompt is a **strict suffix extension** of Stage 1 (appending Stage 2 JSON extraction instructions *after* the new burst) for ~100% Slot 0 KV prefix reuse!
   - Emits `FullParseLLMOutput`, including `complexity_hint` used to select the Executive's **pre-generation thinking budget** (`trivial` → 0 tokens; `tool_simple` → ≤256; `complex` → ≤768).
@@ -1145,11 +1145,11 @@ cat-ai/
 
 ### Phase 0 — `llama-server` Probes, Eval Harness & Prefix-Cached MoE Baseline *(Measure First!)*
 - **Build:**
-  1. `pyproject.toml`, frozen Pydantic v2 contracts, `llama_client.py` (explicit `id_slot`, SSE streaming, pre-sampling `logprobs`, stream-abort, client thinking-cap fallback), and SQLite `COGNITIVE_TRACES`.
-  2. **5 `llama-server` Hardware Probes (`tests/probes/`):** Measure actual RTX 4090 `nvidia-smi` peak GiB (<23.0 GiB target), static slots vs. `--kv-unified`, Slot 0 Stage 1 → Stage 2 prefix hit rate, contention latency breakdown (wait / prefill / TTFT / abort), thinking-budget enforcement, `<think>` + GBNF vs. validate-and-repair, and pre-sampling `S/N/E` BPE logprobs.
-  3. **Multi-Party Conversation Benchmark (`tests/eval_conversations/`):** 8–12 complete conversations (~300 turns, split by conversation into calibration vs. held-out test), reporting **false interruptions per hour with 95% confidence intervals** and **inter-annotator agreement ($\kappa$)** on ambiguous turns. Thresholds produced in Phase 0 are explicitly treated as **provisional** until expanded in Phases 1–2.
-  4. **Prefix-Cached Single-MoE `SILENT` Baseline** vs. Stage 0/1 Micro-Gate A/B comparison.
-- **Exit Gate:** Verified peak GiB, measured contention latency, working thinking-cap + structured-output path, and provisional Stage 1 thresholds on held-out conversations.
+  1. `pyproject.toml`, frozen Pydantic v2 contracts (including discriminated-union `ExecutiveLLMOutput`), `llama_client.py` (explicit `id_slot`, SSE streaming with `aclosing`, pre-sampling `logprobs` + `candidate_mass`, stream-abort, unified `/apply-template` + `/completion` thinking-cap path), and SQLite `COGNITIVE_TRACES` + `TRACE_CONTEXT_EVENTS`.
+  2. **6 `llama-server` Hardware Probes (`src/cat_ai/probes/runner.py`):** Measure actual RTX 4090 `nvidia-smi` peak GiB (<23.0 GiB target), `--kv-unified --kv-unified-per-slot`, Slot 0 Stage 1 → Stage 2 prefix hit rate, 50-sample contention latency breakdown using real `build_stage1_messages()`, unified capped + uncapped thinking-cap schema enforcement, concurrent KV pool saturation (`kv_pool`), and pre-sampling `S/N/E` BPE logprobs + mass.
+  3. **Multi-Party Conversation Benchmark (`tests/eval_conversations/`):** 10 complete conversations (~330+ turns, split by conversation into calibration vs. held-out test) with explicit `ai_reply` lines, bare latched confirmations, and pet/ambient Stage 0 traps. Default replay runs **closed-loop** (predicted `E` drives latch and appends `cat-ai: <reply>` to history so cascading false-interrupt loops are exposed), leads with **false interruptions per 100 ambient turns (95% Wilson CI)** ahead of scripted-duration FP/hr, and reports annotator provenance honestly (`synthetic_seed_labels` until independent dual-human labeling is collected). Thresholds produced in Phase 0 are explicitly treated as **provisional** until expanded in Phases 1–2.
+  4. **Fair Prefix-Cached Single-MoE `SILENT` Baseline** sharing the exact same Stage 0 pre-gate as the Micro-Gate so A/B comparison measures ambient LLM behavior apples-to-apples.
+- **Exit Gate:** Verified peak GiB, measured 50-sample contention latency, working unified thinking-cap + discriminated-union schema path, KV pool saturation profile, and provisional closed-loop Stage 1 thresholds on held-out conversations.
 
 ### Phase 1 — Core Stateful Loop, Security-Gated MCPs & Durable Actions
 - **Build:** `EventBus` (external + `InternalEvent`s), SQLite-checkpointed `WorldState` & `AttentionAgenda`, Stage 0–2 Perception, `PersonEntityStore` (static RBAC), `Raw STM` + `DERIVATION_EDGES` + `PrivacyManager` (`secure_delete=ON`, FTS5 `secure-delete`, `wal_checkpoint(TRUNCATE)`), `ExecutiveFunction` (Slot 1, fixed prefix, `goal_op` + handles, stream-safe validator), versioned `GoalManager`, write-ahead `ActionLedger` + read-back reconciliation, `MCPRegistry` + 3-question `policy.py`, built-in `personal` + `home` (virtual sandbox) MCPs, deterministic `OutputCoordinator`, and `TextSimAdapter`.

@@ -29,12 +29,20 @@ CREATE TABLE IF NOT EXISTS cognitive_traces (
     tombstoned_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS trace_context_events (
+    trace_row_id TEXT NOT NULL REFERENCES cognitive_traces(trace_row_id) ON DELETE CASCADE,
+    context_event_id TEXT NOT NULL,
+    PRIMARY KEY (trace_row_id, context_event_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_cognitive_traces_trace_id
     ON cognitive_traces(trace_id);
 CREATE INDEX IF NOT EXISTS idx_cognitive_traces_event_id
     ON cognitive_traces(event_id);
 CREATE INDEX IF NOT EXISTS idx_cognitive_traces_stage
     ON cognitive_traces(stage);
+CREATE INDEX IF NOT EXISTS idx_trace_context_event_id
+    ON trace_context_events(context_event_id);
 """
 
 
@@ -79,12 +87,14 @@ class CognitiveTraceStore:
         stage: str,
         payload: dict[str, Any],
         event_id: UUID | str | None = None,
+        context_event_ids: list[str] | tuple[str, ...] = (),
         capture_policy: CapturePolicy = CapturePolicy.NORMAL,
         trainable: bool = False,
     ) -> str | None:
         """
         Persist a cognitive trace row unless capture_policy == NO_STORE.
-        Returns trace_row_id or None when suppressed by NO_STORE.
+        Records every `context_event_ids` included in the prompt so purging any
+        source event also purges downstream window/recall traces that quoted it.
         """
         if capture_policy == CapturePolicy.NO_STORE:
             return None
@@ -108,6 +118,17 @@ class CognitiveTraceStore:
                 created_at,
             ),
         )
+        linked_ids = {str(cid) for cid in context_event_ids}
+        if event_id is not None:
+            linked_ids.add(str(event_id))
+        if linked_ids:
+            await conn.executemany(
+                """
+                INSERT OR IGNORE INTO trace_context_events (trace_row_id, context_event_id)
+                VALUES (?, ?)
+                """,
+                [(row_id, cid) for cid in linked_ids],
+            )
         await conn.commit()
         return row_id
 
@@ -137,10 +158,14 @@ class CognitiveTraceStore:
             for r in rows
         ]
 
-    async def purge_by_event_ids(self, event_ids: list[str]) -> int:
-        """Atomically wipe payload_json, tombstone rows, and truncate WAL."""
+    async def purge_by_event_ids(self, event_ids: list[str]) -> tuple[int, bool]:
+        """
+        Atomically wipe payload_json & tombstone every trace directly tagged with OR
+        prompt-linked via `trace_context_events` to `event_ids`.
+        Returns (purged_count, wal_truncated_ok) after checking PRAGMA wal_checkpoint(TRUNCATE).
+        """
         if not event_ids:
-            return 0
+            return 0, True
         conn = self._require_conn()
         now_iso = to_utc_iso(utc_now())
         placeholders = ",".join("?" for _ in event_ids)
@@ -148,14 +173,27 @@ class CognitiveTraceStore:
             f"""
             UPDATE cognitive_traces
             SET payload_json = '{{}}', trainable = 0, tombstoned_at = ?
-            WHERE event_id IN ({placeholders}) AND tombstoned_at IS NULL
+            WHERE tombstoned_at IS NULL
+              AND (
+                event_id IN ({placeholders})
+                OR trace_row_id IN (
+                    SELECT trace_row_id FROM trace_context_events
+                    WHERE context_event_id IN ({placeholders})
+                )
+              )
             """,
-            [now_iso, *event_ids],
+            [now_iso, *event_ids, *event_ids],
         )
         purged = cursor.rowcount
+        await conn.execute(
+            f"DELETE FROM trace_context_events WHERE context_event_id IN ({placeholders})",
+            event_ids,
+        )
         await conn.commit()
-        await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        return purged
+        ckpt = await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        row = await ckpt.fetchone()
+        wal_ok = bool(row is not None and row[0] == 0 and row[2] >= row[1])
+        return purged, wal_ok
 
     async def export_trainable_jsonl(self, out_path: Path | str) -> int:
         """Export strictly opt-in (trainable=1) non-tombstoned traces to JSONL."""
