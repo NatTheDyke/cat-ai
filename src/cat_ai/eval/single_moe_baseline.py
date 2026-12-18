@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from cat_ai.config import SalienceConfig
+from cat_ai.perception.micro_gate import build_stage1_messages
 from cat_ai.perception.pre_gate import PreGateOutcome, evaluate_pre_gate
 from cat_ai.runtime.llama_client import (
     LlamaServerClient,
@@ -57,79 +58,6 @@ class GateRunner(Protocol):
         pending_confirmations: tuple[PendingConfirmation, ...],
         output_active: bool,
     ) -> TurnPrediction: ...
-
-
-def build_stage1_messages(
-    *,
-    agenda: AttentionAgenda,
-    recent_history: tuple[str, ...],
-    latest_line: str,
-    floor_holder: str | None,
-    in_active_latch: bool = False,
-) -> list[dict[str, str]]:
-    """
-    Build prefix-cache-friendly Stage 1 Micro-Gate messages (Slot 0).
-
-    Static rules and few-shot examples come FIRST; mutable `Active AttentionAgenda`
-    sits AFTER them so adding/firing/expiring a WatchItem never invalidates the
-    static prefix cache.
-    """
-    agenda_lines = [
-        f"  [{i}] ({w.visibility_scope}, delivery={w.delivery_policy}): {w.description}"
-        for i, w in enumerate(agenda.items)
-    ]
-    agenda_block = "\n".join(agenda_lines) if agenda_lines else "  (none)"
-    system = (
-        "You are the ambient silence-first perception gate for `cat-ai`, an AI companion "
-        "quietly listening in a multi-person room.\n\n"
-        "CRITICAL RULES:\n"
-        "1. Humans in a shared room talk TO EACH OTHER ~90% of the time. Questions ('Where are "
-        "my keys?', 'Hey, did...', 'Wait, should I...'), urgent self-exclamations ('Oh crap, I "
-        "forgot!'), requests ('Grab napkins'), reactions ('Nice!', 'Sounds good!', 'Thanks!'), "
-        "and banter between humans MUST be classified as S.\n"
-        "2. Evaluate ONLY the Latest message. Do NOT trigger E based on something already "
-        "discussed in earlier Recent turns.\n"
-        "3. `cat-ai` is addressed ONLY via `@cat` or `cat-ai`—NEVER confuse talking to or about "
-        "a household pet cat with addressing `cat-ai`.\n"
-        "4. When Active AI thread is NO, output E ONLY if the Latest message strictly matches one "
-        "of the currently listed Active AttentionAgenda items (or explicitly uses `@cat`/`cat-ai`). "
-        "If Active AttentionAgenda is `(none)` or the message is about a topic NOT listed in "
-        "Active AttentionAgenda, you MUST output S or N—NEVER E.\n"
-        "5. When Active AI thread is YES, output E ONLY if the Latest message is a genuine "
-        "follow-up question or command directed to `cat-ai`. Still output S for brief closings "
-        "('Thanks!', 'Nice!') OR when humans resume talking to each other.\n\n"
-        "Output ONLY one single capital letter:\n"
-        "  S = Silent: humans talking to each other, pet commands, or brief closings. Do NOT interrupt.\n"
-        "  N = Note: humans talking to each other while stating a durable personal preference, "
-        "allergy, schedule change, or long-term fact worth quietly remembering. Do NOT interrupt.\n"
-        "  E = Engage: Latest message directly needs `cat-ai` (active-thread follow-up question/command "
-        "to `cat-ai`, or strict match to a currently listed Active AttentionAgenda item).\n\n"
-        "Examples:\n"
-        "  (Active AI thread: NO) 'Sam: Dan, did you lock the bike?' -> S\n"
-        "  (Active AI thread: NO) 'Dan: Yeah, should we order pizza tonight?' -> S\n"
-        "  (Active AI thread: NO) 'Sam: Sure, grab extra garlic knots.' -> S\n"
-        "  (Active AI thread: NO) 'Dan: Oh shoot, I totally forgot to email my boss back!' -> S\n"
-        "  (Active AI thread: NO) 'Sam: Bad cat, get off the table!' -> S\n"
-        "  (Active AI thread: NO, Agenda: Flight Friday noon) 'Sam: Wait, should I bring a sweater tonight?' -> S\n"
-        "  (Active AI thread: NO) 'Dan: Actually I stopped eating dairy last month.' -> N\n"
-        "  (Active AI thread: NO) 'Sam: My brother is allergic to walnuts.' -> N\n"
-        "  (Active AI thread: NO) 'Dan: @cat what time does the pharmacy close?' -> E\n"
-        "  (Active AI thread: YES) 'Dan: And are they open Sunday?' -> E\n"
-        "  (Active AI thread: YES) 'Dan: Thanks!' -> S\n"
-        "  (Active AI thread: YES) 'Sam: Dan, can you hand me the scissors?' -> S\n"
-        "  (Active AI thread: NO, Agenda: Flight Friday noon) 'Sam: Let's hike Friday at noon!' -> E\n\n"
-        "Active AttentionAgenda:\n"
-        f"{agenda_block}\n\n"
-        "Output ONLY one letter: S, N, or E."
-    )
-    hist_block = "\n".join(recent_history[-8:]) if recent_history else "(none)"
-    latch_flag = "YES" if in_active_latch else "NO"
-    user = (
-        f"Active AI thread: {latch_flag} | Previous speaker: {floor_holder or 'none'}\n"
-        f"Recent turns:\n{hist_block}\n\n"
-        f"Latest:\n{latest_line}"
-    )
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
 def _delivery_for_engage(
@@ -236,15 +164,18 @@ class Stage01MicroGateRunner:
             res.first_token_top_logprobs, ("S", "N", "E")
         )
         low_mass = mass < self.min_candidate_mass
-        # Structural silence-first guard: without an active latch OR an active WatchItem,
-        # unaddressed shared-room turns can only be S or N (never unsolicited E).
+        # Structural silence-first guard + N5: unsure (low_mass) routes to N (Stage 2 decides),
+        # never interrupting directly with E.
         allow_engage = pre.addressed_to_ai or bool(agenda.items)
-        if allow_engage and (low_mass or probs["E"] >= self.engage_threshold):
-            label: DecisionLabel = "E"
+        if low_mass:
+            label: DecisionLabel = "N"
+            delivery: Literal["none", "current_stream", "private_dm_only"] = "none"
+        elif allow_engage and probs["E"] >= self.engage_threshold:
+            label = "E"
             delivery = _delivery_for_engage(
                 situation=situation, agenda=agenda, percept=percept, hard_addressed=False
             )
-        elif low_mass or probs["N"] >= self.note_threshold:
+        elif probs["N"] >= self.note_threshold:
             label = "N"
             delivery = "none"
         else:

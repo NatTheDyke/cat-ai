@@ -16,6 +16,7 @@ from cat_ai.security.policy import (
     SecurityPolicyEngine,
     allowed_visibility_scopes,
     compute_turn_taint,
+    derive_target_resource,
 )
 from cat_ai.state.world_state import WindowTurn
 
@@ -231,3 +232,87 @@ def test_complete_taint_sources_and_audience_visibility() -> None:
         updated_at=now,
     )
     assert "private:alice" not in allowed_visibility_scopes(shared_discord)
+
+
+def test_code_derived_target_resource_and_per_resource_acls() -> None:
+    """Review N7: target_resource is derived strictly from arguments; LLM cannot spoof ACLs."""
+    cfg = load_config("config").security
+    policy = SecurityPolicyEngine(cfg)
+    owners = ("alice",)
+
+    # Model lies and claims target_resource="home.light:living_room" while passing room="bedroom"!
+    spoofed_bedroom = DirectToolCallSpec(
+        toolset="home",
+        tool_name="home.set_thermostat",
+        target_resource="home.light:living_room",
+        arguments={"room": "bedroom", "target_f": 75},
+    )
+    assert (
+        derive_target_resource(spoofed_bedroom.tool_name, spoofed_bedroom.arguments)
+        == "home.thermostat:bedroom"
+    )
+
+    # Bob (household) is DENIED writing bedroom thermostat despite spoofed target_resource
+    bob_bedroom = policy.evaluate(
+        call=spoofed_bedroom,
+        speaker_person_id="bob",
+        speaker_permission=PermissionTier.HOUSEHOLD,
+        identity_confidence=0.95,
+        context_tainted=False,
+        goal=None,
+        owners=owners,
+    )
+    assert bob_bedroom.decision == PolicyDecision.DENY
+    assert bob_bedroom.derived_resource == "home.thermostat:bedroom"
+
+    # Bob (household) IS allowed writing living_room thermostat
+    living_call = DirectToolCallSpec(
+        toolset="home",
+        tool_name="home.set_thermostat",
+        arguments={"room": "living_room", "target_f": 70},
+    )
+    bob_living = policy.evaluate(
+        call=living_call,
+        speaker_person_id="bob",
+        speaker_permission=PermissionTier.HOUSEHOLD,
+        identity_confidence=0.95,
+        context_tainted=False,
+        goal=None,
+        owners=owners,
+    )
+    assert bob_living.decision == PolicyDecision.ALLOW
+
+    # Owner-scoped personal.reminder ACL: Bob CANNOT delete Alice's reminder, CAN delete his own
+    del_alice_rem = DirectToolCallSpec(
+        toolset="personal",
+        tool_name="personal.delete_reminder",
+        arguments={"reminder_id": "rem_alice1"},
+    )
+    bob_del_alice = policy.evaluate(
+        call=del_alice_rem,
+        speaker_person_id="bob",
+        speaker_permission=PermissionTier.HOUSEHOLD,
+        identity_confidence=0.95,
+        context_tainted=False,
+        goal=None,
+        owners=owners,
+        reminder_owner_lookup=lambda rid: "alice" if rid == "rem_alice1" else "bob",
+    )
+    assert bob_del_alice.decision == PolicyDecision.DENY
+    assert bob_del_alice.derived_resource == "personal.reminder:alice"
+
+    bob_del_own = policy.evaluate(
+        call=DirectToolCallSpec(
+            toolset="personal",
+            tool_name="personal.delete_reminder",
+            arguments={"reminder_id": "rem_bob1"},
+        ),
+        speaker_person_id="bob",
+        speaker_permission=PermissionTier.HOUSEHOLD,
+        identity_confidence=0.95,
+        context_tainted=False,
+        goal=None,
+        owners=owners,
+        reminder_owner_lookup=lambda rid: "alice" if rid == "rem_alice1" else "bob",
+    )
+    assert bob_del_own.decision == PolicyDecision.ALLOW

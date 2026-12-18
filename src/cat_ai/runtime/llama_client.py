@@ -16,7 +16,7 @@ import contextlib
 import json
 import math
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Self
 
@@ -253,6 +253,56 @@ class LlamaServerClient:
             ),
         )
 
+    async def raw_stream(
+        self,
+        *,
+        prompt: str,
+        id_slot: int | None = None,
+        n_predict: int = 1024,
+        temperature: float = 0.3,
+        json_schema: dict[str, Any] | None = None,
+        grammar: str | None = None,
+        cache_prompt: bool = True,
+        abort_event: asyncio.Event | None = None,
+        timeout_sec: float | None = None,
+    ) -> AsyncIterator[StreamDelta]:
+        """Stream SSE deltas from raw POST /completion with optional json_schema or GBNF grammar."""
+        payload: dict[str, Any] = {
+            "prompt": prompt,
+            "n_predict": n_predict,
+            "temperature": temperature,
+            "cache_prompt": cache_prompt,
+            "stream": True,
+        }
+        if id_slot is not None:
+            payload["id_slot"] = id_slot
+        if json_schema is not None:
+            payload["json_schema"] = json_schema
+        if grammar is not None:
+            payload["grammar"] = grammar
+
+        async with self._client.stream(
+            "POST",
+            "/completion",
+            json=payload,
+            timeout=timeout_sec,
+        ) as resp:
+            resp.raise_for_status()
+            async for raw_line in resp.aiter_lines():
+                if abort_event is not None and abort_event.is_set():
+                    break
+                if not raw_line.startswith("data:"):
+                    continue
+                body = raw_line[5:].strip()
+                if not body or body == "[DONE]":
+                    break
+                event = json.loads(body)
+                yield StreamDelta(
+                    content=event.get("content") or "",
+                    finish_reason=event.get("stop_type") if event.get("stop") else None,
+                    timings=event.get("timings"),
+                )
+
     def _build_chat_payload(
         self,
         *,
@@ -449,21 +499,41 @@ class LlamaServerClient:
         grammar: str | None = None,
         abort_event: asyncio.Event | None = None,
         timeout_sec: float | None = None,
+        on_content_delta: Callable[[str], Awaitable[None]] | None = None,
     ) -> CompletionResult:
         """
-        Unified thinking-cap execution (Phase 0 code-review Bug #1 fix):
-        - If thinking_cap_tokens <= 0: single constrained non-thinking pass.
+        Unified thinking-cap execution (Phase 0 Bug #1 & E1/E2):
+        - If thinking_cap_tokens <= 0: single constrained non-thinking pass (streamed via
+          chat_stream when `on_content_delta` is supplied).
         - If thinking_cap_tokens > 0:
           1. Stream reasoning on `id_slot` wrapped in `contextlib.aclosing(...)` so the
              HTTP stream closes immediately upon break, stopping at the first answer token
              OR when `thinking_cap_tokens` is reached.
-          2. Render the prompt via `/apply-template`, pre-fill the model's reasoning strictly
-             inside the **assistant's** `<think>...</think>` block (never as a `user` message),
-             and finish via `/completion` with `json_schema` / `grammar` on the SAME `id_slot`.
-             This guarantees schema enforcement on BOTH capped and uncapped turns!
+          2. Render the prompt via `/apply-template`, pre-fill sanitized reasoning strictly
+             inside the **assistant's** `<think>...</think>\\n\\n` block (Qwen3 template uses two
+             newlines after `</think>`), and finish via `/completion` (`raw_stream` when
+             `on_content_delta` is supplied) with `json_schema` / `grammar` on the SAME `id_slot`.
         """
+        t0 = time.perf_counter()
         if thinking_cap_tokens <= 0:
-            return await self.chat_complete(
+            if on_content_delta is None:
+                return await self.chat_complete(
+                    messages=messages,
+                    model=model,
+                    id_slot=id_slot,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    enable_thinking=False,
+                    response_format=response_format,
+                    grammar=grammar,
+                    timeout_sec=timeout_sec,
+                )
+            content_parts: list[str] = []
+            ttft_ms: float | None = None
+            finish_reason: str | None = None
+            last_timings: dict[str, Any] | None = None
+            aborted = False
+            gen = self.chat_stream(
                 messages=messages,
                 model=model,
                 id_slot=id_slot,
@@ -472,15 +542,41 @@ class LlamaServerClient:
                 enable_thinking=False,
                 response_format=response_format,
                 grammar=grammar,
+                abort_event=abort_event,
                 timeout_sec=timeout_sec,
             )
+            async with contextlib.aclosing(gen) as stream:
+                async for delta in stream:
+                    if abort_event is not None and abort_event.is_set():
+                        aborted = True
+                        break
+                    if delta.timings:
+                        last_timings = delta.timings
+                    if delta.finish_reason:
+                        finish_reason = delta.finish_reason
+                    if delta.content:
+                        if ttft_ms is None:
+                            ttft_ms = (time.perf_counter() - t0) * 1000.0
+                        content_parts.append(delta.content)
+                        await on_content_delta(delta.content)
+            return CompletionResult(
+                content="".join(content_parts),
+                reasoning_content=None,
+                finish_reason="aborted" if aborted else finish_reason,
+                id_slot=id_slot,
+                timings=LlamaTimings.from_raw(
+                    wall_ms=(time.perf_counter() - t0) * 1000.0,
+                    ttft_ms=ttft_ms,
+                    raw_timings=last_timings,
+                ),
+                aborted=aborted,
+            )
 
-        t0 = time.perf_counter()
-        ttft_ms: float | None = None
+        ttft_ms = None
         reasoning_parts: list[str] = []
         reasoning_chunks = 0
         capped = False
-        last_timings: dict[str, Any] | None = None
+        last_timings = None
         local_abort = asyncio.Event()
 
         stream_gen = self.chat_stream(
@@ -529,45 +625,89 @@ class LlamaServerClient:
                     break
 
         # Pass 2 (Unified for BOTH capped and uncapped turns):
-        # Pre-fill reasoning strictly as assistant `<think>...</think>\n` via /apply-template + /completion
+        # Pre-fill reasoning strictly as assistant `<think>...</think>\n\n` (Qwen3 template closing)
         partial_thought = "".join(reasoning_parts).replace("</think>", "").strip()
         rendered_prompt = await self.apply_template(
             messages, add_generation_prompt=True, enable_thinking=True
         )
         suffix_note = "\n[Thinking budget reached.]" if capped else ""
         if rendered_prompt.rstrip().endswith("<think>"):
-            full_prompt = f"{rendered_prompt}\n{partial_thought}{suffix_note}\n</think>\n"
+            full_prompt = f"{rendered_prompt}\n{partial_thought}{suffix_note}\n</think>\n\n"
         else:
-            full_prompt = f"{rendered_prompt}<think>\n{partial_thought}{suffix_note}\n</think>\n"
+            full_prompt = f"{rendered_prompt}<think>\n{partial_thought}{suffix_note}\n</think>\n\n"
 
         json_schema: dict[str, Any] | None = None
         if response_format is not None and response_format.get("type") == "json_schema":
             json_schema = response_format.get("json_schema", {}).get("schema")
 
-        follow_up = await self.raw_complete(
+        if on_content_delta is None:
+            follow_up = await self.raw_complete(
+                prompt=full_prompt,
+                id_slot=id_slot,
+                n_predict=max_tokens,
+                temperature=temperature,
+                json_schema=json_schema,
+                grammar=grammar,
+                timeout_sec=timeout_sec,
+            )
+            total_wall = (time.perf_counter() - t0) * 1000.0
+            return CompletionResult(
+                content=follow_up.content,
+                reasoning_content=partial_thought or None,
+                finish_reason=follow_up.finish_reason,
+                id_slot=follow_up.id_slot,
+                timings=LlamaTimings(
+                    wall_ms=total_wall,
+                    ttft_ms=ttft_ms,
+                    prompt_n=follow_up.timings.prompt_n,
+                    cache_n=follow_up.timings.cache_n,
+                    prompt_ms=follow_up.timings.prompt_ms,
+                    predicted_n=follow_up.timings.predicted_n,
+                    predicted_ms=follow_up.timings.predicted_ms,
+                    predicted_per_second=follow_up.timings.predicted_per_second,
+                ),
+                thinking_capped=capped,
+            )
+
+        # Stream Pass 2 JSON tokens incrementally so SafeReplyStreamer emits first word immediately
+        pass2_parts: list[str] = []
+        pass2_finish: str | None = None
+        pass2_timings: dict[str, Any] | None = None
+        aborted = False
+        raw_gen = self.raw_stream(
             prompt=full_prompt,
             id_slot=id_slot,
             n_predict=max_tokens,
             temperature=temperature,
             json_schema=json_schema,
             grammar=grammar,
+            abort_event=abort_event,
             timeout_sec=timeout_sec,
         )
+        async with contextlib.aclosing(raw_gen) as raw_stream:
+            async for delta in raw_stream:
+                if abort_event is not None and abort_event.is_set():
+                    aborted = True
+                    break
+                if delta.timings:
+                    pass2_timings = delta.timings
+                if delta.finish_reason:
+                    pass2_finish = delta.finish_reason
+                if delta.content:
+                    pass2_parts.append(delta.content)
+                    await on_content_delta(delta.content)
+
         total_wall = (time.perf_counter() - t0) * 1000.0
         return CompletionResult(
-            content=follow_up.content,
+            content="".join(pass2_parts),
             reasoning_content=partial_thought or None,
-            finish_reason=follow_up.finish_reason,
-            id_slot=follow_up.id_slot,
-            timings=LlamaTimings(
+            finish_reason="aborted" if aborted else pass2_finish,
+            id_slot=id_slot,
+            timings=LlamaTimings.from_raw(
                 wall_ms=total_wall,
                 ttft_ms=ttft_ms,
-                prompt_n=follow_up.timings.prompt_n,
-                cache_n=follow_up.timings.cache_n,
-                prompt_ms=follow_up.timings.prompt_ms,
-                predicted_n=follow_up.timings.predicted_n,
-                predicted_ms=follow_up.timings.predicted_ms,
-                predicted_per_second=follow_up.timings.predicted_per_second,
+                raw_timings=pass2_timings,
             ),
             thinking_capped=capped,
+            aborted=aborted,
         )

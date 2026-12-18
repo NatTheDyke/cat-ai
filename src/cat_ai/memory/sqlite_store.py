@@ -217,6 +217,22 @@ CREATE TABLE IF NOT EXISTS observed_entities (
     uncertainty TEXT NOT NULL DEFAULT 'authoritative'
 );
 
+CREATE TABLE IF NOT EXISTS reminders (
+    reminder_id TEXT PRIMARY KEY,
+    goal_id TEXT,
+    source_event_id TEXT,
+    owner_person_id TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    visibility_scope TEXT NOT NULL,
+    text TEXT NOT NULL,
+    due_at_utc TEXT,
+    due_at_label TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    tombstoned_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_status_due ON reminders(status, due_at_utc);
+
 CREATE TABLE IF NOT EXISTS cognitive_traces (
     trace_row_id TEXT PRIMARY KEY,
     trace_id TEXT NOT NULL,
@@ -260,6 +276,21 @@ class StoredEvent:
     provenance: str
     is_efference_copy: bool
     event_timestamp: str
+
+
+@dataclass(frozen=True)
+class StoredReminder:
+    reminder_id: str
+    goal_id: str | None
+    source_event_id: str | None
+    owner_person_id: str
+    stream_id: str
+    visibility_scope: str
+    text: str
+    due_at_utc: str | None
+    due_at_label: str
+    status: str
+    created_at: str
 
 
 class SqliteCognitiveStore:
@@ -490,6 +521,20 @@ class SqliteCognitiveStore:
         )
         await self.conn.commit()
         return True
+
+    async def update_short_term_event_parsed(
+        self, event_id: str, parsed_json: dict[str, Any]
+    ) -> None:
+        """Persist Stage 2 FullParseLLMOutput onto an existing non-tombstoned STM row (Review S3)."""
+        await self.conn.execute(
+            """
+            UPDATE short_term_events
+            SET parsed_json = ?
+            WHERE event_id = ? AND tombstoned_at IS NULL
+            """,
+            (json.dumps(parsed_json, default=str), event_id),
+        )
+        await self.conn.commit()
 
     async def search_stm_fts(
         self,
@@ -801,6 +846,20 @@ class SqliteCognitiveStore:
         )
         return [self._row_to_action(r) for r in await cur.fetchall()]
 
+    async def list_actions_by_state(self, state: ActionState) -> list[ActionRecord]:
+        cur = await self.conn.execute(
+            """
+            SELECT action_id, idempotency_key, goal_id, goal_version, toolset, tool_name,
+                   target_resource, arguments_json, state, receipt_summary, reversible,
+                   reconciliation_hint, created_at, updated_at
+            FROM action_records
+            WHERE state = ? AND tombstoned_at IS NULL
+            ORDER BY created_at ASC
+            """,
+            (state.value,),
+        )
+        return [self._row_to_action(r) for r in await cur.fetchall()]
+
     async def upsert_pending_confirmation(self, conf: PendingConfirmation) -> None:
         await self.conn.execute(
             """
@@ -1002,6 +1061,84 @@ class SqliteCognitiveStore:
                 )
             )
         return out
+
+    # ------------------------------------------------------------------
+    # Persistent Reminders (Review N3)
+    # ------------------------------------------------------------------
+
+    async def upsert_reminder(self, reminder: StoredReminder) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO reminders (
+                reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
+                visibility_scope, text, due_at_utc, due_at_label, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(reminder_id) DO UPDATE SET
+                status = excluded.status,
+                due_at_utc = excluded.due_at_utc,
+                due_at_label = excluded.due_at_label
+            """,
+            (
+                reminder.reminder_id,
+                reminder.goal_id,
+                reminder.source_event_id,
+                reminder.owner_person_id,
+                reminder.stream_id,
+                reminder.visibility_scope,
+                reminder.text,
+                reminder.due_at_utc,
+                reminder.due_at_label,
+                reminder.status,
+                reminder.created_at,
+            ),
+        )
+        await self.conn.commit()
+
+    async def update_reminder_status(self, reminder_id: str, status: str) -> None:
+        await self.conn.execute(
+            "UPDATE reminders SET status = ? WHERE reminder_id = ? AND tombstoned_at IS NULL",
+            (status, reminder_id),
+        )
+        await self.conn.commit()
+
+    async def list_reminders(
+        self, *, owner_person_id: str | None = None, status: str | None = "pending"
+    ) -> list[StoredReminder]:
+        clauses = ["tombstoned_at IS NULL"]
+        params: list[Any] = []
+        if owner_person_id is not None:
+            clauses.append("owner_person_id = ?")
+            params.append(owner_person_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = " AND ".join(clauses)
+        cur = await self.conn.execute(
+            f"""
+            SELECT reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
+                   visibility_scope, text, due_at_utc, due_at_label, status, created_at
+            FROM reminders
+            WHERE {where}
+            ORDER BY created_at ASC
+            """,
+            params,
+        )
+        return [
+            StoredReminder(
+                reminder_id=r[0],
+                goal_id=r[1],
+                source_event_id=r[2],
+                owner_person_id=r[3],
+                stream_id=r[4],
+                visibility_scope=r[5],
+                text=r[6],
+                due_at_utc=r[7],
+                due_at_label=r[8],
+                status=r[9],
+                created_at=r[10],
+            )
+            for r in await cur.fetchall()
+        ]
 
     # ------------------------------------------------------------------
     # Transactional Cognitive Traces (Same DB as PrivacyManager)

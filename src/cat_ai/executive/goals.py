@@ -22,7 +22,7 @@ from cat_ai.schemas.executive import (
     PendingConfirmation,
     PreApprovedAction,
 )
-from cat_ai.security.policy import SecurityPolicyEngine
+from cat_ai.security.policy import SecurityPolicyEngine, derive_target_resource
 
 
 class GoalManager:
@@ -99,8 +99,12 @@ class GoalManager:
         ts = now or utc_now()
         accepted: list[PreApprovedAction] = list(goal.preapproved_actions)
         for spec in proposed:
+            derived_res = derive_target_resource(
+                spec.tool_name, spec.arguments, caller_person_id=speaker_person_id
+            )
             if policy.can_preapprove(
                 call=spec,
+                speaker_person_id=speaker_person_id,
                 speaker_permission=speaker_permission,
                 identity_confidence=identity_confidence,
                 context_tainted=context_tainted,
@@ -109,7 +113,7 @@ class GoalManager:
                     PreApprovedAction(
                         toolset=spec.toolset,
                         tool_name=spec.tool_name,
-                        target_resource=spec.target_resource,
+                        target_resource=derived_res,
                         arguments=dict(spec.arguments),
                         authorized_by_person_id=speaker_person_id,
                         authorized_at=ts,

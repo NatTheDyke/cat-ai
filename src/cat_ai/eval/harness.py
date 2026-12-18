@@ -553,9 +553,25 @@ def cli_main() -> None:
     parser.add_argument("--config-dir", type=Path, default=Path("config"))
     parser.add_argument("--base-url", default="http://127.0.0.1:8080")
     parser.add_argument("--model", default="qwen3-30b-a3b")
-    parser.add_argument("--show-errors", action="store_true")
+    parser.add_argument(
+        "--show-errors",
+        action="store_true",
+        help="Print per-turn error breakdown (calibration split only unless --allow-test-error-inspection is set).",
+    )
+    parser.add_argument(
+        "--allow-test-error-inspection",
+        action="store_true",
+        help="Explicitly allow --show-errors on the held-out test split (do NOT tune prompts on test!).",
+    )
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
+
+    if args.show_errors and args.split == "test" and not args.allow_test_error_inspection:
+        raise SystemExit(
+            "Refusing --show-errors on held-out 'test' split to prevent tuning leakage. "
+            "Use '--split calibration --show-errors' for tuning, or pass "
+            "'--allow-test-error-inspection' for final post-mortem auditing only."
+        )
 
     cfg = load_config(args.config_dir)
     split_dir = args.dataset_dir / args.split

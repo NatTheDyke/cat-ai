@@ -170,12 +170,19 @@ class ConfirmationTimingConfig(FrozenModel):
     high_risk_ttl_sec: int = Field(default=60, ge=10)
 
 
+class ResourceAclRule(FrozenModel):
+    read: PermissionTier = PermissionTier.GUEST
+    write: PermissionTier = PermissionTier.HOUSEHOLD
+    owner_scoped: bool = False
+
+
 class SecurityConfig(FrozenModel):
     default_capture_policy: dict[str, CapturePolicy]
     retention_days: dict[PermissionTier, int | None]
     confirmation: ConfirmationTimingConfig
     identity_confidence_floors: dict[ToolRiskTier, float]
     tool_risk_tiers: dict[str, ToolRiskTier]
+    resource_acls: dict[str, ResourceAclRule] = Field(default_factory=dict)
     bootstrap_persons: dict[str, BootstrapPersonConfig] = Field(default_factory=dict)
 
 

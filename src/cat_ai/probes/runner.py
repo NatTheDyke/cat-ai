@@ -30,7 +30,7 @@ from rich.table import Table
 
 from cat_ai.config import AppConfig, load_config
 from cat_ai.eval.harness import percentile
-from cat_ai.eval.single_moe_baseline import build_stage1_messages
+from cat_ai.perception.micro_gate import build_stage1_messages
 from cat_ai.runtime.llama_client import (
     LlamaServerClient,
     normalize_candidate_logprobs_with_mass,

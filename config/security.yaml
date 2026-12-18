@@ -34,6 +34,28 @@ tool_risk_tiers:
   home.unlock_door: "high_risk_write"
   home.disarm_alarm: "high_risk_write"
 
+# Static per-resource ACLs evaluated against code-derived target_resource (never LLM-supplied!)
+resource_acls:
+  "home.lock:*":
+    read: "household"
+    write: "owner"
+  "home.alarm:*":
+    read: "household"
+    write: "owner"
+  "home.thermostat:bedroom":
+    read: "household"
+    write: "owner"
+  "home.thermostat:*":
+    read: "guest"
+    write: "household"
+  "home.light:*":
+    read: "guest"
+    write: "household"
+  "personal.reminder:*":
+    read: "household"
+    write: "household"
+    owner_scoped: true  # Non-owners may only access personal.reminder:<their_own_id>
+
 # Sample static bootstrap personas for CLI simulator & Phase 0/1 testing
 bootstrap_persons:
   alice:

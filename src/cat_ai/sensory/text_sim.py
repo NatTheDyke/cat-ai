@@ -38,14 +38,26 @@ async def run_cli_simulator(
     console = Console()
     current_stream = "room:living_room"
 
+    stream_open: dict[str, bool] = {}
+
+    async def _print_delta(stream_id: str, delta: str) -> None:
+        if not stream_open.get(stream_id):
+            console.print(f"[bold magenta]cat-ai -> {stream_id}[/bold magenta]: ", end="")
+            stream_open[stream_id] = True
+        console.print(delta, end="", highlight=False)
+
     async def _print_output(action: OutgoingAction) -> None:
-        tag = f"[bold magenta]cat-ai -> {action.target_stream_id}[/bold magenta]"
-        if action.text:
-            console.print(f"{tag}: {action.text}")
+        if stream_open.pop(action.target_stream_id, False):
+            console.print("")  # Finish streamed line without double-printing
+        else:
+            tag = f"[bold magenta]cat-ai -> {action.target_stream_id}[/bold magenta]"
+            if action.text:
+                console.print(f"{tag}: {action.text}")
         if action.verbatim_block:
             console.print(action.verbatim_block)
 
     async with CognitiveEngine(db_path=db_path, config_dir=config_dir) as engine:
+        engine.register_stream_sink(_print_delta)
         engine.register_output_sink(_print_output)
         engine.configure_stream(current_stream, audience_mode="partial_unknown")
         engine.configure_stream(

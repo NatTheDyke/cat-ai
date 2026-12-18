@@ -25,6 +25,7 @@ class PurgeReport:
     beliefs_purged: int
     episodes_purged: int
     traces_purged: int
+    reminders_purged: int = 0
     wal_truncated: bool = True
 
 
@@ -61,7 +62,7 @@ class PrivacyManager:
         and cognitive_traces — then run PRAGMA wal_checkpoint(TRUNCATE).
         """
         if not event_ids:
-            return PurgeReport((), 0, 0, 0, 0, 0, 0, 0, 0, 0, True)
+            return PurgeReport((), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, True)
 
         now_iso = to_utc_iso(now or utc_now())
         descendants = await self._store.collect_descendants(event_ids)
@@ -71,6 +72,7 @@ class PrivacyManager:
         action_ids = descendants.get("action_record", set())
         conf_ids = descendants.get("pending_confirmation", set())
         watch_ids = descendants.get("watch_item", set())
+        reminder_ids = descendants.get("reminder", set())
         belief_ids = descendants.get("belief_assertion", set())
         episode_ids = descendants.get("ltm_episode", set())
         trace_row_ids = descendants.get("cognitive_trace", set())
@@ -82,6 +84,7 @@ class PrivacyManager:
             | action_ids
             | conf_ids
             | watch_ids
+            | reminder_ids
             | belief_ids
             | episode_ids
             | trace_row_ids
@@ -163,6 +166,38 @@ class PrivacyManager:
                 stm_ids,
                 [now_iso],
             )
+        reminders_purged = 0
+        if reminder_ids:
+            reminders_purged += await _wipe(
+                """
+                UPDATE reminders
+                SET text = '', status = 'deleted', tombstoned_at = ?
+                WHERE reminder_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                reminder_ids,
+                [now_iso],
+            )
+        if stm_ids:
+            reminders_purged += await _wipe(
+                """
+                UPDATE reminders
+                SET text = '', status = 'deleted', tombstoned_at = ?
+                WHERE source_event_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                stm_ids,
+                [now_iso],
+            )
+        if goal_ids:
+            reminders_purged += await _wipe(
+                """
+                UPDATE reminders
+                SET text = '', status = 'deleted', tombstoned_at = ?
+                WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                goal_ids,
+                [now_iso],
+            )
+
         beliefs_purged = await _wipe(
             """
             UPDATE belief_assertions
@@ -238,6 +273,7 @@ class PrivacyManager:
             beliefs_purged=beliefs_purged,
             episodes_purged=episodes_purged,
             traces_purged=traces_purged,
+            reminders_purged=reminders_purged,
             wal_truncated=wal_truncated,
         )
 

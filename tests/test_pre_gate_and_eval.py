@@ -15,9 +15,8 @@ from cat_ai.eval.single_moe_baseline import (
     HeuristicMockRunner,
     SingleMoEBaselineRunner,
     Stage01MicroGateRunner,
-    build_stage1_messages,
 )
-from cat_ai.perception.micro_gate import MicroGate
+from cat_ai.perception.micro_gate import MicroGate, build_stage1_messages
 from cat_ai.perception.pre_gate import evaluate_pre_gate
 from cat_ai.runtime.llama_client import LlamaServerClient
 from cat_ai.schemas import (
@@ -473,6 +472,80 @@ async def test_stage1_empty_agenda_unlatched_blocks_unsolicited_engage() -> None
             in_active_latch=False,
         )
         assert out_agenda.result.decision == "E"
+
+
+async def test_stage1_low_mass_routes_to_note_not_interrupt() -> None:
+    """Review N5: when candidate_mass is low (unsure), route to N (Stage 2 decides), never blind E."""
+    cfg = load_config("config")
+    now = utc_now()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id_slot": 0,
+                "choices": [
+                    {
+                        "message": {"content": "Sure"},
+                        "finish_reason": "length",
+                        "logprobs": {
+                            "content": [
+                                {
+                                    "token": "Sure",
+                                    "logprob": -0.02,
+                                    "top_logprobs": [
+                                        {"token": "Sure", "logprob": -0.02},
+                                        {"token": "E", "logprob": -4.5},
+                                        {"token": "S", "logprob": -5.0},
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "timings": {"cache_n": 100, "prompt_n": 15, "predicted_n": 1},
+            },
+        )
+
+    sit_latched = SituationalState(
+        stream_id="room:kitchen",
+        audience_mode="partial_unknown",
+        floor_holder_person_id="self",
+        last_ai_utterance_at=now - timedelta(seconds=5),
+        updated_at=now,
+    )
+    agenda = AttentionAgenda(items=(), updated_at=now)
+    async with LlamaServerClient(
+        base_url="http://mock", transport=httpx.MockTransport(handler)
+    ) as client:
+        gate = MicroGate(
+            client=client,
+            role_config=cfg.models.current_profile.roles["perception_micro"],
+            salience_config=cfg.salience,
+        )
+        out = await gate.evaluate(
+            percept=_make_percept("Wait what?", stream_id="room:kitchen"),
+            speaker_label="Alice",
+            situation=sit_latched,
+            recent_history=(),
+            agenda=agenda,
+            in_active_latch=True,
+        )
+        assert out.result.low_confidence_fallback is True
+        assert out.result.decision == "N"
+
+
+def test_eval_cli_blocks_show_errors_on_test_split_by_default(monkeypatch) -> None:
+    """Review S1: --show-errors refuses held-out test split unless explicitly overridden."""
+    import sys
+
+    import pytest
+
+    from cat_ai.eval.harness import cli_main
+
+    monkeypatch.setattr(sys, "argv", ["cat-ai-eval", "--split", "test", "--show-errors"])
+    with pytest.raises(SystemExit, match="Refusing --show-errors on held-out 'test'"):
+        cli_main()
 
 
 def test_statistical_helpers() -> None:

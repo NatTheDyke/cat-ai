@@ -234,6 +234,8 @@ async def test_llama_client_unified_thinking_cap_capped_and_uncapped() -> None:
         assert "json_schema" in body_cmp
         assert "<|im_start|>assistant\n<think>\n" in body_cmp["prompt"]
         assert "[Thinking budget reached.]" in body_cmp["prompt"]
+        # Review E1 nit: Qwen3 closes thinking with </think> plus TWO newlines
+        assert body_cmp["prompt"].endswith("</think>\n\n")
         # Ensure injected </think> inside reasoning was stripped so only 1 closing </think> exists!
         assert body_cmp["prompt"].count("</think>") == 1
 
@@ -263,3 +265,68 @@ async def test_llama_client_unified_thinking_cap_capped_and_uncapped() -> None:
             )
         ]
         assert deltas == []
+
+
+async def test_llama_client_streams_json_deltas_for_both_zero_and_capped_thinking() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8"))
+        if path == "/apply-template":
+            return httpx.Response(200, json={"prompt": "<|im_start|>assistant\n"})
+        if path == "/completion":
+            assert body["stream"] is True
+            sse = (
+                'data: {"content":"{\\"stance\\":\\"respond\\",\\"streamable_reply\\":\\"Hel","stop":false}\n\n'
+                'data: {"content":"lo!\\"}","stop":true,"stop_type":"eos"}\n\n'
+            )
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8")
+            )
+        if body.get("chat_template_kwargs", {}).get("enable_thinking"):
+            sse = (
+                'data: {"choices":[{"delta":{"reasoning_content":"r1 "},"finish_reason":null}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"{"},"finish_reason":null}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8")
+            )
+        sse = (
+            'data: {"choices":[{"delta":{"content":"{\\"stance\\":\\"respond\\",\\"streamable_reply\\":\\"Hi"},"finish_reason":null}]}\n\n'
+            'data: {"choices":[{"delta":{"content":" there!\\"}"},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8")
+        )
+
+    async with LlamaServerClient(
+        base_url="http://mock", transport=httpx.MockTransport(handler)
+    ) as client:
+        chunks0: list[str] = []
+
+        async def _c0(c: str) -> None:
+            chunks0.append(c)
+
+        r0 = await client.chat_complete_with_thinking_cap(
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_cap_tokens=0,
+            id_slot=1,
+            on_content_delta=_c0,
+        )
+        assert len(chunks0) == 2
+        assert "Hi there!" in r0.content
+
+        chunks1: list[str] = []
+
+        async def _c1(c: str) -> None:
+            chunks1.append(c)
+
+        r1 = await client.chat_complete_with_thinking_cap(
+            messages=[{"role": "user", "content": "hi"}],
+            thinking_cap_tokens=16,
+            id_slot=1,
+            on_content_delta=_c1,
+        )
+        assert len(chunks1) == 2
+        assert "Hello!" in r1.content

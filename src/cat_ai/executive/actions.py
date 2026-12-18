@@ -91,3 +91,21 @@ class ActionLedger:
 
     async def get(self, action_id: UUID) -> ActionRecord | None:
         return await self._store.get_action_record(action_id)
+
+    async def recover_stuck_executing(self, *, now: datetime | None = None) -> list[ActionRecord]:
+        """
+        Startup crash recovery (Review N4): transition any non-tombstoned action left in
+        EXECUTING across a process crash into OUTCOME_UNKNOWN so it is never stranded.
+        """
+        ts = now or utc_now()
+        stuck = await self._store.list_actions_by_state(ActionState.EXECUTING)
+        recovered: list[ActionRecord] = []
+        for act in stuck:
+            updated = await self.transition(
+                act,
+                ActionState.OUTCOME_UNKNOWN,
+                receipt_summary="interrupted_by_restart_while_executing",
+                now=ts,
+            )
+            recovered.append(updated)
+        return recovered
