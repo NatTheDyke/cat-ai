@@ -4,7 +4,7 @@ C0 known-defect regressions (docs/phase2_runtime_refactor_plan.md §4, C0).
 Each test asserts the CORRECT behavior. Open defects are marked `xfail(strict=True)`; the
 fix commit named in each marker must remove it, and an unexpected pass fails the suite so a
 fix can never land silently. Tests whose defect is fixed stay here as plain regressions
-(L1-P3 and R-OUT1, fixed in C1).
+(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4, fixed in C2).
 """
 
 from __future__ import annotations
@@ -537,18 +537,18 @@ async def test_m1_p3_fixed_repeat_pattern_completes_or_rejects_fast(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# H1-P3 (OUTSTANDING_ISSUES.md §2.1) reproductions D1-D4
+# H1-P3 (OUTSTANDING_ISSUES.md §2.1) reproductions D1-D4. Since C2 (remediation 1, verified
+# ownership floor), D1, D2 and D4 pass as regressions; D3 stays an xfail for C3.
 #   D1 / D2: unverified speaker (0.60 / 0.78) claiming OWNER -> goal survives Day+2 sweep
 #   D3:      clean OWNER goal echoing a recalled, expiring external_untrusted belief
 #   D4:      post-restart reload of the D2 goal into a clean, untainted prompt
 # ---------------------------------------------------------------------------
 
 _H1_REASON = (
-    "H1-P3: untrusted-derived goals are exempt from the retention sweep via "
-    "_is_protected_owner and omitted from untrusted descendants "
-    "(memory/privacy.py:1378-1394, 2120-2131, 2260-2293), low-confidence speakers are "
-    "stamped as goal owners (engine.py:6003-6015), and reloaded goals carry no label "
-    "(executive/goals.py:254-307). Remove in C2/C3."
+    "H1-P3: untrusted-derived goals of a verified protected owner are exempt from the "
+    "retention sweep via _is_protected_owner and omitted from untrusted descendants "
+    "(memory/privacy.py:1378-1394, 2120-2131, 2260-2293), and reloaded goals carry no label "
+    "(executive/goals.py:254-307). Remove in C3."
 )
 
 
@@ -608,10 +608,6 @@ _UNVERIFIED_CASES = pytest.mark.parametrize(
 )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="H1-P3 remediation 1: engine.py:6003-6015 stamps owner_person_id below 0.80. Remove in C2.",
-)
 @_UNVERIFIED_CASES
 async def test_h1_p3_d1_d2_unverified_speaker_is_not_goal_owner(
     tmp_path: Path, case: str, confidence: float
@@ -624,7 +620,6 @@ async def test_h1_p3_d1_d2_unverified_speaker_is_not_goal_owner(
         await engine.close()
 
 
-@pytest.mark.xfail(strict=True, reason=_H1_REASON)
 @_UNVERIFIED_CASES
 async def test_h1_p3_d1_d2_unverified_owner_goal_expires_with_source(
     tmp_path: Path, case: str, confidence: float
@@ -708,7 +703,6 @@ async def test_h1_p3_d3_clean_owner_goal_echoing_expiring_untrusted_belief(
             assert canary.encode() not in blob
 
 
-@pytest.mark.xfail(strict=True, reason=_H1_REASON)
 async def test_h1_p3_d4_restart_never_launders_untrusted_goal_into_clean_prompt(
     tmp_path: Path,
 ) -> None:

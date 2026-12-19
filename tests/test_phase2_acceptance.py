@@ -6682,7 +6682,8 @@ async def test_audit_p2_m2_unexecuted_untrusted_proposals_swept_on_protected_own
         (blocked as `PROPOSED` + `PendingConfirmation`).
       - Verifies Case A (WITHOUT `sweep_expired_confirmations`), Case B (AFTER
         `sweep_expired_confirmations` marks `state='cancelled'`), AND Case C (low-confidence
-        `OWNER` `0.45` tool proposal).
+        `OWNER` `0.45` tool proposal). Since Phase 2 refactor C2 (H1-P3 remediation 1), Case C
+        goals are unowned and wiped with their expiring source turn.
       - After Day +2 `sweep_expired_retention`: `0` leaked canary bytes across `.db`/`.db-wal`/
         `.db-shm` (`wal_truncated is True`), `0` surviving `pending_confirmations`, `0` surviving
         `source_anchors` on Cases A & B, while Alice's protected `OWNER` goal AND her clean
@@ -7034,7 +7035,9 @@ async def test_audit_p2_m2_unexecuted_untrusted_proposals_swept_on_protected_own
         ) as cur:
             g_low_45_id = UUID(str((await cur.fetchone())[0]))
         g_low_45 = await engine_c.store.get_goal(g_low_45_id)
-        assert g_low_45 is not None and g_low_45.owner_person_id == "alice"
+        # H1-P3 remediation 1 (Phase 2 refactor C2): an unverified (< 0.80) claim of OWNER
+        # identity does not make the goal owned, and so retention-protected, by that person.
+        assert g_low_45 is not None and g_low_45.owner_person_id is None
         low_45_actions = await engine_c.actions.list_for_goal(g_low_45_id)
         assert len(low_45_actions) == 1
         assert low_45_actions[0].state == ActionState.DENIED
@@ -7055,7 +7058,7 @@ async def test_audit_p2_m2_unexecuted_untrusted_proposals_swept_on_protected_own
         low_76_goals = engine_c.goals.active_goals_for_stream("room:m2_lowconf_76")
         assert len(low_76_goals) == 1
         g_low_76 = low_76_goals[0]
-        assert g_low_76.owner_person_id == "alice"
+        assert g_low_76.owner_person_id is None
         low_76_actions = await engine_c.actions.list_for_goal(g_low_76.goal_id)
         assert len(low_76_actions) == 1
         assert low_76_actions[0].state == ActionState.PROPOSED
@@ -7074,8 +7077,9 @@ async def test_audit_p2_m2_unexecuted_untrusted_proposals_swept_on_protected_own
         assert engine_c.goals.pending_confirmations_for_stream("room:m2_lowconf_76", now=t0_c) == ()
         assert await engine_c.store.get_action_record(low_45_actions[0].action_id) is None
         assert await engine_c.store.get_action_record(low_76_actions[0].action_id) is None
-        assert await engine_c.store.get_goal(g_low_45_id) is not None
-        assert await engine_c.store.get_goal(g_low_76.goal_id) is not None
+        # Unowned (unverified) goals derived from the expiring turn are no longer protected.
+        assert await engine_c.store.get_goal(g_low_45_id) is None
+        assert await engine_c.store.get_goal(g_low_76.goal_id) is None
 
         db_cb, wal_cb, shm_cb = _live_db_wal_shm_bytes(db_c)
         assert wal_cb == b""
