@@ -93,6 +93,18 @@ from cat_ai.runtime.inference_queue import (
 )
 from cat_ai.runtime.llama_client import LlamaServerClient
 from cat_ai.runtime.turn_control import TurnControl
+from cat_ai.runtime.turn_types import (
+    CONTINUE_TURN,
+    ExecutiveContext,
+    PerceptionResult,
+    TurnContext,
+    TurnState,
+    WorkerDeliberation,
+    WorkerReentryAdmission,
+    WorkerReentryContext,
+    WorkerTurnContext,
+    _ContinueTurn,
+)
 from cat_ai.runtime.wiring import build_engine_components
 from cat_ai.schemas.common import (
     ActionState,
@@ -1238,26 +1250,78 @@ class CognitiveEngine:
         pre: Any,
         turn_abort: asyncio.Event,
     ) -> OutgoingAction | None:
+        """
+        The foreground turn after admission and Stage 0, as explicit phases (C7): perception,
+        first executive pass, commitment resolution, optional second pass and dispatch. Each
+        phase may end the turn; the phases share `TurnState` for what later ones
+        replace (see `runtime/turn_types.py`).
+        """
+        ctx = TurnContext(
+            percept=percept,
+            sit=sit,
+            ident=ident,
+            event_id=event_id,
+            vis_scope=vis_scope,
+            effective_capture=effective_capture,
+            is_ephemeral=is_ephemeral,
+            forget_candidate=forget_candidate,
+            persisted_to_stm=persisted_to_stm,
+            persist_stm_cb=persist_stm_cb,
+            current_window_turn=current_window_turn,
+            percept_label=percept_label,
+            percept_fragment=percept_fragment,
+            recent_before_raw=recent_before_raw,
+            recent_admitted=recent_admitted,
+            history_for_context=history_for_context,
+            window_event_ids_for_context=window_event_ids_for_context,
+            window_fragments=window_fragments,
+            allowed_scopes=allowed_scopes,
+            pre=pre,
+            turn_abort=turn_abort,
+        )
+        st = TurnState()
+        perc = await self._fg_perception(ctx)
+        if not isinstance(perc, PerceptionResult):
+            return perc
+        ex = await self._fg_first_pass(ctx, perc, st)
+        if not isinstance(ex, ExecutiveContext):
+            return ex
+        result = await self._fg_resolve_commitment(ctx, perc, ex, st)
+        if result is not CONTINUE_TURN:
+            return result
+        result = await self._fg_second_pass(ctx, perc, ex, st)
+        if result is not CONTINUE_TURN:
+            return result
+        return await self._fg_dispatch(ctx, perc, ex, st)
+
+    async def _fg_perception(
+        self, ctx: TurnContext
+    ) -> PerceptionResult | OutgoingAction | None:
+        """
+        Foreground phase 1, perception: Stage 1 / Stage 2 on Slot 0, watch matching, the
+        ephemeral forget route, Stage 2 traces, the N-gate, private watch lanes and the public
+        re-parse. Returns the turn's result when the turn ends here.
+        """
         # Stage 1 & Stage 2 on Pinned Slot 0 via InferenceQueue (A1 private watch lane, A4 prefix reservation)
         active_agenda = self.agenda.eligible_agenda(
-            situation=sit,
-            allowed_scopes=allowed_scopes,
-            now=percept.timestamp,
+            situation=ctx.sit,
+            allowed_scopes=ctx.allowed_scopes,
+            now=ctx.percept.timestamp,
         )
         # CRITICAL-2: On PRIVATE_ONLY / private:<speaker> turns, NEVER allow another person's
         # watch item to observe or match this speaker's private utterance!
-        if vis_scope.startswith("private:") or any(
-            sc.startswith("private:") for sc in percept_label.visibility_constraints
+        if ctx.vis_scope.startswith("private:") or any(
+            sc.startswith("private:") for sc in ctx.percept_label.visibility_constraints
         ):
             active_agenda = AttentionAgenda(
                 items=tuple(
                     w
                     for w in active_agenda.items
-                    if ident.person_id is not None and w.owner_person_id == ident.person_id
+                    if ctx.ident.person_id is not None and w.owner_person_id == ctx.ident.person_id
                 ),
                 updated_at=active_agenda.updated_at,
             )
-        private_agenda_present = sit.audience_mode != "private_dm" and any(
+        private_agenda_present = ctx.sit.audience_mode != "private_dm" and any(
             w.visibility_scope.startswith("private:") or w.delivery_policy == "private_dm_only"
             for w in active_agenda.items
         )
@@ -1277,21 +1341,21 @@ class CognitiveEngine:
         # Compute whether the admitted prompt context contains NO_STORE fragments (ADD-3)
         stage0_bundle_preview, _ = assemble_context_bundle(
             purpose="perception_preview",
-            situation=sit,
-            allowed_scopes=tuple(dict.fromkeys([*allowed_scopes, vis_scope])),
-            fragments=[percept_fragment, *window_fragments],
+            situation=ctx.sit,
+            allowed_scopes=tuple(dict.fromkeys([*ctx.allowed_scopes, ctx.vis_scope])),
+            fragments=[ctx.percept_fragment, *ctx.window_fragments],
             allow_no_store=True,
-            now=percept.timestamp,
+            now=ctx.percept.timestamp,
         )
         perception_trace_capture = (
             CapturePolicy.NO_STORE
             if (
-                is_ephemeral
-                or forget_candidate
+                ctx.is_ephemeral
+                or ctx.forget_candidate
                 or private_agenda_present
                 or not label_permits_persistence(stage0_bundle_preview.effective_label)
             )
-            else effective_capture
+            else ctx.effective_capture
         )
 
         # Estimate & trim Slot 0 prompt inputs to Slot 0's input budget before acquiring Slot 0 (MEDIUM-5 / P10)
@@ -1315,25 +1379,25 @@ class CognitiveEngine:
         slot0_fixed_chars = (
             1800
             + sum(len(w.description) + 40 for w in active_agenda.items)
-            + len(ident.display_name)
+            + len(ctx.ident.display_name)
             + 16
         )
         slot0_avail_chars = max(slot0_max_chars - slot0_fixed_chars, 256)
         slot0_content = slot0_role.truncate_to_input_budget(
-            percept.content, server=profile.server
+            ctx.percept.content, server=profile.server
         )
         latest_char_cap = max(int(slot0_avail_chars * 0.75), 256)
         if len(slot0_content) > latest_char_cap:
             slot0_content = slot0_content[:latest_char_cap] + "\n...[truncated to Slot 0 budget]"
         slot0_percept = (
-            percept.model_copy(update={"content": slot0_content})
-            if slot0_content != percept.content
-            else percept
+            ctx.percept.model_copy(update={"content": slot0_content})
+            if slot0_content != ctx.percept.content
+            else ctx.percept
         )
         rem_hist_chars = max(slot0_avail_chars - len(slot0_content), 0)
         trimmed_hist_rev: list[str] = []
         used_hist_chars = 0
-        for h_line in reversed(history_for_context):
+        for h_line in reversed(ctx.history_for_context):
             if used_hist_chars >= rem_hist_chars:
                 break
             remaining = rem_hist_chars - used_hist_chars
@@ -1355,7 +1419,7 @@ class CognitiveEngine:
             _estimate_prompt_tokens(stage1_preview_chars), slot0_max_prompt_tokens
         )
         slot0_prefix_key = (
-            f"slot0:{percept.stream_id}:rev{sit.audience_revision}:priv={int(private_agenda_present)}"
+            f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:priv={int(private_agenda_present)}"
         )
 
         try:
@@ -1367,36 +1431,36 @@ class CognitiveEngine:
                 thinking_tokens=0,
                 template_overhead=128,
                 prefix_key=slot0_prefix_key,
-                abort_event=turn_abort,
+                abort_event=ctx.turn_abort,
             ) as slot0_res:
-                if pre.route == "stage1_micro_gate":
+                if ctx.pre.route == "stage1_micro_gate":
                     gate_out = await self.micro_gate.evaluate(
                         percept=slot0_percept,
-                        speaker_label=ident.display_name,
-                        situation=sit,
+                        speaker_label=ctx.ident.display_name,
+                        situation=ctx.sit,
                         recent_history=slot0_history,
                         agenda=active_agenda,
-                        in_active_latch=pre.addressed_to_ai,
+                        in_active_latch=ctx.pre.addressed_to_ai,
                         abort_event=slot0_res.abort_event,
                     )
-                    if slot0_res.abort_event.is_set() or self.privacy.any_parent_fenced([event_id]):
+                    if slot0_res.abort_event.is_set() or self.privacy.any_parent_fenced([ctx.event_id]):
                         return None
                     stage1_msgs = gate_out.stage1_messages
                     matched_watches = list(
                         dict.fromkeys(
                             [
                                 *gate_out.matched_watch_items,
-                                *detect_matched_watch_items(percept, active_agenda),
+                                *detect_matched_watch_items(ctx.percept, active_agenda),
                             ]
                         )
                     )
                     gate_decision = gate_out.result.decision
                     low_confidence_fallback = gate_out.result.low_confidence_fallback
                     await self.store.record_trace(
-                        trace_id=percept.trace_id,
-                        event_id=event_id,
+                        trace_id=ctx.percept.trace_id,
+                        event_id=ctx.event_id,
                         context_event_ids=list(
-                            dict.fromkeys([*window_event_ids_for_context, *private_agenda_src_ids])
+                            dict.fromkeys([*ctx.window_event_ids_for_context, *private_agenda_src_ids])
                         ),
                         stage="stage1_micro_gate",
                         payload=gate_out.result.model_dump(mode="json"),
@@ -1414,24 +1478,24 @@ class CognitiveEngine:
                 else:
                     # Direct addressed turn: match private watch hints deterministically in code,
                     # and run Stage 2 via clean public parse (ZERO private watch text in prompt — M1!)
-                    matched_watches = list(detect_matched_watch_items(percept, active_agenda))
+                    matched_watches = list(detect_matched_watch_items(ctx.percept, active_agenda))
                     if private_agenda_present:
                         stage2_saw_private_watches = False
                         parsed = await self.full_parser.parse_public(
                             agenda=active_agenda,
                             recent_history=slot0_history,
-                            latest_line=f"{ident.display_name}: {slot0_content}",
-                            floor_holder=sit.floor_holder_person_id,
+                            latest_line=f"{ctx.ident.display_name}: {slot0_content}",
+                            floor_holder=ctx.sit.floor_holder_person_id,
                             in_active_latch=True,
-                            allowed_scopes=allowed_scopes,
+                            allowed_scopes=ctx.allowed_scopes,
                             abort_event=slot0_res.abort_event,
                         )
                     else:
                         stage1_msgs = build_stage1_messages(
                             agenda=active_agenda,
                             recent_history=slot0_history,
-                            latest_line=f"{ident.display_name}: {slot0_content}",
-                            floor_holder=sit.floor_holder_person_id,
+                            latest_line=f"{ctx.ident.display_name}: {slot0_content}",
+                            floor_holder=ctx.sit.floor_holder_person_id,
                             in_active_latch=True,
                         )
                         parsed = await self.full_parser.parse(
@@ -1440,10 +1504,10 @@ class CognitiveEngine:
                             abort_event=slot0_res.abort_event,
                         )
 
-                if slot0_res.abort_event.is_set() or self.privacy.any_parent_fenced([event_id]):
+                if slot0_res.abort_event.is_set() or self.privacy.any_parent_fenced([ctx.event_id]):
                     self.inference_queue.set_release_hint(slot0_res, aborted=True)
                     return None
-                if not private_agenda_present and not is_ephemeral and not forget_candidate:
+                if not private_agenda_present and not ctx.is_ephemeral and not ctx.forget_candidate:
                     self.inference_queue.set_release_hint(
                         slot0_res, resident_tokens=slot0_prompt_tokens
                     )
@@ -1492,7 +1556,7 @@ class CognitiveEngine:
             w
             for w in matched_watches
             if (w.delivery_policy == "private_dm_only" or w.visibility_scope.startswith("private:"))
-            and sit.audience_mode != "private_dm"
+            and ctx.sit.audience_mode != "private_dm"
         ]
         public_watches = [w for w in matched_watches if w not in private_watches]
         matched_watch_src_ids = list(
@@ -1512,53 +1576,53 @@ class CognitiveEngine:
             forget_scopes = tuple(
                 dict.fromkeys(
                     [
-                        *allowed_scopes,
-                        vis_scope,
+                        *ctx.allowed_scopes,
+                        ctx.vis_scope,
                         *(
-                            [f"private:{ident.person_id}"]
-                            if ident.person_id and ident.identity_confidence >= 0.80
+                            [f"private:{ctx.ident.person_id}"]
+                            if ctx.ident.person_id and ctx.ident.identity_confidence >= 0.80
                             else []
                         ),
                     ]
                 )
             )
             return await self._handle_forget_request(
-                percept=percept,
-                sit=sit,
-                ident=ident,
+                percept=ctx.percept,
+                sit=ctx.sit,
+                ident=ctx.ident,
                 parsed=parsed,
                 allowed_scopes=forget_scopes,
-                vis_scope=vis_scope,
-                forget_event_id=event_id,
-                was_persisted_to_stm=persisted_to_stm,
+                vis_scope=ctx.vis_scope,
+                forget_event_id=ctx.event_id,
+                was_persisted_to_stm=ctx.persisted_to_stm,
             )
 
         # Confirmed NOT a forget request -> record deferred RAM turn and persist held STM row if permitted (MEDIUM-1)
-        if forget_candidate:
-            if not self.privacy.any_parent_fenced([event_id]):
-                self.world_state.record_turn(current_window_turn)
-            if not is_ephemeral:
-                await persist_stm_cb()
+        if ctx.forget_candidate:
+            if not self.privacy.any_parent_fenced([ctx.event_id]):
+                self.world_state.record_turn(ctx.current_window_turn)
+            if not ctx.is_ephemeral:
+                await ctx.persist_stm_cb()
 
         stage2_ctx_ids = list(
             dict.fromkeys(
-                [*window_event_ids_for_context, *private_agenda_src_ids, *matched_watch_src_ids]
+                [*ctx.window_event_ids_for_context, *private_agenda_src_ids, *matched_watch_src_ids]
             )
         )
         # M1 / CRITICAL-1: NEVER write parsed_json or shared-room trace when private_agenda_present or NO_STORE!
         stage2_trace_cap = (
             CapturePolicy.NO_STORE
             if (
-                is_ephemeral
+                ctx.is_ephemeral
                 or private_agenda_present
                 or bool(private_watches)
                 or not label_permits_persistence(stage0_bundle_preview.effective_label)
             )
-            else effective_capture
+            else ctx.effective_capture
         )
         await self.store.record_trace(
-            trace_id=percept.trace_id,
-            event_id=event_id,
+            trace_id=ctx.percept.trace_id,
+            event_id=ctx.event_id,
             context_event_ids=stage2_ctx_ids,
             stage="stage2_full_parse",
             payload=parsed.model_dump(mode="json"),
@@ -1569,20 +1633,20 @@ class CognitiveEngine:
         # were exposed, `stage2_full_parse` is already stored in `cognitive_traces` WITH full
         # `trace_context_events` linkage so both explicit forget and retention sweeps purge it cleanly!
         if (
-            not is_ephemeral
+            not ctx.is_ephemeral
             and not private_watches
             and not private_agenda_present
-            and not window_event_ids_for_context
+            and not ctx.window_event_ids_for_context
             and stage2_trace_cap != CapturePolicy.NO_STORE
             and label_permits_persistence(stage0_bundle_preview.effective_label)
         ):
             await self.store.update_short_term_event_parsed(
-                event_id, parsed.model_dump(mode="json")
+                ctx.event_id, parsed.model_dump(mode="json")
             )
 
         # On N decision, stay silent unless low-mass AND Stage 2 confirms direct request or WatchItem match
         if gate_decision == "N":
-            allow_engage = pre.addressed_to_ai or bool(active_agenda.items)
+            allow_engage = ctx.pre.addressed_to_ai or bool(active_agenda.items)
             should_escalate = (
                 low_confidence_fallback
                 and allow_engage
@@ -1606,15 +1670,15 @@ class CognitiveEngine:
         # Mark matched WatchItems fired (never persisting fired_at to SQLite on NO_STORE turns)
         for watch in matched_watches:
             await self.agenda.mark_fired(
-                watch.watch_id, now=percept.timestamp, persist=(not is_ephemeral)
+                watch.watch_id, now=ctx.percept.timestamp, persist=(not ctx.is_ephemeral)
             )
 
         private_by_owner: dict[str, list[WatchItem]] = {}
         for watch in private_watches:
             private_by_owner.setdefault(watch.owner_person_id, []).append(watch)
 
-        is_direct_ai_turn = (pre.route == "direct_full_parse") or (
-            pre.addressed_to_ai and parsed.target_kind == "self"
+        is_direct_ai_turn = (ctx.pre.route == "direct_full_parse") or (
+            ctx.pre.addressed_to_ai and parsed.target_kind == "self"
         )
 
         # Case B: Unaddressed ambient turn matching ONLY private_dm_only watch item(s) (A1, P12)
@@ -1622,19 +1686,19 @@ class CognitiveEngine:
             # Evict Slot 0 private-lane cache before leaving perception
             self.inference_queue.evict_resident_cache(slot0_role.id_slot)
             return await self._handle_ambient_private_watches(
-                percept=percept,
-                sit=sit,
-                ident=ident,
-                event_id=event_id,
-                effective_capture=effective_capture,
-                is_ephemeral=is_ephemeral,
-                percept_label=percept_label,
+                percept=ctx.percept,
+                sit=ctx.sit,
+                ident=ctx.ident,
+                event_id=ctx.event_id,
+                effective_capture=ctx.effective_capture,
+                is_ephemeral=ctx.is_ephemeral,
+                percept_label=ctx.percept_label,
                 private_by_owner=private_by_owner,
-                recent_admitted=recent_admitted,
-                recent_before_raw=recent_before_raw,
-                allowed_scopes=allowed_scopes,
+                recent_admitted=ctx.recent_admitted,
+                recent_before_raw=ctx.recent_before_raw,
+                allowed_scopes=ctx.allowed_scopes,
                 parsed=parsed,
-                turn_abort=turn_abort,
+                turn_abort=ctx.turn_abort,
             )
 
         # If Stage 2 ran in the private matching lane (ambient with private watches) AND a public
@@ -1651,16 +1715,16 @@ class CognitiveEngine:
                         output_tokens=slot0_role.max_tokens,
                         thinking_tokens=0,
                         template_overhead=128,
-                        prefix_key=f"slot0:{percept.stream_id}:rev{sit.audience_revision}:pub",
-                        abort_event=turn_abort,
+                        prefix_key=f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:pub",
+                        abort_event=ctx.turn_abort,
                     ) as pub_slot:
                         public_parsed = await self.full_parser.parse_public(
                             agenda=active_agenda,
                             recent_history=slot0_history,
-                            latest_line=f"{ident.display_name}: {slot0_content}",
-                            floor_holder=sit.floor_holder_person_id,
-                            in_active_latch=pre.addressed_to_ai,
-                            allowed_scopes=allowed_scopes,
+                            latest_line=f"{ctx.ident.display_name}: {slot0_content}",
+                            floor_holder=ctx.sit.floor_holder_person_id,
+                            in_active_latch=ctx.pre.addressed_to_ai,
+                            allowed_scopes=ctx.allowed_scopes,
                             abort_event=pub_slot.abort_event,
                         )
                 except ReservationAbortedError:
@@ -1673,7 +1737,7 @@ class CognitiveEngine:
             else:
                 public_parsed = parsed.model_copy(
                     update={
-                        "topic_summary": percept.content.strip()[:120] or "User request",
+                        "topic_summary": ctx.percept.content.strip()[:120] or "User request",
                         "memory_queries": [],
                     }
                 )
@@ -1682,52 +1746,68 @@ class CognitiveEngine:
         # Deliver isolated out-of-band private DM nudge(s) per owner, keep main reply in stream!
         if private_by_owner:
             await self._emit_out_of_band_private_watches(
-                percept=percept,
-                event_id=event_id,
-                is_ephemeral=is_ephemeral,
-                percept_label=percept_label,
+                percept=ctx.percept,
+                event_id=ctx.event_id,
+                is_ephemeral=ctx.is_ephemeral,
+                percept_label=ctx.percept_label,
                 private_by_owner=private_by_owner,
             )
 
+        return PerceptionResult(
+            private_agenda_present=private_agenda_present,
+            private_watches=private_watches,
+            public_watches=public_watches,
+            public_watch_src_ids=public_watch_src_ids,
+            public_parsed=public_parsed,
+        )
+
+    async def _fg_first_pass(
+        self, ctx: TurnContext, perc: PerceptionResult, st: TurnState
+    ) -> ExecutiveContext | OutgoingAction | None:
+        """
+        Foreground phase 2, first executive pass: output target and scopes, recall, the broad
+        and restricted bundles, taint, snapshot and budget, then the first deliberation and its
+        trace. Returns the turn's result when the turn ends here.
+        """
         # Determine final output stream target & audience scopes:
         # If capture_policy==PRIVATE_ONLY on a shared room produced private:<speaker>, route output
         # to dm:<speaker> rather than leaking private:<speaker> into the shared room (ADD-2, P2).
-        stream_target = percept.stream_id
-        output_sit = sit
-        output_allowed_scopes = allowed_scopes
+        stream_target = ctx.percept.stream_id
+        output_sit = ctx.sit
+        output_allowed_scopes = ctx.allowed_scopes
         if (
-            vis_scope.startswith("private:")
-            and vis_scope not in allowed_scopes
-            and ident.person_id is not None
-            and vis_scope == f"private:{ident.person_id}"
+            ctx.vis_scope.startswith("private:")
+            and ctx.vis_scope not in ctx.allowed_scopes
+            and ctx.ident.person_id is not None
+            and ctx.vis_scope == f"private:{ctx.ident.person_id}"
         ):
-            stream_target = f"dm:{ident.person_id}"
-            output_sit = self._ensure_private_dm_situation(stream_target, ident.person_id)
+            stream_target = f"dm:{ctx.ident.person_id}"
+            output_sit = self._ensure_private_dm_situation(stream_target, ctx.ident.person_id)
             output_allowed_scopes = await self._allowed_scopes_for_stream(output_sit)
 
         # Adaptive audience-filtered MemoryMerger recall across STM FTS5, 3-time Beliefs & LTM Episodes (C5/C7)
         recall_world_time = self._optional_aware_dt(
-            percept.structured_payload.get("world_time_utc")
+            ctx.percept.structured_payload.get("world_time_utc")
         )
         recall_belief_time = self._optional_aware_dt(
-            percept.structured_payload.get("belief_time_utc")
+            ctx.percept.structured_payload.get("belief_time_utc")
         )
         base_recall_ctx = MemoryQueryContext(
-            queries=tuple(public_parsed.memory_queries),
+            queries=tuple(perc.public_parsed.memory_queries),
             allowed_scopes=output_allowed_scopes,
             stream_id=stream_target,
             world_time_utc=recall_world_time,
             belief_time_utc=recall_belief_time,
-            now=percept.timestamp,
-            intent=public_parsed.intent,
+            now=ctx.percept.timestamp,
+            intent=perc.public_parsed.intent,
             max_fragments=8,
             max_chars=3200,
-            skip_ids=frozenset({event_id}),
+            skip_ids=frozenset({ctx.event_id}),
         )
-        recall_packet = await self.memory_merger.recall(base_recall_ctx)
-        recalled_fragments: list[ContextFragment] = list(recall_packet.fragments)
-        recalled_event_ids: list[str] = list(recall_packet.recalled_ids)
-        has_untrusted_mem = bool(recall_packet.has_untrusted or recall_packet.context_tainted)
+        st.recall_packet = await self.memory_merger.recall(base_recall_ctx)
+        st.recalled_fragments = list(st.recall_packet.fragments)
+        recalled_event_ids: list[str] = list(st.recall_packet.recalled_ids)
+        st.has_untrusted_mem = bool(st.recall_packet.has_untrusted or st.recall_packet.context_tainted)
 
         public_watch_fragments = tuple(
             ContextFragment(
@@ -1736,826 +1816,820 @@ class CognitiveEngine:
                 content=w.description,
                 label=label_from_watch_item(w),
             )
-            for w in public_watches
+            for w in perc.public_watches
         )
 
         # R-IF1: the goal and pending-confirmation text the Executive sees is labelled context.
         goal_context_frags = self.goals.context_fragments(
-            stream_target, allowed_scopes=output_allowed_scopes, now=percept.timestamp
+            stream_target, allowed_scopes=output_allowed_scopes, now=ctx.percept.timestamp
         )
 
         # Assemble BOTH:
         # 1. `broad_bundle` (conversational context: current request + admitted window + explicit
         #    recalls + public watches + active goals / pending confirmations)
         # 2. `commitment_bundle` (restricted commitment context: ONLY current request + explicit refs, ZERO window!)
-        broad_bundle, _dropped_broad = assemble_context_bundle(
+        st.broad_bundle, _dropped_broad = assemble_context_bundle(
             purpose="executive_broad",
             situation=output_sit,
             allowed_scopes=output_allowed_scopes,
             fragments=[
-                percept_fragment,
-                *window_fragments,
-                *recalled_fragments,
+                ctx.percept_fragment,
+                *ctx.window_fragments,
+                *st.recalled_fragments,
                 *public_watch_fragments,
                 *goal_context_frags,
             ],
             allow_no_store=True,
-            now=percept.timestamp,
+            now=ctx.percept.timestamp,
         )
         handle_map, goals_block, pending_conf_block = self._render_goal_context(
             stream_target,
-            bundle=broad_bundle,
+            bundle=st.broad_bundle,
             allowed_scopes=output_allowed_scopes,
-            now=percept.timestamp,
+            now=ctx.percept.timestamp,
         )
-        admitted_goal_frags = _goal_context_fragments_of(broad_bundle)
-        commitment_bundle = build_restricted_commitment_bundle(
+        admitted_goal_frags = _goal_context_fragments_of(st.broad_bundle)
+        st.commitment_bundle = build_restricted_commitment_bundle(
             situation=output_sit,
             allowed_scopes=output_allowed_scopes,
-            current_request=percept_fragment,
-            explicit_refs=[*recalled_fragments, *public_watch_fragments],
-            now=percept.timestamp,
+            current_request=ctx.percept_fragment,
+            explicit_refs=[*st.recalled_fragments, *public_watch_fragments],
+            now=ctx.percept.timestamp,
         )
 
         # Keep admitted prompt lines strictly aligned with fragments that survived label/expiry filtering!
         admitted_window_lines = tuple(
-            f.content for f in broad_bundle.fragments if f.kind == "window_turn"
+            f.content for f in st.broad_bundle.fragments if f.kind == "window_turn"
         )
-        admitted_recalled_lines = [
-            f.content for f in broad_bundle.fragments if f.kind == "recalled_memory"
+        st.admitted_recalled_lines = [
+            f.content for f in st.broad_bundle.fragments if f.kind == "recalled_memory"
         ]
         admitted_window_turns = tuple(
             t
-            for t in recent_admitted
-            if any(f.fragment_id == t.event_id for f in broad_bundle.fragments)
+            for t in ctx.recent_admitted
+            if any(f.fragment_id == t.event_id for f in st.broad_bundle.fragments)
         )
 
-        broad_is_ephemeral = is_ephemeral or not label_permits_persistence(
-            broad_bundle.effective_label
+        st.broad_is_ephemeral = ctx.is_ephemeral or not label_permits_persistence(
+            st.broad_bundle.effective_label
         )
-        broad_trace_capture = (
-            CapturePolicy.NO_STORE if broad_is_ephemeral else effective_capture
+        st.broad_trace_capture = (
+            CapturePolicy.NO_STORE if st.broad_is_ephemeral else ctx.effective_capture
         )
 
         # Content Dependency IDs (DERIVATION_EDGES)
-        broad_source_ids = list(
-            dict.fromkeys([event_id, *broad_bundle.effective_label.source_ids])
+        st.broad_source_ids = list(
+            dict.fromkeys([ctx.event_id, *st.broad_bundle.effective_label.source_ids])
         )
-        if self.privacy.any_parent_fenced(broad_source_ids):
+        if self.privacy.any_parent_fenced(st.broad_source_ids):
             return None
 
         # Complete 4-source taint computation (incl. label taint propagation across recall/window)
-        context_tainted, taint_sources = compute_turn_taint(
-            recent_turns=recent_before_raw,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
+        st.context_tainted, st.taint_sources = compute_turn_taint(
+            recent_turns=ctx.recent_before_raw,
+            speaker_permission=ctx.ident.permission_tier,
+            identity_confidence=ctx.ident.identity_confidence,
             has_untrusted_memory=(
-                has_untrusted_mem or broad_bundle.effective_label.context_tainted
+                st.has_untrusted_mem or st.broad_bundle.effective_label.context_tainted
             ),
         )
-        if broad_bundle.effective_label.context_tainted and not context_tainted:
-            context_tainted = True
-            taint_sources = (*taint_sources, "labelled_context_taint")
+        if st.broad_bundle.effective_label.context_tainted and not st.context_tainted:
+            st.context_tainted = True
+            st.taint_sources = (*st.taint_sources, "labelled_context_taint")
 
         exec_role = self.config.models.current_profile.roles["executive"]
-        budget = select_thinking_budget(public_parsed, exec_role)
+        budget = select_thinking_budget(perc.public_parsed, exec_role)
         effective_read_tier = audience_capped_read_tier(
             sit=output_sit,
-            ident=ident,
+            ident=ctx.ident,
             allowed_scopes=output_allowed_scopes,
-            recent_turns=recent_before_raw,
+            recent_turns=ctx.recent_before_raw,
         )
 
         _can_read_entity = self.policy.entity_read_filter(
-            permission_tier=effective_read_tier, speaker_person_id=ident.person_id
+            permission_tier=effective_read_tier, speaker_person_id=ctx.ident.person_id
         )
 
         snapshot = self.world_state.format_present_snapshot(
-            percept.stream_id,
-            now=percept.timestamp,
+            ctx.percept.stream_id,
+            now=ctx.percept.timestamp,
             entity_filter=_can_read_entity,
         )
 
-        safe_default_summary = (
-            (percept.content.strip()[:120] or "User request")
+        st.safe_default_summary = (
+            (ctx.percept.content.strip()[:120] or "User request")
             if (
-                private_watches
-                or private_agenda_present
-                or broad_is_ephemeral
-                or bool(window_event_ids_for_context)
+                perc.private_watches
+                or perc.private_agenda_present
+                or st.broad_is_ephemeral
+                or bool(ctx.window_event_ids_for_context)
             )
-            else public_parsed.topic_summary
+            else perc.public_parsed.topic_summary
         )
 
         # Exposure IDs (TRACE_CONTEXT_EVENTS) vs. Content Dependency IDs (DERIVATION_EDGES)
-        exec_ctx_ids = list(
+        st.exec_ctx_ids = list(
             dict.fromkeys(
                 [
-                    *window_event_ids_for_context,
+                    *ctx.window_event_ids_for_context,
                     *recalled_event_ids,
-                    *public_watch_src_ids,
-                    *broad_bundle.effective_label.source_ids,
-                    *(str(w.watch_id) for w in public_watches),
+                    *perc.public_watch_src_ids,
+                    *st.broad_bundle.effective_label.source_ids,
+                    *(str(w.watch_id) for w in perc.public_watches),
                     *(str(gid) for gid in handle_map.values()),
                 ]
             )
         )
-        exec_res = await self._deliberate_with_optional_stream(
+        st.exec_res = await self._deliberate_with_optional_stream(
             stream_target=stream_target,
             target_sit=output_sit,
             target_allowed_scopes=output_allowed_scopes,
-            stream_label=broad_bundle.effective_label,
-            source_event_ids=broad_source_ids,
+            stream_label=st.broad_bundle.effective_label,
+            source_event_ids=st.broad_source_ids,
             present_snapshot=snapshot,
             active_goals_block=goals_block,
             recent_history=admitted_window_lines,
-            recalled_snippets=tuple(admitted_recalled_lines[:8]),
-            speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
-            utterance=percept.content,
+            recalled_snippets=tuple(st.admitted_recalled_lines[:8]),
+            speaker_header=f"{ctx.ident.display_name} ({ctx.ident.permission_tier.value})",
+            utterance=ctx.percept.content,
             thinking_budget=budget,
-            context_tainted=context_tainted,
-            taint_sources=taint_sources,
+            context_tainted=st.context_tainted,
+            taint_sources=st.taint_sources,
             pending_confirmations_block=pending_conf_block,
-            owner_person_id=ident.person_id,
-            turn_abort=turn_abort,
-            now=percept.timestamp,
+            owner_person_id=ctx.ident.person_id,
+            turn_abort=ctx.turn_abort,
+            now=ctx.percept.timestamp,
         )
-        if exec_res.aborted or turn_abort.is_set() or self.privacy.any_parent_fenced(broad_source_ids):
+        if st.exec_res.aborted or ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(st.broad_source_ids):
             return None
 
         await self.store.record_trace(
-            trace_id=percept.trace_id,
-            event_id=event_id,
-            context_event_ids=exec_ctx_ids,
+            trace_id=ctx.percept.trace_id,
+            event_id=ctx.event_id,
+            context_event_ids=st.exec_ctx_ids,
             stage="executive_plan",
             payload={
-                "output": exec_res.output.model_dump(mode="json"),
-                "context_tainted": context_tainted,
-                "taint_sources": list(taint_sources),
-                "ungrounded_claim": exec_res.ungrounded_claim_detected,
-                "streamed_chars": exec_res.streamed_chars,
-                "input_trimmed": exec_res.input_trimmed,
-                "wall_ms": round(exec_res.wall_ms, 1),
+                "output": st.exec_res.output.model_dump(mode="json"),
+                "context_tainted": st.context_tainted,
+                "taint_sources": list(st.taint_sources),
+                "ungrounded_claim": st.exec_res.ungrounded_claim_detected,
+                "streamed_chars": st.exec_res.streamed_chars,
+                "input_trimmed": st.exec_res.input_trimmed,
+                "wall_ms": round(st.exec_res.wall_ms, 1),
             },
-            capture_policy=broad_trace_capture,
+            capture_policy=st.broad_trace_capture,
         )
 
-        out = exec_res.output
+        st.out = st.exec_res.output
 
+        return ExecutiveContext(
+            stream_target=stream_target,
+            output_sit=output_sit,
+            output_allowed_scopes=output_allowed_scopes,
+            base_recall_ctx=base_recall_ctx,
+            public_watch_fragments=public_watch_fragments,
+            handle_map=handle_map,
+            goals_block=goals_block,
+            pending_conf_block=pending_conf_block,
+            admitted_goal_frags=admitted_goal_frags,
+            admitted_window_lines=admitted_window_lines,
+            admitted_window_turns=admitted_window_turns,
+            exec_role=exec_role,
+            budget=budget,
+            can_read_entity=_can_read_entity,
+            snapshot=snapshot,
+        )
+
+    async def _fg_resolve_commitment(
+        self,
+        ctx: TurnContext,
+        perc: PerceptionResult,
+        ex: ExecutiveContext,
+        st: TurnState,
+    ) -> _ContinueTurn | OutgoingAction | None:
+        """
+        Foreground phase 3, commitment resolution: observe-only, the restricted commitment pass
+        and goal association for a first-pass output (deferred across an escalation).
+        """
         # Never create a new GoalRecord on ObserveOnlyOutput (still honor authorized cancellations)
-        if isinstance(out, ObserveOnlyOutput):
-            await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
+        if isinstance(st.out, ObserveOnlyOutput):
+            await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
             watch_label = self._resolve_commitment_label(
-                out=out,
-                commitment_bundle=commitment_bundle,
-                admitted_window_turns=admitted_window_turns,
-                speaker_person_id=ident.person_id,
-                goal_fragments=admitted_goal_frags,
+                out=st.out,
+                commitment_bundle=st.commitment_bundle,
+                admitted_window_turns=ex.admitted_window_turns,
+                speaker_person_id=ctx.ident.person_id,
+                goal_fragments=ex.admitted_goal_frags,
             )
             await self._register_watch_proposals(
-                out=out,
+                out=st.out,
                 active_goal_id=None,
-                percept=percept,
-                ident=ident,
-                vis_scope=vis_scope,
-                context_tainted=context_tainted,
+                percept=ctx.percept,
+                ident=ctx.ident,
+                vis_scope=ctx.vis_scope,
+                context_tainted=st.context_tainted,
                 commitment_label=watch_label,
-                ephemeral=(is_ephemeral or not label_permits_persistence(watch_label)),
+                ephemeral=(ctx.is_ephemeral or not label_permits_persistence(watch_label)),
             )
             return None
 
-        def _bind_goal_abort(goal_obj: GoalRecord) -> None:
-            self._turns.register_goal_abort(goal_obj.goal_id, turn_abort)
-            live = self.goals.get_goal(goal_obj.goal_id)
-            if (
-                live is None
-                or live.status not in ACTIVE_GOAL_STATUSES
-                or live.goal_version != goal_obj.goal_version
-            ):
-                turn_abort.set()
-
-        request_summary = percept.content.strip()[:120] or "User request"
-
-        def _eligible_goal_summary(final_out: object, isolated: bool) -> str:
-            """
-            C2 commitment provenance: the summary a new goal is stored with. A summary the
-            restricted commitment pass produced is formed in the authorized context and kept.
-            Any other candidate (the deliberation's own summary, or one carried across
-            escalation) must pass `goal_summary_is_eligible`; otherwise the goal is summarized
-            by the current request, which is always in the restricted context.
-            """
-            own = getattr(final_out, "goal_summary", None)
-            if own and isolated:
-                return str(own)
-            candidate = str(own or safe_default_summary)
-            if goal_summary_is_eligible(
-                candidate,
-                commitment_bundle=commitment_bundle,
-                admitted_window_turns=admitted_window_turns,
-                goal_fragments=admitted_goal_frags,
-                speaker_person_id=ident.person_id,
-            ):
-                return candidate
-            return request_summary
-
-        async def _observe_after_restricted_pass(
-            obs: ObserveOnlyOutput, restricted_label: InformationLabel
-        ) -> None:
-            """
-            R-ISO1: a restricted commitment pass that decides `observe_only` is honored exactly as
-            a fresh `observe_only` (no GoalRecord; authorized cancellations and watch proposals
-            only), labelled with the restricted context it was generated from. Goal creation is
-            deferred across escalation, so no goal can exist here; any that somehow does is closed
-            exactly as the escalation copies close one.
-            """
-            await self._apply_cancel_handles(out=obs, handle_map=handle_map, ident=ident)
-            await self._register_watch_proposals(
-                out=obs,
-                active_goal_id=active_goal.goal_id if active_goal is not None else None,
-                percept=percept,
-                ident=ident,
-                vis_scope=vis_scope,
-                context_tainted=context_tainted,
-                commitment_label=restricted_label,
-                ephemeral=(is_ephemeral or not label_permits_persistence(restricted_label)),
-            )
-            if (
-                active_goal is not None
-                and goal_created_here
-                and not self.goals.has_open_confirmations(
-                    active_goal.goal_id, now=percept.timestamp
-                )
-            ):
-                await self._update_goal_status(active_goal.goal_id, "completed")
+        st.request_summary = ctx.percept.content.strip()[:120] or "User request"
 
         # Defer goal creation across Pass-1 EscalateThinkOutput / RequestMoreMemoryOutput so
         # broad Pass-1 goals are NEVER pre-created or leaked before Pass-2 narrowing (H4).
-        active_goal: GoalRecord | None = None
-        goal_created_here = False
-        commitment_label: InformationLabel = commitment_bundle.effective_label
-        commitment_isolated = False
-        commitment_ephemeral = (
-            is_ephemeral
-            or not label_permits_persistence(commitment_label)
-            or broad_is_ephemeral
+        st.active_goal = None
+        st.goal_created_here = False
+        st.commitment_label = st.commitment_bundle.effective_label
+        st.commitment_isolated = False
+        st.commitment_ephemeral = (
+            ctx.is_ephemeral
+            or not label_permits_persistence(st.commitment_label)
+            or st.broad_is_ephemeral
         )
-        if isinstance(out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
-            await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
-            safe_default_summary = getattr(out, "goal_summary", None) or safe_default_summary
+        if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
+            await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
+            st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
         else:
             # Resolve Restricted Commitment Context BEFORE creating goals/grants/watches/writes (A2, P2, P3)
-            out, exec_res, commitment_label, commitment_isolated = (
+            st.out, st.exec_res, st.commitment_label, st.commitment_isolated = (
                 await self._isolate_durable_commitment_if_needed(
-                    out=out,
-                    exec_res=exec_res,
-                    broad_bundle=broad_bundle,
-                    commitment_bundle=commitment_bundle,
-                    admitted_window_turns=admitted_window_turns,
-                    goal_fragments=admitted_goal_frags,
-                    stream_target=stream_target,
-                    output_sit=output_sit,
-                    output_allowed_scopes=output_allowed_scopes,
-                    snapshot=snapshot,
-                    goals_block=goals_block,
-                    pending_conf_block=pending_conf_block,
-                    ident=ident,
-                    percept=percept,
-                    budget=budget,
-                    context_tainted=context_tainted,
-                    taint_sources=taint_sources,
-                    turn_abort=turn_abort,
+                    out=st.out,
+                    exec_res=st.exec_res,
+                    broad_bundle=st.broad_bundle,
+                    commitment_bundle=st.commitment_bundle,
+                    admitted_window_turns=ex.admitted_window_turns,
+                    goal_fragments=ex.admitted_goal_frags,
+                    stream_target=ex.stream_target,
+                    output_sit=ex.output_sit,
+                    output_allowed_scopes=ex.output_allowed_scopes,
+                    snapshot=ex.snapshot,
+                    goals_block=ex.goals_block,
+                    pending_conf_block=ex.pending_conf_block,
+                    ident=ctx.ident,
+                    percept=ctx.percept,
+                    budget=ex.budget,
+                    context_tainted=st.context_tainted,
+                    taint_sources=st.taint_sources,
+                    turn_abort=ctx.turn_abort,
                 )
             )
             if (
-                exec_res.aborted
-                or turn_abort.is_set()
-                or self.privacy.any_parent_fenced(broad_source_ids)
+                st.exec_res.aborted
+                or ctx.turn_abort.is_set()
+                or self.privacy.any_parent_fenced(st.broad_source_ids)
             ):
                 return None
 
             # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
             # this pass: observe-only ends the turn without a goal, and an escalation keeps
             # goal creation deferred to the second pass (H4).
-            if commitment_isolated and isinstance(out, ObserveOnlyOutput):
-                await _observe_after_restricted_pass(out, commitment_label)
+            if st.commitment_isolated and isinstance(st.out, ObserveOnlyOutput):
+                await self._fg_observe_after_restricted_pass(ctx, ex, st, st.out, st.commitment_label)
                 return None
-            if commitment_isolated and isinstance(
-                out, (EscalateThinkOutput, RequestMoreMemoryOutput)
+            if st.commitment_isolated and isinstance(
+                st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)
             ):
-                await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
-                safe_default_summary = getattr(out, "goal_summary", None) or safe_default_summary
+                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
+                st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
             else:
-                commitment_ephemeral = (
-                    is_ephemeral
-                    or not label_permits_persistence(commitment_label)
-                    or (broad_is_ephemeral and not commitment_isolated)
+                st.commitment_ephemeral = (
+                    ctx.is_ephemeral
+                    or not label_permits_persistence(st.commitment_label)
+                    or (st.broad_is_ephemeral and not st.commitment_isolated)
                 )
                 commitment_extra_parents = tuple(
-                    sid for sid in commitment_label.source_ids if sid and sid != event_id
+                    sid for sid in st.commitment_label.source_ids if sid and sid != ctx.event_id
                 )
 
                 # Resolve goal_op with strictly isolated commitment lineage (CRITICAL-1, P3!)
-                active_goal, goal_created_here = await self._apply_goal_ops(
-                    out=out,
-                    handle_map=handle_map,
-                    stream_id=stream_target,
-                    output_sit=output_sit,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    source_event_id=event_id,
+                st.active_goal, st.goal_created_here = await self._apply_goal_ops(
+                    out=st.out,
+                    handle_map=ex.handle_map,
+                    stream_id=ex.stream_target,
+                    output_sit=ex.output_sit,
+                    ident=ctx.ident,
+                    vis_scope=ctx.vis_scope,
+                    source_event_id=ctx.event_id,
                     commitment_parent_ids=commitment_extra_parents,
-                    commitment_label=commitment_label,
-                    context_tainted=(context_tainted or commitment_bundle.effective_label.context_tainted),
-                    default_summary=safe_default_summary,
-                    ephemeral=commitment_ephemeral,
-                    now=percept.timestamp,
-                    summary=_eligible_goal_summary(out, commitment_isolated),
+                    commitment_label=st.commitment_label,
+                    context_tainted=(st.context_tainted or st.commitment_bundle.effective_label.context_tainted),
+                    default_summary=st.safe_default_summary,
+                    ephemeral=st.commitment_ephemeral,
+                    now=ctx.percept.timestamp,
+                    summary=self._fg_eligible_goal_summary(ctx, ex, st, st.out, st.commitment_isolated),
                 )
-                if active_goal is None or self.privacy.any_parent_fenced(
-                    [*broad_source_ids, str(active_goal.goal_id)]
+                if st.active_goal is None or self.privacy.any_parent_fenced(
+                    [*st.broad_source_ids, str(st.active_goal.goal_id)]
                 ):
                     return None
-                _bind_goal_abort(active_goal)
-                if turn_abort.is_set():
+                self._fg_bind_goal_abort(ctx, st.active_goal)
+                if ctx.turn_abort.is_set():
                     return None
 
                 await self._register_watch_proposals(
-                    out=out,
-                    active_goal_id=active_goal.goal_id,
-                    percept=percept,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    context_tainted=context_tainted,
-                    commitment_label=commitment_label,
-                    ephemeral=commitment_ephemeral,
+                    out=st.out,
+                    active_goal_id=st.active_goal.goal_id,
+                    percept=ctx.percept,
+                    ident=ctx.ident,
+                    vis_scope=ctx.vis_scope,
+                    context_tainted=st.context_tainted,
+                    commitment_label=st.commitment_label,
+                    ephemeral=st.commitment_ephemeral,
                 )
 
+        return CONTINUE_TURN
+
+    async def _fg_second_pass(
+        self,
+        ctx: TurnContext,
+        perc: PerceptionResult,
+        ex: ExecutiveContext,
+        st: TurnState,
+    ) -> _ContinueTurn | OutgoingAction | None:
+        """
+        Foreground phase 4, the optional second pass: one bounded thinking escalation or memory
+        escalation (rebuilding the deliberation context), each with its own commitment
+        resolution and goal association, and the clarify cap.
+        """
         # Bounded 1-step deeper thinking escalation
-        if isinstance(out, EscalateThinkOutput):
-            deep_budget = exec_role.thinking_budgets.get("complex", 768)
-            exec_res = await self._deliberate_with_optional_stream(
-                stream_target=stream_target,
-                target_sit=output_sit,
-                target_allowed_scopes=output_allowed_scopes,
-                stream_label=broad_bundle.effective_label,
-                source_event_ids=broad_source_ids,
-                present_snapshot=snapshot,
-                active_goals_block=goals_block,
-                recent_history=admitted_window_lines,
-                recalled_snippets=tuple(admitted_recalled_lines[:8]),
-                speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
-                utterance=percept.content,
+        if isinstance(st.out, EscalateThinkOutput):
+            deep_budget = ex.exec_role.thinking_budgets.get("complex", 768)
+            st.exec_res = await self._deliberate_with_optional_stream(
+                stream_target=ex.stream_target,
+                target_sit=ex.output_sit,
+                target_allowed_scopes=ex.output_allowed_scopes,
+                stream_label=st.broad_bundle.effective_label,
+                source_event_ids=st.broad_source_ids,
+                present_snapshot=ex.snapshot,
+                active_goals_block=ex.goals_block,
+                recent_history=ex.admitted_window_lines,
+                recalled_snippets=tuple(st.admitted_recalled_lines[:8]),
+                speaker_header=f"{ctx.ident.display_name} ({ctx.ident.permission_tier.value})",
+                utterance=ctx.percept.content,
                 thinking_budget=deep_budget,
-                context_tainted=context_tainted,
-                taint_sources=taint_sources,
-                pending_confirmations_block=pending_conf_block,
-                extra_note=f"Deeper pass requested ({out.escalation_reason}). Finalize now.",
-                owner_person_id=ident.person_id,
-                turn_abort=turn_abort,
-                now=percept.timestamp,
+                context_tainted=st.context_tainted,
+                taint_sources=st.taint_sources,
+                pending_confirmations_block=ex.pending_conf_block,
+                extra_note=f"Deeper pass requested ({st.out.escalation_reason}). Finalize now.",
+                owner_person_id=ctx.ident.person_id,
+                turn_abort=ctx.turn_abort,
+                now=ctx.percept.timestamp,
             )
             esc_fence_ids = [
-                *broad_source_ids,
-                *([str(active_goal.goal_id)] if active_goal is not None else []),
+                *st.broad_source_ids,
+                *([str(st.active_goal.goal_id)] if st.active_goal is not None else []),
             ]
             if (
-                exec_res.aborted
-                or turn_abort.is_set()
+                st.exec_res.aborted
+                or ctx.turn_abort.is_set()
                 or self.privacy.any_parent_fenced(esc_fence_ids)
             ):
                 return None
-            out = exec_res.output
+            st.out = st.exec_res.output
             await self.store.record_trace(
-                trace_id=percept.trace_id,
-                event_id=event_id,
-                context_event_ids=exec_ctx_ids,
+                trace_id=ctx.percept.trace_id,
+                event_id=ctx.event_id,
+                context_event_ids=st.exec_ctx_ids,
                 stage="executive_escalated_think",
                 payload={
-                    "output": out.model_dump(mode="json"),
-                    "ungrounded_claim": exec_res.ungrounded_claim_detected,
-                    "streamed_chars": exec_res.streamed_chars,
-                    "wall_ms": round(exec_res.wall_ms, 1),
+                    "output": st.out.model_dump(mode="json"),
+                    "ungrounded_claim": st.exec_res.ungrounded_claim_detected,
+                    "streamed_chars": st.exec_res.streamed_chars,
+                    "wall_ms": round(st.exec_res.wall_ms, 1),
                 },
-                capture_policy=broad_trace_capture,
+                capture_policy=st.broad_trace_capture,
             )
-            if isinstance(out, ObserveOnlyOutput):
-                await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
+            if isinstance(st.out, ObserveOnlyOutput):
+                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
                 watch_label = self._resolve_commitment_label(
-                    out=out,
-                    commitment_bundle=commitment_bundle,
-                    admitted_window_turns=admitted_window_turns,
-                    speaker_person_id=ident.person_id,
-                    goal_fragments=admitted_goal_frags,
+                    out=st.out,
+                    commitment_bundle=st.commitment_bundle,
+                    admitted_window_turns=ex.admitted_window_turns,
+                    speaker_person_id=ctx.ident.person_id,
+                    goal_fragments=ex.admitted_goal_frags,
                 )
                 await self._register_watch_proposals(
-                    out=out,
-                    active_goal_id=active_goal.goal_id if active_goal is not None else None,
-                    percept=percept,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    context_tainted=context_tainted,
+                    out=st.out,
+                    active_goal_id=st.active_goal.goal_id if st.active_goal is not None else None,
+                    percept=ctx.percept,
+                    ident=ctx.ident,
+                    vis_scope=ctx.vis_scope,
+                    context_tainted=st.context_tainted,
                     commitment_label=watch_label,
-                    ephemeral=(is_ephemeral or not label_permits_persistence(watch_label)),
+                    ephemeral=(ctx.is_ephemeral or not label_permits_persistence(watch_label)),
                 )
                 if (
-                    active_goal is not None
-                    and goal_created_here
+                    st.active_goal is not None
+                    and st.goal_created_here
                     and not self.goals.has_open_confirmations(
-                        active_goal.goal_id, now=percept.timestamp
+                        st.active_goal.goal_id, now=ctx.percept.timestamp
                     )
                 ):
-                    await self._update_goal_status(active_goal.goal_id, "completed")
+                    await self._update_goal_status(st.active_goal.goal_id, "completed")
                 return None
 
-            if isinstance(out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
-                await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
-                safe_default_summary = getattr(out, "goal_summary", None) or safe_default_summary
+            if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
+                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
+                st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
             else:
-                out, exec_res, commitment_label, commitment_isolated = (
+                st.out, st.exec_res, st.commitment_label, st.commitment_isolated = (
                     await self._isolate_durable_commitment_if_needed(
-                        out=out,
-                        exec_res=exec_res,
-                        broad_bundle=broad_bundle,
-                        commitment_bundle=commitment_bundle,
-                        admitted_window_turns=admitted_window_turns,
-                        goal_fragments=admitted_goal_frags,
-                        stream_target=stream_target,
-                        output_sit=output_sit,
-                        output_allowed_scopes=output_allowed_scopes,
-                        snapshot=snapshot,
-                        goals_block=goals_block,
-                        pending_conf_block=pending_conf_block,
-                        ident=ident,
-                        percept=percept,
+                        out=st.out,
+                        exec_res=st.exec_res,
+                        broad_bundle=st.broad_bundle,
+                        commitment_bundle=st.commitment_bundle,
+                        admitted_window_turns=ex.admitted_window_turns,
+                        goal_fragments=ex.admitted_goal_frags,
+                        stream_target=ex.stream_target,
+                        output_sit=ex.output_sit,
+                        output_allowed_scopes=ex.output_allowed_scopes,
+                        snapshot=ex.snapshot,
+                        goals_block=ex.goals_block,
+                        pending_conf_block=ex.pending_conf_block,
+                        ident=ctx.ident,
+                        percept=ctx.percept,
                         budget=deep_budget,
-                        context_tainted=context_tainted,
-                        taint_sources=taint_sources,
-                        turn_abort=turn_abort,
+                        context_tainted=st.context_tainted,
+                        taint_sources=st.taint_sources,
+                        turn_abort=ctx.turn_abort,
                     )
                 )
                 if (
-                    exec_res.aborted
-                    or turn_abort.is_set()
+                    st.exec_res.aborted
+                    or ctx.turn_abort.is_set()
                     or self.privacy.any_parent_fenced(esc_fence_ids)
                 ):
                     return None
                 # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
                 # this pass: observe-only ends the turn without a goal, and an escalation keeps
                 # goal creation deferred to the second pass (H4).
-                if commitment_isolated and isinstance(out, ObserveOnlyOutput):
-                    await _observe_after_restricted_pass(out, commitment_label)
+                if st.commitment_isolated and isinstance(st.out, ObserveOnlyOutput):
+                    await self._fg_observe_after_restricted_pass(ctx, ex, st, st.out, st.commitment_label)
                     return None
-                if commitment_isolated and isinstance(
-                    out, (EscalateThinkOutput, RequestMoreMemoryOutput)
+                if st.commitment_isolated and isinstance(
+                    st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)
                 ):
-                    await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
-                    safe_default_summary = getattr(out, "goal_summary", None) or safe_default_summary
+                    await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
+                    st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
                 else:
-                    commitment_ephemeral = (
-                        is_ephemeral
-                        or not label_permits_persistence(commitment_label)
-                        or (broad_is_ephemeral and not commitment_isolated)
+                    st.commitment_ephemeral = (
+                        ctx.is_ephemeral
+                        or not label_permits_persistence(st.commitment_label)
+                        or (st.broad_is_ephemeral and not st.commitment_isolated)
                     )
                     commitment_extra_parents = tuple(
-                        sid for sid in commitment_label.source_ids if sid and sid != event_id
+                        sid for sid in st.commitment_label.source_ids if sid and sid != ctx.event_id
                     )
                     updated_goal, created_esc = await self._apply_goal_ops(
-                        out=out,
-                        handle_map=handle_map,
-                        stream_id=stream_target,
-                        output_sit=output_sit,
-                        ident=ident,
-                        vis_scope=vis_scope,
-                        source_event_id=event_id,
+                        out=st.out,
+                        handle_map=ex.handle_map,
+                        stream_id=ex.stream_target,
+                        output_sit=ex.output_sit,
+                        ident=ctx.ident,
+                        vis_scope=ctx.vis_scope,
+                        source_event_id=ctx.event_id,
                         commitment_parent_ids=commitment_extra_parents,
-                        commitment_label=commitment_label,
+                        commitment_label=st.commitment_label,
                         context_tainted=(
-                            context_tainted or commitment_bundle.effective_label.context_tainted
+                            st.context_tainted or st.commitment_bundle.effective_label.context_tainted
                         ),
-                        default_summary=safe_default_summary,
-                        ephemeral=commitment_ephemeral,
-                        existing_goal=active_goal,
-                        now=percept.timestamp,
-                        summary=_eligible_goal_summary(out, commitment_isolated),
+                        default_summary=st.safe_default_summary,
+                        ephemeral=st.commitment_ephemeral,
+                        existing_goal=st.active_goal,
+                        now=ctx.percept.timestamp,
+                        summary=self._fg_eligible_goal_summary(ctx, ex, st, st.out, st.commitment_isolated),
                     )
                     if updated_goal is None or self.privacy.any_parent_fenced(
-                        [*broad_source_ids, str(updated_goal.goal_id)]
+                        [*st.broad_source_ids, str(updated_goal.goal_id)]
                     ):
                         return None
-                    active_goal = updated_goal
-                    goal_created_here = goal_created_here or created_esc
-                    _bind_goal_abort(active_goal)
-                    if turn_abort.is_set():
+                    st.active_goal = updated_goal
+                    st.goal_created_here = st.goal_created_here or created_esc
+                    self._fg_bind_goal_abort(ctx, st.active_goal)
+                    if ctx.turn_abort.is_set():
                         return None
                     await self._register_watch_proposals(
-                        out=out,
-                        active_goal_id=active_goal.goal_id,
-                        percept=percept,
-                        ident=ident,
-                        vis_scope=vis_scope,
-                        context_tainted=context_tainted,
-                        commitment_label=commitment_label,
-                        ephemeral=commitment_ephemeral,
+                        out=st.out,
+                        active_goal_id=st.active_goal.goal_id,
+                        percept=ctx.percept,
+                        ident=ctx.ident,
+                        vis_scope=ctx.vis_scope,
+                        context_tainted=st.context_tainted,
+                        commitment_label=st.commitment_label,
+                        ephemeral=st.commitment_ephemeral,
                     )
 
         # Bounded 1-step MemoryMerger recall escalation WITH label propagation, audience/expiry
         # revalidation, TRACE_CONTEXT_EVENTS linkage, & taint recomputation (P2 / P2-4 / C7.1 / H4)
-        if isinstance(out, RequestMoreMemoryOutput) and not recall_packet.escalation_used:
+        if isinstance(st.out, RequestMoreMemoryOutput) and not st.recall_packet.escalation_used:
             if (
-                self.world_state.get_situation(stream_target).audience_revision
-                != output_sit.audience_revision
+                self.world_state.get_situation(ex.stream_target).audience_revision
+                != ex.output_sit.audience_revision
             ):
                 return None
             delta_packet = await self.memory_merger.escalate_recall(
-                out.extra_memory_query,
-                base_ctx=base_recall_ctx,
-                previous_packet=recall_packet,
+                st.out.extra_memory_query,
+                base_ctx=ex.base_recall_ctx,
+                previous_packet=st.recall_packet,
                 max_additional_fragments=6,
             )
             if (
-                self.world_state.get_situation(stream_target).audience_revision
-                != output_sit.audience_revision
+                self.world_state.get_situation(ex.stream_target).audience_revision
+                != ex.output_sit.audience_revision
             ):
                 return None
-            recall_packet = merge_memory_packets(recall_packet, delta_packet)
-            recalled_fragments = list(recall_packet.fragments)
-            recalled_event_ids = list(recall_packet.recalled_ids)
+            st.recall_packet = merge_memory_packets(st.recall_packet, delta_packet)
+            st.recalled_fragments = list(st.recall_packet.fragments)
+            recalled_event_ids = list(st.recall_packet.recalled_ids)
 
             # Reassemble BOTH bundles so newly recalled labels, taint, & expiries propagate!
-            broad_bundle, _ = assemble_context_bundle(
+            st.broad_bundle, _ = assemble_context_bundle(
                 purpose="executive_reentry_memory",
-                situation=output_sit,
-                allowed_scopes=output_allowed_scopes,
+                situation=ex.output_sit,
+                allowed_scopes=ex.output_allowed_scopes,
                 fragments=[
-                    percept_fragment,
-                    *window_fragments,
-                    *recalled_fragments,
-                    *public_watch_fragments,
-                    *admitted_goal_frags,
+                    ctx.percept_fragment,
+                    *ctx.window_fragments,
+                    *st.recalled_fragments,
+                    *ex.public_watch_fragments,
+                    *ex.admitted_goal_frags,
                 ],
                 allow_no_store=True,
-                now=percept.timestamp,
+                now=ctx.percept.timestamp,
             )
-            commitment_bundle = build_restricted_commitment_bundle(
-                situation=output_sit,
-                allowed_scopes=output_allowed_scopes,
-                current_request=percept_fragment,
-                explicit_refs=[*recalled_fragments, *public_watch_fragments],
-                now=percept.timestamp,
+            st.commitment_bundle = build_restricted_commitment_bundle(
+                situation=ex.output_sit,
+                allowed_scopes=ex.output_allowed_scopes,
+                current_request=ctx.percept_fragment,
+                explicit_refs=[*st.recalled_fragments, *ex.public_watch_fragments],
+                now=ctx.percept.timestamp,
             )
             if not (
-                label_permitted_for_audience(broad_bundle.effective_label, output_allowed_scopes)
-                and label_not_expired(broad_bundle.effective_label, now=percept.timestamp)
+                label_permitted_for_audience(st.broad_bundle.effective_label, ex.output_allowed_scopes)
+                and label_not_expired(st.broad_bundle.effective_label, now=ctx.percept.timestamp)
             ):
                 return None
-            admitted_recalled_lines = [
-                f.content for f in broad_bundle.fragments if f.kind == "recalled_memory"
+            st.admitted_recalled_lines = [
+                f.content for f in st.broad_bundle.fragments if f.kind == "recalled_memory"
             ]
-            broad_is_ephemeral = is_ephemeral or not label_permits_persistence(
-                broad_bundle.effective_label
+            st.broad_is_ephemeral = ctx.is_ephemeral or not label_permits_persistence(
+                st.broad_bundle.effective_label
             )
-            broad_trace_capture = (
-                CapturePolicy.NO_STORE if broad_is_ephemeral else effective_capture
+            st.broad_trace_capture = (
+                CapturePolicy.NO_STORE if st.broad_is_ephemeral else ctx.effective_capture
             )
-            broad_source_ids = list(
-                dict.fromkeys([event_id, *broad_bundle.effective_label.source_ids])
+            st.broad_source_ids = list(
+                dict.fromkeys([ctx.event_id, *st.broad_bundle.effective_label.source_ids])
             )
-            exec_ctx_ids = list(
+            st.exec_ctx_ids = list(
                 dict.fromkeys(
                     [
-                        *window_event_ids_for_context,
+                        *ctx.window_event_ids_for_context,
                         *recalled_event_ids,
-                        *public_watch_src_ids,
-                        *broad_bundle.effective_label.source_ids,
-                        *(str(w.watch_id) for w in public_watches),
-                        *(str(gid) for gid in handle_map.values()),
+                        *perc.public_watch_src_ids,
+                        *st.broad_bundle.effective_label.source_ids,
+                        *(str(w.watch_id) for w in perc.public_watches),
+                        *(str(gid) for gid in ex.handle_map.values()),
                     ]
                 )
             )
             mem_fence_ids = [
-                *broad_source_ids,
-                *([str(active_goal.goal_id)] if active_goal is not None else []),
+                *st.broad_source_ids,
+                *([str(st.active_goal.goal_id)] if st.active_goal is not None else []),
             ]
             if self.privacy.any_parent_fenced(mem_fence_ids):
                 return None
 
-            has_untrusted_mem = (
-                has_untrusted_mem
-                or recall_packet.has_untrusted
-                or recall_packet.context_tainted
-                or broad_bundle.effective_label.context_tainted
+            st.has_untrusted_mem = (
+                st.has_untrusted_mem
+                or st.recall_packet.has_untrusted
+                or st.recall_packet.context_tainted
+                or st.broad_bundle.effective_label.context_tainted
             )
-            context_tainted, taint_sources = compute_turn_taint(
-                recent_turns=recent_before_raw,
-                speaker_permission=ident.permission_tier,
-                identity_confidence=ident.identity_confidence,
-                has_untrusted_memory=has_untrusted_mem,
+            st.context_tainted, st.taint_sources = compute_turn_taint(
+                recent_turns=ctx.recent_before_raw,
+                speaker_permission=ctx.ident.permission_tier,
+                identity_confidence=ctx.ident.identity_confidence,
+                has_untrusted_memory=st.has_untrusted_mem,
             )
-            if broad_bundle.effective_label.context_tainted and not context_tainted:
-                context_tainted = True
-                taint_sources = (*taint_sources, "labelled_context_taint")
+            if st.broad_bundle.effective_label.context_tainted and not st.context_tainted:
+                st.context_tainted = True
+                st.taint_sources = (*st.taint_sources, "labelled_context_taint")
 
-            reentry_budget = select_thinking_budget(public_parsed, exec_role, is_reentry=True)
-            exec_res = await self._deliberate_with_optional_stream(
-                stream_target=stream_target,
-                target_sit=output_sit,
-                target_allowed_scopes=output_allowed_scopes,
-                stream_label=broad_bundle.effective_label,
-                source_event_ids=broad_source_ids,
-                present_snapshot=snapshot,
-                active_goals_block=goals_block,
-                recent_history=admitted_window_lines,
-                recalled_snippets=tuple(admitted_recalled_lines[:14]),
-                speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
-                utterance=percept.content,
+            reentry_budget = select_thinking_budget(perc.public_parsed, ex.exec_role, is_reentry=True)
+            st.exec_res = await self._deliberate_with_optional_stream(
+                stream_target=ex.stream_target,
+                target_sit=ex.output_sit,
+                target_allowed_scopes=ex.output_allowed_scopes,
+                stream_label=st.broad_bundle.effective_label,
+                source_event_ids=st.broad_source_ids,
+                present_snapshot=ex.snapshot,
+                active_goals_block=ex.goals_block,
+                recent_history=ex.admitted_window_lines,
+                recalled_snippets=tuple(st.admitted_recalled_lines[:14]),
+                speaker_header=f"{ctx.ident.display_name} ({ctx.ident.permission_tier.value})",
+                utterance=ctx.percept.content,
                 thinking_budget=reentry_budget,
-                context_tainted=context_tainted,
-                taint_sources=taint_sources,
-                pending_confirmations_block=pending_conf_block,
-                owner_person_id=ident.person_id,
-                turn_abort=turn_abort,
-                now=percept.timestamp,
+                context_tainted=st.context_tainted,
+                taint_sources=st.taint_sources,
+                pending_confirmations_block=ex.pending_conf_block,
+                owner_person_id=ctx.ident.person_id,
+                turn_abort=ctx.turn_abort,
+                now=ctx.percept.timestamp,
             )
             if (
-                exec_res.aborted
-                or turn_abort.is_set()
+                st.exec_res.aborted
+                or ctx.turn_abort.is_set()
                 or self.privacy.any_parent_fenced(mem_fence_ids)
             ):
                 return None
-            out = exec_res.output
+            st.out = st.exec_res.output
             await self.store.record_trace(
-                trace_id=percept.trace_id,
-                event_id=event_id,
-                context_event_ids=exec_ctx_ids,
+                trace_id=ctx.percept.trace_id,
+                event_id=ctx.event_id,
+                context_event_ids=st.exec_ctx_ids,
                 stage="executive_reentry_memory",
                 payload={
-                    "output": out.model_dump(mode="json"),
-                    "context_tainted": context_tainted,
-                    "taint_sources": list(taint_sources),
-                    "ungrounded_claim": exec_res.ungrounded_claim_detected,
-                    "streamed_chars": exec_res.streamed_chars,
-                    "wall_ms": round(exec_res.wall_ms, 1),
+                    "output": st.out.model_dump(mode="json"),
+                    "context_tainted": st.context_tainted,
+                    "taint_sources": list(st.taint_sources),
+                    "ungrounded_claim": st.exec_res.ungrounded_claim_detected,
+                    "streamed_chars": st.exec_res.streamed_chars,
+                    "wall_ms": round(st.exec_res.wall_ms, 1),
                 },
-                capture_policy=broad_trace_capture,
+                capture_policy=st.broad_trace_capture,
             )
-            if isinstance(out, ObserveOnlyOutput):
-                await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
+            if isinstance(st.out, ObserveOnlyOutput):
+                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
                 watch_label = self._resolve_commitment_label(
-                    out=out,
-                    commitment_bundle=commitment_bundle,
-                    admitted_window_turns=admitted_window_turns,
-                    speaker_person_id=ident.person_id,
-                    goal_fragments=admitted_goal_frags,
+                    out=st.out,
+                    commitment_bundle=st.commitment_bundle,
+                    admitted_window_turns=ex.admitted_window_turns,
+                    speaker_person_id=ctx.ident.person_id,
+                    goal_fragments=ex.admitted_goal_frags,
                 )
                 await self._register_watch_proposals(
-                    out=out,
-                    active_goal_id=active_goal.goal_id if active_goal is not None else None,
-                    percept=percept,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    context_tainted=context_tainted,
+                    out=st.out,
+                    active_goal_id=st.active_goal.goal_id if st.active_goal is not None else None,
+                    percept=ctx.percept,
+                    ident=ctx.ident,
+                    vis_scope=ctx.vis_scope,
+                    context_tainted=st.context_tainted,
                     commitment_label=watch_label,
-                    ephemeral=(is_ephemeral or not label_permits_persistence(watch_label)),
+                    ephemeral=(ctx.is_ephemeral or not label_permits_persistence(watch_label)),
                 )
                 if (
-                    active_goal is not None
-                    and goal_created_here
+                    st.active_goal is not None
+                    and st.goal_created_here
                     and not self.goals.has_open_confirmations(
-                        active_goal.goal_id, now=percept.timestamp
+                        st.active_goal.goal_id, now=ctx.percept.timestamp
                     )
                 ):
-                    await self._update_goal_status(active_goal.goal_id, "completed")
+                    await self._update_goal_status(st.active_goal.goal_id, "completed")
                 return None
 
-            if isinstance(out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
-                await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
+            if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
+                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
             else:
-                out, exec_res, commitment_label, commitment_isolated = (
+                st.out, st.exec_res, st.commitment_label, st.commitment_isolated = (
                     await self._isolate_durable_commitment_if_needed(
-                        out=out,
-                        exec_res=exec_res,
-                        broad_bundle=broad_bundle,
-                        commitment_bundle=commitment_bundle,
-                        admitted_window_turns=admitted_window_turns,
-                        goal_fragments=admitted_goal_frags,
-                        stream_target=stream_target,
-                        output_sit=output_sit,
-                        output_allowed_scopes=output_allowed_scopes,
-                        snapshot=snapshot,
-                        goals_block=goals_block,
-                        pending_conf_block=pending_conf_block,
-                        ident=ident,
-                        percept=percept,
+                        out=st.out,
+                        exec_res=st.exec_res,
+                        broad_bundle=st.broad_bundle,
+                        commitment_bundle=st.commitment_bundle,
+                        admitted_window_turns=ex.admitted_window_turns,
+                        goal_fragments=ex.admitted_goal_frags,
+                        stream_target=ex.stream_target,
+                        output_sit=ex.output_sit,
+                        output_allowed_scopes=ex.output_allowed_scopes,
+                        snapshot=ex.snapshot,
+                        goals_block=ex.goals_block,
+                        pending_conf_block=ex.pending_conf_block,
+                        ident=ctx.ident,
+                        percept=ctx.percept,
                         budget=reentry_budget,
-                        context_tainted=context_tainted,
-                        taint_sources=taint_sources,
-                        turn_abort=turn_abort,
+                        context_tainted=st.context_tainted,
+                        taint_sources=st.taint_sources,
+                        turn_abort=ctx.turn_abort,
                     )
                 )
                 if (
-                    exec_res.aborted
-                    or turn_abort.is_set()
+                    st.exec_res.aborted
+                    or ctx.turn_abort.is_set()
                     or self.privacy.any_parent_fenced(mem_fence_ids)
                 ):
                     return None
                 # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
                 # this pass: observe-only ends the turn without a goal, and an escalation keeps
                 # goal creation deferred to the second pass (H4).
-                if commitment_isolated and isinstance(out, ObserveOnlyOutput):
-                    await _observe_after_restricted_pass(out, commitment_label)
+                if st.commitment_isolated and isinstance(st.out, ObserveOnlyOutput):
+                    await self._fg_observe_after_restricted_pass(ctx, ex, st, st.out, st.commitment_label)
                     return None
-                if commitment_isolated and isinstance(
-                    out, (EscalateThinkOutput, RequestMoreMemoryOutput)
+                if st.commitment_isolated and isinstance(
+                    st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)
                 ):
-                    await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
-                    safe_default_summary = getattr(out, "goal_summary", None) or safe_default_summary
+                    await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
+                    st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
                 else:
-                    commitment_ephemeral = (
-                        is_ephemeral
-                        or not label_permits_persistence(commitment_label)
-                        or (broad_is_ephemeral and not commitment_isolated)
+                    st.commitment_ephemeral = (
+                        ctx.is_ephemeral
+                        or not label_permits_persistence(st.commitment_label)
+                        or (st.broad_is_ephemeral and not st.commitment_isolated)
                     )
                     commitment_extra_parents = tuple(
-                        sid for sid in commitment_label.source_ids if sid and sid != event_id
+                        sid for sid in st.commitment_label.source_ids if sid and sid != ctx.event_id
                     )
                     updated_goal, created_mem = await self._apply_goal_ops(
-                        out=out,
-                        handle_map=handle_map,
-                        stream_id=stream_target,
-                        output_sit=output_sit,
-                        ident=ident,
-                        vis_scope=vis_scope,
-                        source_event_id=event_id,
+                        out=st.out,
+                        handle_map=ex.handle_map,
+                        stream_id=ex.stream_target,
+                        output_sit=ex.output_sit,
+                        ident=ctx.ident,
+                        vis_scope=ctx.vis_scope,
+                        source_event_id=ctx.event_id,
                         commitment_parent_ids=commitment_extra_parents,
-                        commitment_label=commitment_label,
+                        commitment_label=st.commitment_label,
                         context_tainted=(
-                            context_tainted or commitment_bundle.effective_label.context_tainted
+                            st.context_tainted or st.commitment_bundle.effective_label.context_tainted
                         ),
-                        default_summary=safe_default_summary,
-                        ephemeral=commitment_ephemeral,
-                        existing_goal=active_goal,
-                        now=percept.timestamp,
-                        summary=_eligible_goal_summary(out, commitment_isolated),
+                        default_summary=st.safe_default_summary,
+                        ephemeral=st.commitment_ephemeral,
+                        existing_goal=st.active_goal,
+                        now=ctx.percept.timestamp,
+                        summary=self._fg_eligible_goal_summary(ctx, ex, st, st.out, st.commitment_isolated),
                     )
                     if updated_goal is None or self.privacy.any_parent_fenced(
-                        [*broad_source_ids, str(updated_goal.goal_id)]
+                        [*st.broad_source_ids, str(updated_goal.goal_id)]
                     ):
                         return None
-                    active_goal = updated_goal
-                    goal_created_here = goal_created_here or created_mem
-                    _bind_goal_abort(active_goal)
-                    if turn_abort.is_set():
+                    st.active_goal = updated_goal
+                    st.goal_created_here = st.goal_created_here or created_mem
+                    self._fg_bind_goal_abort(ctx, st.active_goal)
+                    if ctx.turn_abort.is_set():
                         return None
                     await self._register_watch_proposals(
-                        out=out,
-                        active_goal_id=active_goal.goal_id,
-                        percept=percept,
-                        ident=ident,
-                        vis_scope=vis_scope,
-                        context_tainted=context_tainted,
-                        commitment_label=commitment_label,
-                        ephemeral=commitment_ephemeral,
+                        out=st.out,
+                        active_goal_id=st.active_goal.goal_id,
+                        percept=ctx.percept,
+                        ident=ctx.ident,
+                        vis_scope=ctx.vis_scope,
+                        context_tainted=st.context_tainted,
+                        commitment_label=st.commitment_label,
+                        ephemeral=st.commitment_ephemeral,
                     )
 
         # If Pass 2 STILL asks to escalate or request memory, clarify cleanly (hard-capped at <= 1!)
-        if isinstance(out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
-            fallback_goal_id = active_goal.goal_id if active_goal is not None else uuid4()
-            if active_goal is not None and not self.goals.has_open_confirmations(
-                active_goal.goal_id, now=percept.timestamp
+        if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
+            fallback_goal_id = st.active_goal.goal_id if st.active_goal is not None else uuid4()
+            if st.active_goal is not None and not self.goals.has_open_confirmations(
+                st.active_goal.goal_id, now=ctx.percept.timestamp
             ):
-                await self._update_goal_status(active_goal.goal_id, "completed")
-            if turn_abort.is_set() or self.privacy.any_parent_fenced(broad_source_ids):
+                await self._update_goal_status(st.active_goal.goal_id, "completed")
+            if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(st.broad_source_ids):
                 return None
             return await self.output.emit(
-                trace_id=percept.trace_id,
+                trace_id=ctx.percept.trace_id,
                 goal_id=fallback_goal_id,
-                target_stream_id=stream_target,
+                target_stream_id=ex.stream_target,
                 text="I need a bit more detail before acting on that—could you clarify?",
-                source_event_ids=broad_source_ids,
-                visibility_scope=vis_scope,
-                persist_efference=(not broad_is_ephemeral),
-                label=broad_bundle.effective_label,
-                expected_audience_revision=output_sit.audience_revision,
-                retention_expires_at=broad_bundle.effective_label.content_expires_at,
-                allowed_scopes=output_allowed_scopes,
-                now=percept.timestamp,
-                abort_event=turn_abort,
+                source_event_ids=st.broad_source_ids,
+                visibility_scope=ctx.vis_scope,
+                persist_efference=(not st.broad_is_ephemeral),
+                label=st.broad_bundle.effective_label,
+                expected_audience_revision=ex.output_sit.audience_revision,
+                retention_expires_at=st.broad_bundle.effective_label.content_expires_at,
+                allowed_scopes=ex.output_allowed_scopes,
+                now=ctx.percept.timestamp,
+                abort_event=ctx.turn_abort,
             )
 
-        if active_goal is None or turn_abort.is_set():
+        return CONTINUE_TURN
+
+    async def _fg_dispatch(
+        self,
+        ctx: TurnContext,
+        perc: PerceptionResult,
+        ex: ExecutiveContext,
+        st: TurnState,
+    ) -> OutgoingAction | None:
+        """
+        Foreground phase 5, dispatch: tool execution with the receipt-grounded re-entry, the
+        asynchronous worker hand-off, or the tool-free streamable reply.
+        """
+        if st.active_goal is None or ctx.turn_abort.is_set():
             return None
 
         # Execute fast MCP tools -> receipt-grounded Executive re-entry (A3, P6, P7, P11)
-        if isinstance(out, ExecuteToolsOutput):
+        if isinstance(st.out, ExecuteToolsOutput):
             outcomes: list[ToolExecutionOutcome] = []
-            current_goal = active_goal
-            for call in out.direct_tool_calls:
-                if turn_abort.is_set() or self.privacy.any_parent_fenced(
-                    [*broad_source_ids, str(current_goal.goal_id)]
+            current_goal = st.active_goal
+            for call in st.out.direct_tool_calls:
+                if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(
+                    [*st.broad_source_ids, str(current_goal.goal_id)]
                 ):
                     return None
                 # Re-check live goal status/version before every call in the batch (P6!)
-                if not commitment_ephemeral:
+                if not st.commitment_ephemeral:
                     refreshed_goal = await self.goals.refresh_goal_from_store(current_goal.goal_id)
                     if (
                         refreshed_goal is None
@@ -2568,116 +2642,116 @@ class CognitiveEngine:
                 call_risk = self.policy.risk_tier_for(call.tool_name)
                 call_is_write = call_risk != ToolRiskTier.READ_ONLY
                 call_label = (
-                    commitment_label if call_is_write else broad_bundle.effective_label
+                    st.commitment_label if call_is_write else st.broad_bundle.effective_label
                 )
                 call_ephemeral = (
-                    commitment_ephemeral
+                    st.commitment_ephemeral
                     if call_is_write
-                    else (is_ephemeral or not label_permits_persistence(call_label))
+                    else (ctx.is_ephemeral or not label_permits_persistence(call_label))
                 )
                 outcome = await self.mcp.execute_call(
                     call=call,
                     goal=current_goal,
-                    speaker_person_id=ident.person_id,
-                    speaker_permission=ident.permission_tier,
-                    identity_confidence=ident.identity_confidence,
-                    context_tainted=context_tainted,
-                    allowed_scopes=output_allowed_scopes,
-                    source_event_id=event_id,
+                    speaker_person_id=ctx.ident.person_id,
+                    speaker_permission=ctx.ident.permission_tier,
+                    identity_confidence=ctx.ident.identity_confidence,
+                    context_tainted=st.context_tainted,
+                    allowed_scopes=ex.output_allowed_scopes,
+                    source_event_id=ctx.event_id,
                     ephemeral=call_ephemeral,
                     effective_label=call_label,
-                    expected_audience_revision=output_sit.audience_revision,
-                    now=percept.timestamp,
+                    expected_audience_revision=ex.output_sit.audience_revision,
+                    now=ctx.percept.timestamp,
                 )
                 if outcome.reason == "purged_by_privacy_fence" or self.privacy.any_parent_fenced(
-                    [*broad_source_ids, str(current_goal.goal_id)]
+                    [*st.broad_source_ids, str(current_goal.goal_id)]
                 ):
                     return None
                 outcomes.append(outcome)
-                if not commitment_ephemeral:
+                if not st.commitment_ephemeral:
                     post_goal = await self.goals.refresh_goal_from_store(current_goal.goal_id)
                     if post_goal is None or post_goal.status not in ACTIVE_GOAL_STATUSES:
                         break
                     current_goal = post_goal
 
-            if turn_abort.is_set() or self.privacy.any_parent_fenced(
-                [*broad_source_ids, str(active_goal.goal_id)]
+            if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(
+                [*st.broad_source_ids, str(st.active_goal.goal_id)]
             ):
                 return None
 
             # Use isolated receipt context if commitment was isolated away from NO_STORE broad window
-            receipt_history = () if commitment_isolated else admitted_window_lines
+            receipt_history = () if st.commitment_isolated else ex.admitted_window_lines
             receipt_recalled = (
                 tuple(
                     f.content
-                    for f in commitment_bundle.fragments
+                    for f in st.commitment_bundle.fragments
                     if f.kind == "recalled_memory"
                 )[:4]
-                if commitment_isolated
-                else tuple(admitted_recalled_lines[:4])
+                if st.commitment_isolated
+                else tuple(st.admitted_recalled_lines[:4])
             )
             # R-IF1: the receipt prompt re-renders the goal block, so its label covers it.
             receipt_handle_map, receipt_goals_block, receipt_label, receipt_goal_frags = (
                 self._goal_context_with_label(
-                    stream_target,
-                    situation=output_sit,
-                    allowed_scopes=output_allowed_scopes,
+                    ex.stream_target,
+                    situation=ex.output_sit,
+                    allowed_scopes=ex.output_allowed_scopes,
                     base_label=(
-                        commitment_label if commitment_isolated else broad_bundle.effective_label
+                        st.commitment_label if st.commitment_isolated else st.broad_bundle.effective_label
                     ),
-                    now=percept.timestamp,
+                    now=ctx.percept.timestamp,
                 )
             )
             receipt_source_ids = list(
-                dict.fromkeys([event_id, *receipt_label.source_ids])
+                dict.fromkeys([ctx.event_id, *receipt_label.source_ids])
             )
-            receipt_ephemeral = is_ephemeral or not label_permits_persistence(receipt_label)
-            receipt_tainted, receipt_taint_sources = context_tainted, taint_sources
+            receipt_ephemeral = ctx.is_ephemeral or not label_permits_persistence(receipt_label)
+            receipt_tainted, receipt_taint_sources = st.context_tainted, st.taint_sources
             if receipt_label.context_tainted and not receipt_tainted:
                 receipt_tainted = True
-                receipt_taint_sources = (*taint_sources, "labelled_context_taint")
+                receipt_taint_sources = (*st.taint_sources, "labelled_context_taint")
             final_res = await self._deliberate_with_optional_stream(
-                stream_target=stream_target,
-                target_sit=output_sit,
-                target_allowed_scopes=output_allowed_scopes,
+                stream_target=ex.stream_target,
+                target_sit=ex.output_sit,
+                target_allowed_scopes=ex.output_allowed_scopes,
                 stream_label=receipt_label,
                 source_event_ids=receipt_source_ids,
                 present_snapshot=self.world_state.format_present_snapshot(
-                    percept.stream_id,
-                    now=percept.timestamp,
-                    entity_filter=_can_read_entity,
+                    ctx.percept.stream_id,
+                    now=ctx.percept.timestamp,
+                    entity_filter=ex.can_read_entity,
                 ),
                 active_goals_block=receipt_goals_block,
                 recent_history=receipt_history,
                 recalled_snippets=receipt_recalled,
-                speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
-                utterance=percept.content,
+                speaker_header=f"{ctx.ident.display_name} ({ctx.ident.permission_tier.value})",
+                utterance=ctx.percept.content,
                 thinking_budget=0,
                 context_tainted=receipt_tainted,
                 taint_sources=receipt_taint_sources,
                 receipts=tuple(outcomes),
-                owner_person_id=ident.person_id,
-                turn_abort=turn_abort,
-                now=percept.timestamp,
+                owner_person_id=ctx.ident.person_id,
+                turn_abort=ctx.turn_abort,
+                now=ctx.percept.timestamp,
             )
             if (
                 final_res.aborted
-                or turn_abort.is_set()
-                or self.privacy.any_parent_fenced([*receipt_source_ids, str(active_goal.goal_id)])
+                or ctx.turn_abort.is_set()
+                or self.privacy.any_parent_fenced([*receipt_source_ids, str(st.active_goal.goal_id)])
             ):
                 return None
 
             receipt_trace_ctx_ids = list(
                 dict.fromkeys(
                     [
-                        *(receipt_source_ids if commitment_isolated else exec_ctx_ids),
+                        *(receipt_source_ids if st.commitment_isolated else st.exec_ctx_ids),
                         *(str(gid) for gid in receipt_handle_map.values()),
                     ]
                 )
             )
             await self.store.record_trace(
-                trace_id=percept.trace_id,
-                event_id=event_id,
+                trace_id=ctx.percept.trace_id,
+                event_id=ctx.event_id,
                 context_event_ids=receipt_trace_ctx_ids,
                 stage="executive_receipt_reply",
                 payload={
@@ -2693,7 +2767,7 @@ class CognitiveEngine:
                     "ungrounded_claim": final_res.ungrounded_claim_detected,
                     "wall_ms": round(final_res.wall_ms, 1),
                 },
-                capture_policy=CapturePolicy.NO_STORE if receipt_ephemeral else effective_capture,
+                capture_policy=CapturePolicy.NO_STORE if receipt_ephemeral else ctx.effective_capture,
             )
 
             # M3 / P11: Replace any hallucinated or missing action-receipt claim deterministically
@@ -2702,7 +2776,7 @@ class CognitiveEngine:
                 reply_text = build_receipt_grounded_fallback(outcomes)
 
             has_open_confs = self.goals.has_open_confirmations(
-                active_goal.goal_id, now=percept.timestamp
+                st.active_goal.goal_id, now=ctx.percept.timestamp
             )
             if (
                 outcomes
@@ -2711,9 +2785,9 @@ class CognitiveEngine:
                 and any(o.action.state == ActionState.SUCCEEDED for o in outcomes)
                 and all(o.action.state != ActionState.OUTCOME_UNKNOWN for o in outcomes)
             ):
-                await self._update_goal_status(active_goal.goal_id, "completed")
+                await self._update_goal_status(st.active_goal.goal_id, "completed")
             elif (
-                goal_created_here
+                st.goal_created_here
                 and outcomes
                 and not has_open_confs
                 and all(o.pending_confirmation is None for o in outcomes)
@@ -2722,227 +2796,293 @@ class CognitiveEngine:
                     for o in outcomes
                 )
             ):
-                await self._update_goal_status(active_goal.goal_id, "cancelled")
+                await self._update_goal_status(st.active_goal.goal_id, "cancelled")
 
             # L1-P3: cancellation, purge or an audience change may land during the receipt trace
             # write. The outcome-based transition above is a CAS from an active status, so it
             # cannot resurrect a cancelled or purged goal; the reply must not go out at all.
-            if turn_abort.is_set() or self.privacy.any_parent_fenced(
-                [*receipt_trace_ctx_ids, str(active_goal.goal_id)]
+            if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(
+                [*receipt_trace_ctx_ids, str(st.active_goal.goal_id)]
             ):
                 return None
 
             eff_receipt_label, eff_receipt_restrictions = (
                 (receipt_label, ())
-                if commitment_isolated
+                if st.commitment_isolated
                 else self._efference_for_reply(
                     reply_text=reply_text,
-                    percept=percept,
-                    percept_label=percept_label,
-                    stream_target=stream_target,
-                    broad_bundle=broad_bundle,
-                    recalled_fragments=recalled_fragments,
-                    public_watch_fragments=public_watch_fragments,
-                    admitted_window_turns=admitted_window_turns,
+                    percept=ctx.percept,
+                    percept_label=ctx.percept_label,
+                    stream_target=ex.stream_target,
+                    broad_bundle=st.broad_bundle,
+                    recalled_fragments=st.recalled_fragments,
+                    public_watch_fragments=ex.public_watch_fragments,
+                    admitted_window_turns=ex.admitted_window_turns,
                     goal_fragments=receipt_goal_frags,
                 )
             )
-            eff_receipt_sources = list(dict.fromkeys([event_id, *eff_receipt_label.source_ids]))
-            eff_receipt_ephemeral = is_ephemeral or not label_permits_persistence(eff_receipt_label)
+            eff_receipt_sources = list(dict.fromkeys([ctx.event_id, *eff_receipt_label.source_ids]))
+            eff_receipt_ephemeral = ctx.is_ephemeral or not label_permits_persistence(eff_receipt_label)
             return await self.output.emit(
-                trace_id=percept.trace_id,
-                goal_id=active_goal.goal_id,
-                target_stream_id=stream_target,
+                trace_id=ctx.percept.trace_id,
+                goal_id=st.active_goal.goal_id,
+                target_stream_id=ex.stream_target,
                 text=reply_text,
                 action_ids=tuple(o.action.action_id for o in outcomes),
                 source_event_ids=eff_receipt_sources,
-                visibility_scope=vis_scope,
+                visibility_scope=ctx.vis_scope,
                 persist_efference=(not eff_receipt_ephemeral),
                 label=eff_receipt_label,
-                expected_audience_revision=output_sit.audience_revision,
+                expected_audience_revision=ex.output_sit.audience_revision,
                 retention_expires_at=eff_receipt_label.content_expires_at,
-                allowed_scopes=output_allowed_scopes,
-                now=percept.timestamp,
-                abort_event=turn_abort,
+                allowed_scopes=ex.output_allowed_scopes,
+                now=ctx.percept.timestamp,
+                abort_event=ctx.turn_abort,
                 efference_restrictions=eff_receipt_restrictions,
             )
 
         # Async Slot 2 Worker Dispatch (`AckAndWorkOutput`): CAS awaiting_worker, emit safe ack,
         # submit isolated worker jobs, and release Slot 1 + stream lock immediately! (C7.1 / P2-1)
-        if isinstance(out, AckAndWorkOutput):
+        if isinstance(st.out, AckAndWorkOutput):
             handoff_label = (
-                commitment_label
-                if commitment_isolated
+                st.commitment_label
+                if st.commitment_isolated
                 else combine_labels(
-                    [broad_bundle.effective_label, commitment_label],
+                    [st.broad_bundle.effective_label, st.commitment_label],
                     retention_class="derived",
                 )
             )
             handoff_sources = list(
-                dict.fromkeys([event_id, *handoff_label.source_ids, str(active_goal.goal_id)])
+                dict.fromkeys([ctx.event_id, *handoff_label.source_ids, str(st.active_goal.goal_id)])
             )
-            cur_output_sit = self.world_state.get_situation(stream_target)
+            cur_output_sit = self.world_state.get_situation(ex.stream_target)
             if (
                 self._turns.closing
-                or turn_abort.is_set()
-                or cur_output_sit.audience_revision != output_sit.audience_revision
+                or ctx.turn_abort.is_set()
+                or cur_output_sit.audience_revision != ex.output_sit.audience_revision
                 or self.privacy.any_parent_fenced(handoff_sources)
-                or not label_permitted_for_audience(handoff_label, output_allowed_scopes)
-                or not label_not_expired(handoff_label, now=percept.timestamp)
+                or not label_permitted_for_audience(handoff_label, ex.output_allowed_scopes)
+                or not label_not_expired(handoff_label, now=ctx.percept.timestamp)
             ):
                 return None
 
             # Transition goal via CAS to status="awaiting_worker" preserving exact goal_version!
             awaiting_goal = await self._update_goal_status(
-                active_goal.goal_id,
+                st.active_goal.goal_id,
                 "awaiting_worker",
                 bump_version=False,
-                expected_version=active_goal.goal_version,
-                now=percept.timestamp,
+                expected_version=st.active_goal.goal_version,
+                now=ctx.percept.timestamp,
             )
             if awaiting_goal is None:
                 return None
-            active_goal = awaiting_goal
-            self._goal_handoff_confidence[active_goal.goal_id] = ident.identity_confidence
+            st.active_goal = awaiting_goal
+            self._goal_handoff_confidence[st.active_goal.goal_id] = ctx.ident.identity_confidence
 
             ack_action: OutgoingAction | None = None
-            reply_text = self._extract_streamable_reply(out)
-            if reply_text is not None and exec_res.ungrounded_claim_detected is not None:
+            reply_text = self._extract_streamable_reply(st.out)
+            if reply_text is not None and st.exec_res.ungrounded_claim_detected is not None:
                 reply_text = build_receipt_grounded_fallback(())
             if reply_text:
                 eff_label, eff_restrictions = self._efference_for_reply(
                     reply_text=reply_text,
-                    percept=percept,
-                    percept_label=percept_label,
-                    stream_target=stream_target,
-                    broad_bundle=broad_bundle,
-                    recalled_fragments=recalled_fragments,
-                    public_watch_fragments=public_watch_fragments,
-                    admitted_window_turns=admitted_window_turns,
-                    goal_fragments=admitted_goal_frags,
+                    percept=ctx.percept,
+                    percept_label=ctx.percept_label,
+                    stream_target=ex.stream_target,
+                    broad_bundle=st.broad_bundle,
+                    recalled_fragments=st.recalled_fragments,
+                    public_watch_fragments=ex.public_watch_fragments,
+                    admitted_window_turns=ex.admitted_window_turns,
+                    goal_fragments=ex.admitted_goal_frags,
                 )
-                eff_sources = list(dict.fromkeys([event_id, *eff_label.source_ids]))
-                eff_ephemeral = is_ephemeral or not label_permits_persistence(eff_label)
+                eff_sources = list(dict.fromkeys([ctx.event_id, *eff_label.source_ids]))
+                eff_ephemeral = ctx.is_ephemeral or not label_permits_persistence(eff_label)
                 ack_action = await self.output.emit(
-                    trace_id=percept.trace_id,
-                    goal_id=active_goal.goal_id,
-                    target_stream_id=stream_target,
+                    trace_id=ctx.percept.trace_id,
+                    goal_id=st.active_goal.goal_id,
+                    target_stream_id=ex.stream_target,
                     text=reply_text,
                     source_event_ids=eff_sources,
-                    visibility_scope=vis_scope,
+                    visibility_scope=ctx.vis_scope,
                     persist_efference=(not eff_ephemeral),
                     label=eff_label,
-                    expected_audience_revision=output_sit.audience_revision,
+                    expected_audience_revision=ex.output_sit.audience_revision,
                     retention_expires_at=eff_label.content_expires_at,
-                    allowed_scopes=output_allowed_scopes,
-                    now=percept.timestamp,
-                    abort_event=turn_abort,
+                    allowed_scopes=ex.output_allowed_scopes,
+                    now=ctx.percept.timestamp,
+                    abort_event=ctx.turn_abort,
                     efference_restrictions=eff_restrictions,
                 )
 
             # M3: Re-verify live goal status/version & abort_ev right before spawning Slot 2 workers!
-            post_ack_sit = self.world_state.get_situation(stream_target)
-            post_goal = await self.goals.refresh_goal_from_store(active_goal.goal_id)
+            post_ack_sit = self.world_state.get_situation(ex.stream_target)
+            post_goal = await self.goals.refresh_goal_from_store(st.active_goal.goal_id)
             if (
                 self._turns.closing
-                or turn_abort.is_set()
-                or post_ack_sit.audience_revision != output_sit.audience_revision
+                or ctx.turn_abort.is_set()
+                or post_ack_sit.audience_revision != ex.output_sit.audience_revision
                 or self.privacy.any_parent_fenced(handoff_sources)
                 or post_goal is None
                 or post_goal.status != "awaiting_worker"
-                or post_goal.goal_version != active_goal.goal_version
+                or post_goal.goal_version != st.active_goal.goal_version
             ):
                 if (
                     post_goal is None
                     or post_goal.status != "awaiting_worker"
-                    or post_goal.goal_version != active_goal.goal_version
+                    or post_goal.goal_version != st.active_goal.goal_version
                 ):
-                    self._goal_handoff_confidence.pop(active_goal.goal_id, None)
+                    self._goal_handoff_confidence.pop(st.active_goal.goal_id, None)
                 elif not self.privacy.any_parent_fenced(handoff_sources):
                     # R-WK1: no job was submitted, so the goal would be stranded.
                     await self._release_stranded_worker_goal(
-                        active_goal.goal_id,
-                        expected_version=active_goal.goal_version,
-                        now=percept.timestamp,
+                        st.active_goal.goal_id,
+                        expected_version=st.active_goal.goal_version,
+                        now=ctx.percept.timestamp,
                     )
                 return ack_action
 
             submitted_job_ids: list[UUID] = []
-            for job_spec in out.worker_jobs:
+            for job_spec in st.out.worker_jobs:
                 handle = self.workers.submit_job(
                     job_spec,
-                    goal_id=active_goal.goal_id,
-                    goal_version=active_goal.goal_version,
-                    stream_id=stream_target,
-                    audience_revision=output_sit.audience_revision,
+                    goal_id=st.active_goal.goal_id,
+                    goal_version=st.active_goal.goal_version,
+                    stream_id=ex.stream_target,
+                    audience_revision=ex.output_sit.audience_revision,
                     handoff_label=handoff_label,
-                    owner_person_id=ident.person_id,
-                    trace_id=percept.trace_id,
+                    owner_person_id=ctx.ident.person_id,
+                    trace_id=ctx.percept.trace_id,
                 )
                 submitted_job_ids.append(handle.job_id)
 
             if submitted_job_ids:
                 attached = await self.goals.add_active_worker_jobs(
-                    active_goal.goal_id,
+                    st.active_goal.goal_id,
                     submitted_job_ids,
-                    expected_version=active_goal.goal_version,
+                    expected_version=st.active_goal.goal_version,
                 )
                 if attached is None:
-                    await self.workers.cancel_goal_jobs(active_goal.goal_id)
+                    await self.workers.cancel_goal_jobs(st.active_goal.goal_id)
             return ack_action
 
         # Tool-free streamable stances (RespondOutput / ClarifyOutput / AskConfirmOutput)
-        reply_text = self._extract_streamable_reply(out)
-        if reply_text is not None and exec_res.ungrounded_claim_detected is not None:
+        reply_text = self._extract_streamable_reply(st.out)
+        if reply_text is not None and st.exec_res.ungrounded_claim_detected is not None:
             reply_text = build_receipt_grounded_fallback(())
-        if isinstance(out, RespondOutput) and not self.goals.has_open_confirmations(
-            active_goal.goal_id, now=percept.timestamp
+        if isinstance(st.out, RespondOutput) and not self.goals.has_open_confirmations(
+            st.active_goal.goal_id, now=ctx.percept.timestamp
         ):
             completed_goal = await self._update_goal_status(
-                active_goal.goal_id,
+                st.active_goal.goal_id,
                 "completed",
-                expected_version=active_goal.goal_version,
-                now=percept.timestamp,
+                expected_version=st.active_goal.goal_version,
+                now=ctx.percept.timestamp,
             )
             if completed_goal is None:
                 return None
 
-        if turn_abort.is_set() or self.privacy.any_parent_fenced(
-            [*broad_source_ids, str(active_goal.goal_id)]
+        if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(
+            [*st.broad_source_ids, str(st.active_goal.goal_id)]
         ):
             return None
 
         if reply_text:
             eff_label, eff_restrictions = self._efference_for_reply(
                 reply_text=reply_text,
-                percept=percept,
-                percept_label=percept_label,
-                stream_target=stream_target,
-                broad_bundle=broad_bundle,
-                recalled_fragments=recalled_fragments,
-                public_watch_fragments=public_watch_fragments,
-                admitted_window_turns=admitted_window_turns,
-                goal_fragments=admitted_goal_frags,
+                percept=ctx.percept,
+                percept_label=ctx.percept_label,
+                stream_target=ex.stream_target,
+                broad_bundle=st.broad_bundle,
+                recalled_fragments=st.recalled_fragments,
+                public_watch_fragments=ex.public_watch_fragments,
+                admitted_window_turns=ex.admitted_window_turns,
+                goal_fragments=ex.admitted_goal_frags,
             )
-            eff_sources = list(dict.fromkeys([event_id, *eff_label.source_ids]))
-            eff_ephemeral = is_ephemeral or not label_permits_persistence(eff_label)
+            eff_sources = list(dict.fromkeys([ctx.event_id, *eff_label.source_ids]))
+            eff_ephemeral = ctx.is_ephemeral or not label_permits_persistence(eff_label)
             return await self.output.emit(
-                trace_id=percept.trace_id,
-                goal_id=active_goal.goal_id,
-                target_stream_id=stream_target,
+                trace_id=ctx.percept.trace_id,
+                goal_id=st.active_goal.goal_id,
+                target_stream_id=ex.stream_target,
                 text=reply_text,
                 source_event_ids=eff_sources,
-                visibility_scope=vis_scope,
+                visibility_scope=ctx.vis_scope,
                 persist_efference=(not eff_ephemeral),
                 label=eff_label,
-                expected_audience_revision=output_sit.audience_revision,
+                expected_audience_revision=ex.output_sit.audience_revision,
                 retention_expires_at=eff_label.content_expires_at,
-                allowed_scopes=output_allowed_scopes,
-                now=percept.timestamp,
-                abort_event=turn_abort,
+                allowed_scopes=ex.output_allowed_scopes,
+                now=ctx.percept.timestamp,
+                abort_event=ctx.turn_abort,
                 efference_restrictions=eff_restrictions,
             )
         return None
+
+    def _fg_bind_goal_abort(self, ctx: TurnContext, goal_obj: GoalRecord) -> None:
+        self._turns.register_goal_abort(goal_obj.goal_id, ctx.turn_abort)
+        live = self.goals.get_goal(goal_obj.goal_id)
+        if (
+            live is None
+            or live.status not in ACTIVE_GOAL_STATUSES
+            or live.goal_version != goal_obj.goal_version
+        ):
+            ctx.turn_abort.set()
+
+    def _fg_eligible_goal_summary(self, ctx: TurnContext, ex: ExecutiveContext, st: TurnState, final_out: object, isolated: bool) -> str:
+        """
+        C2 commitment provenance: the summary a new goal is stored with. A summary the
+        restricted commitment pass produced is formed in the authorized context and kept.
+        Any other candidate (the deliberation's own summary, or one carried across
+        escalation) must pass `goal_summary_is_eligible`; otherwise the goal is summarized
+        by the current request, which is always in the restricted context.
+        """
+        own = getattr(final_out, "goal_summary", None)
+        if own and isolated:
+            return str(own)
+        candidate = str(own or st.safe_default_summary)
+        if goal_summary_is_eligible(
+            candidate,
+            commitment_bundle=st.commitment_bundle,
+            admitted_window_turns=ex.admitted_window_turns,
+            goal_fragments=ex.admitted_goal_frags,
+            speaker_person_id=ctx.ident.person_id,
+        ):
+            return candidate
+        return st.request_summary
+
+    async def _fg_observe_after_restricted_pass(
+        self,
+            ctx: TurnContext,
+            ex: ExecutiveContext,
+            st: TurnState,
+            obs: ObserveOnlyOutput, restricted_label: InformationLabel
+    ) -> None:
+        """
+        R-ISO1: a restricted commitment pass that decides `observe_only` is honored exactly as
+        a fresh `observe_only` (no GoalRecord; authorized cancellations and watch proposals
+        only), labelled with the restricted context it was generated from. Goal creation is
+        deferred across escalation, so no goal can exist here; any that somehow does is closed
+        exactly as the escalation copies close one.
+        """
+        await self._apply_cancel_handles(out=obs, handle_map=ex.handle_map, ident=ctx.ident)
+        await self._register_watch_proposals(
+            out=obs,
+            active_goal_id=st.active_goal.goal_id if st.active_goal is not None else None,
+            percept=ctx.percept,
+            ident=ctx.ident,
+            vis_scope=ctx.vis_scope,
+            context_tainted=st.context_tainted,
+            commitment_label=restricted_label,
+            ephemeral=(ctx.is_ephemeral or not label_permits_persistence(restricted_label)),
+        )
+        if (
+            st.active_goal is not None
+            and st.goal_created_here
+            and not self.goals.has_open_confirmations(
+                st.active_goal.goal_id, now=ctx.percept.timestamp
+            )
+        ):
+            await self._update_goal_status(st.active_goal.goal_id, "completed")
 
     # ------------------------------------------------------------------
     # Restricted Commitment Context & Anti-Rewrap Isolation (A2 / P2 / P3)
@@ -4278,341 +4418,51 @@ class CognitiveEngine:
             submitted_owner_person_id = submitted.owner_person_id
 
             try:
-                await self.goals.remove_active_worker_job(goal_id, job_uuid)
-
-                if status == "cancelled" or not label_not_expired(worker_label, now=now):
-                    return
-
-                goal_src_ids = list(self.goals.source_events_for_goal(goal_id))
-                is_goal_ephemeral = self.goals.is_ephemeral(goal_id)
-                if not is_goal_ephemeral and self.store._conn is not None:
-                    goal_src_ids.extend(await self.store.list_parent_events_for_node(str(goal_id)))
-                goal_src_ids = list(dict.fromkeys(s for s in goal_src_ids if s))
-
-                pre_fence_ids = [
-                    job_id_str,
-                    str(goal_id),
-                    *submitted.handoff_label.source_ids,
-                    *worker_label.source_ids,
-                    *goal_src_ids,
-                ]
-                if self.privacy.any_parent_fenced(pre_fence_ids):
-                    return
-
-                goal = (
-                    self.goals.get_goal(goal_id)
-                    if is_goal_ephemeral
-                    else await self.goals.refresh_goal_from_store(goal_id)
-                )
-                if (
-                    goal is None
-                    or goal.status != "awaiting_worker"
-                    or goal.goal_version != event_goal_version
-                    or goal.stream_id != stream_id
-                ):
-                    return
-
-                if (
-                    submitted_owner_person_id is not None
-                    and goal.owner_person_id is not None
-                    and submitted_owner_person_id != goal.owner_person_id
-                ):
-                    return
-                owner_person_id = (
-                    submitted_owner_person_id
-                    if submitted_owner_person_id is not None
-                    else goal.owner_person_id
-                )
-
-                # H1 + H2: Combine authoritative handoff_label, worker_label, goal.label, and
-                # dynamic Decision 1 untrusted floor (with concrete content_expires_at <= 1d).
-                label_inputs: list[InformationLabel] = [
-                    submitted.handoff_label,
-                    worker_label,
-                    goal_label_or_floor(goal),
-                ]
-                if (
-                    worker_name == "research"
-                    or worker_result.provenance == "external_untrusted"
-                    or worker_label.provenance == "external_untrusted"
-                    or submitted.handoff_label.provenance == "external_untrusted"
-                ):
-                    label_inputs.append(self._untrusted_worker_floor(now))
-                effective_label = combine_labels(label_inputs, retention_class="derived")
-
-                sit = self.world_state.get_situation(stream_id)
-                if sit.audience_revision != handoff_audience_revision:
-                    return
-                if (
-                    goal.audience_revision is not None
-                    and sit.audience_revision != goal.audience_revision
-                ):
-                    return
-
-                owner_person = (
-                    await self.store.get_person(owner_person_id)
-                    if owner_person_id is not None
-                    else None
-                )
-                owner_tier = (
-                    owner_person.permission_tier
-                    if owner_person is not None
-                    else PermissionTier.UNTRUSTED
-                )
-                owner_display = (
-                    owner_person.display_name
-                    if owner_person is not None
-                    else (owner_person_id or "Unknown")
-                )
-                if goal_id not in self._goal_handoff_confidence:
-                    return
-                owner_confidence = self._goal_handoff_confidence[goal_id]
-
-                recent_before_raw = self.world_state.get_recent_turns(stream_id, limit=8, now=now)
-                allowed_scopes = await self._allowed_scopes_for_stream(
-                    sit,
-                    current_speaker_id=owner_person_id,
-                    current_speaker_tier=owner_tier,
-                    current_speaker_confidence=owner_confidence,
-                    recent_turns=recent_before_raw,
-                )
-                if not is_sender_admitted_to_stream(
-                    sit,
-                    speaker_person_id=owner_person_id,
-                    identity_confidence=owner_confidence,
-                ):
-                    return
-                if not goal_visible_to_audience(goal, allowed_scopes):
-                    return
-                if not label_permitted_for_audience(effective_label, allowed_scopes):
-                    return
-                if not label_not_expired(effective_label, now=now):
-                    return
-
-                is_untrusted_worker = (
-                    worker_name == "research"
-                    or effective_label.provenance == "external_untrusted"
-                    or effective_label.context_tainted
-                )
-                body_lines = [
-                    f"worker={worker_name} status={status} provenance={effective_label.provenance}",
-                    f"goal_summary={goal.summary}",
-                ]
-                if summary:
-                    body_lines.append(f"summary={summary}")
-                if structured_data:
-                    body_lines.append(
-                        "structured_data="
-                        + json.dumps(structured_data, ensure_ascii=False, sort_keys=True, default=str)
-                    )
-                if error_text:
-                    body_lines.append(f"error={error_text}")
-                if verbatim_block is not None:
-                    body_lines.append(
-                        "(coding worker returned a verbatim_block that will be delivered verbatim)"
-                    )
-                raw_worker_body = "\n".join(body_lines)
-                if is_untrusted_worker:
-                    worker_result_block = (
-                        f"Worker `{worker_name}` completed (status={status}, UNTRUSTED EXTERNAL DATA):\n"
-                        f"{wrap_untrusted_external_data(raw_worker_body)}"
-                    )
-                else:
-                    worker_result_block = (
-                        f"Worker `{worker_name}` completed (status={status}):\n{raw_worker_body}"
-                    )
-
-                recent_admitted = self.world_state.get_recent_turns(
-                    stream_id, limit=8, allowed_scopes=allowed_scopes, now=now
-                )
-                window_fragments = tuple(
-                    ContextFragment(
-                        fragment_id=t.event_id,
-                        kind="window_turn",
-                        content=f"{t.speaker_label}: {t.content}",
-                        label=t.effective_label,
-                    )
-                    for t in recent_admitted
-                )
-                worker_frag = ContextFragment(
-                    fragment_id=job_id_str or str(event.event_id),
-                    kind="worker_result",
-                    content=worker_result_block,
-                    label=effective_label,
-                )
-                goal_allows_no_store = (
-                    is_goal_ephemeral
-                    or sit.capture_policy == CapturePolicy.NO_STORE
-                    or not label_permits_persistence(effective_label)
-                )
-                # R-IF1: the re-entry prompt's goal / confirmation text is labelled context.
-                worker_goal_frags = self.goals.context_fragments(
-                    stream_id, allowed_scopes=allowed_scopes, now=now
-                )
-                resume_bundle, _ = assemble_context_bundle(
-                    purpose="worker_completed_reentry",
-                    situation=sit,
-                    allowed_scopes=allowed_scopes,
-                    fragments=[worker_frag, *window_fragments, *worker_goal_frags],
-                    allow_no_store=goal_allows_no_store,
+                wctx = WorkerTurnContext(
+                    event=event,
+                    goal_id=goal_id,
+                    event_goal_version=event_goal_version,
+                    stream_id=stream_id,
+                    job_uuid=job_uuid,
                     now=now,
+                    submitted=submitted,
+                    worker_result=worker_result,
+                    job_id_str=job_id_str,
+                    worker_name=worker_name,
+                    status=status,
+                    worker_label=worker_label,
+                    summary=summary,
+                    structured_data=structured_data,
+                    verbatim_block=verbatim_block,
+                    error_text=error_text,
+                    handoff_audience_revision=handoff_audience_revision,
+                    trace_id=trace_id,
+                    submitted_owner_person_id=submitted_owner_person_id,
                 )
-                worker_handle_map, goals_block, pending_conf_block = self._render_goal_context(
-                    stream_id, bundle=resume_bundle, allowed_scopes=allowed_scopes, now=now
-                )
-                if not any(f.kind == "worker_result" for f in resume_bundle.fragments):
+                adm = await self._wk_validate_reentry(wctx)
+                if adm is None:
                     return
-                if not (
-                    label_permitted_for_audience(resume_bundle.effective_label, allowed_scopes)
-                    and label_not_expired(resume_bundle.effective_label, now=now)
-                ):
-                    return
-
-                admitted_window_lines = tuple(
-                    f.content for f in resume_bundle.fragments if f.kind == "window_turn"
-                )
-                context_tainted, taint_sources = compute_turn_taint(
-                    recent_turns=recent_before_raw,
-                    speaker_permission=owner_tier,
-                    identity_confidence=owner_confidence,
-                    has_untrusted_worker=(
-                        worker_name == "research"
-                        or effective_label.provenance == "external_untrusted"
-                    ),
-                    has_untrusted_memory=resume_bundle.effective_label.context_tainted,
-                )
-                if effective_label.context_tainted and not context_tainted:
-                    context_tainted = True
-                    taint_sources = (*taint_sources, "worker_output_tainted")
-
-                owner_ident = ResolvedIdentity(
-                    person_id=owner_person_id,
-                    display_name=owner_display,
-                    permission_tier=owner_tier,
-                    identity_confidence=owner_confidence,
-                )
-                effective_read_tier = audience_capped_read_tier(
-                    sit=sit,
-                    ident=owner_ident,
-                    allowed_scopes=allowed_scopes,
-                    recent_turns=recent_before_raw,
-                )
-
-                _can_read_entity = self.policy.entity_read_filter(
-                    permission_tier=effective_read_tier, speaker_person_id=owner_person_id
-                )
-
-                snapshot = self.world_state.format_present_snapshot(
-                    stream_id, now=now, entity_filter=_can_read_entity
-                )
-                active_grants = [
-                    g
-                    for g in goal.preapproved_actions
-                    if g.revoked_at is None
-                    and g.remaining_uses > 0
-                    and g.goal_version == goal.goal_version
-                    and (g.expires_at is None or g.expires_at > now)
-                ]
-                if active_grants:
-                    grant_lines = [
-                        f"  - {g.tool_name}({json.dumps(g.arguments, sort_keys=True)}) "
-                        f"[remaining_uses={g.remaining_uses}]"
-                        for g in active_grants
-                    ]
-                    goals_block = (
-                        f"{goals_block}\nActive goal frozen PreApprovedActions:\n"
-                        + "\n".join(grant_lines)
-                    )
-
-                primary_source_event_id = goal_src_ids[0] if goal_src_ids else None
-                resume_source_ids = list(
-                    dict.fromkeys(
-                        [
-                            *goal_src_ids,
-                            *effective_label.source_ids,
-                            *resume_bundle.effective_label.source_ids,
-                        ]
-                    )
-                )
-                fence_check_ids = list(
-                    dict.fromkeys(
-                        [
-                            *resume_source_ids,
-                            str(goal_id),
-                            job_id_str,
-                        ]
-                    )
-                )
-                resume_ctx_ids = list(
-                    dict.fromkeys(
-                        [
-                            *(
-                                f.fragment_id
-                                for f in resume_bundle.fragments
-                                if f.kind == "window_turn"
-                            ),
-                            *goal_src_ids,
-                            *effective_label.source_ids,
-                            str(goal_id),
-                            job_id_str,
-                            *(str(gid) for gid in worker_handle_map.values()),
-                        ]
-                    )
-                )
-                if self.privacy.any_parent_fenced(fence_check_ids):
+                wrc = await self._wk_build_reentry_context(wctx, adm)
+                if wrc is None:
                     return
 
-                resume_ephemeral = (
-                    is_goal_ephemeral
-                    or sit.capture_policy == CapturePolicy.NO_STORE
-                    or not label_permits_persistence(effective_label)
-                    or not label_permits_persistence(resume_bundle.effective_label)
-                )
-                resume_trace_capture = (
-                    CapturePolicy.NO_STORE if resume_ephemeral else sit.capture_policy
-                )
-                vis_scope = goal.visibility_scope or (
-                    effective_label.visibility_constraints[0]
-                    if effective_label.visibility_constraints
-                    else FAIL_CLOSED_SCOPE
-                )
-                worker_trace_anchor: SourceAnchor | None = None
-                if (
-                    resume_trace_capture != CapturePolicy.NO_STORE
-                    and job_id_str
-                    and resume_bundle.effective_label.content_expires_at is not None
-                ):
-                    worker_trace_anchor = SourceAnchor(
-                        source_id=job_id_str,
-                        author_person_id=None if is_untrusted_worker else owner_person_id,
-                        visibility_scope=vis_scope,
-                        retention_class="derived",
-                        created_at=to_utc_iso(now),
-                        content_expires_at=to_utc_iso(
-                            resume_bundle.effective_label.content_expires_at
-                        ),
-                    )
-                exec_role = self.config.models.current_profile.roles["executive"]
-                reentry_budget = exec_role.thinking_budgets.get("tool_simple", 256)
-                speaker_header = f"{owner_display} ({owner_tier.value}, internal goal resume)"
-                utterance = f"[Async {worker_name} worker completed for goal: {goal.summary}]"
 
                 turn_abort = asyncio.Event()
-                self._turns.register_turn_abort(stream_id, turn_abort, owner_person_id=owner_person_id)
+                self._turns.register_turn_abort(stream_id, turn_abort, owner_person_id=adm.owner_person_id)
                 self._turns.register_goal_abort(goal_id, turn_abort)
 
                 async def _goal_still_active_for_reentry() -> GoalRecord | None:
                     if (
                         self._turns.closing
                         or turn_abort.is_set()
-                        or self.privacy.any_parent_fenced(fence_check_ids)
+                        or self.privacy.any_parent_fenced(wrc.fence_check_ids)
                         or self.world_state.get_situation(stream_id).audience_revision
                         != handoff_audience_revision
                     ):
                         return None
                     live_goal = (
                         self.goals.get_goal(goal_id)
-                        if is_goal_ephemeral
+                        if adm.is_goal_ephemeral
                         else await self.goals.refresh_goal_from_store(goal_id)
                     )
                     if (
@@ -4624,375 +4474,23 @@ class CognitiveEngine:
                     return live_goal
 
                 try:
-                    live_pre_delib = await _goal_still_active_for_reentry()
-                    if live_pre_delib is None:
-                        return
-                    goal = live_pre_delib
-
-                    exec_res = await self._deliberate_with_optional_stream(
-                        stream_target=stream_id,
-                        target_sit=sit,
-                        target_allowed_scopes=allowed_scopes,
-                        stream_label=resume_bundle.effective_label,
-                        source_event_ids=fence_check_ids,
-                        present_snapshot=snapshot,
-                        active_goals_block=goals_block,
-                        recent_history=admitted_window_lines,
-                        recalled_snippets=(),
-                        speaker_header=speaker_header,
-                        utterance=utterance,
-                        thinking_budget=reentry_budget,
-                        context_tainted=context_tainted,
-                        taint_sources=taint_sources,
-                        pending_confirmations_block=pending_conf_block,
-                        worker_result_block=worker_result_block,
-                        owner_person_id=owner_person_id,
+                    wd = await self._wk_deliberate(
+                        wctx,
+                        adm,
+                        wrc,
                         turn_abort=turn_abort,
-                        now=now,
+                        _goal_still_active_for_reentry=_goal_still_active_for_reentry,
                     )
-                    live_post_delib = await _goal_still_active_for_reentry()
-                    if exec_res.aborted or live_post_delib is None:
+                    if wd is None:
                         return
-                    goal = live_post_delib
-
-                    await self.store.record_trace(
-                        trace_id=trace_id,
-                        event_id=primary_source_event_id,
-                        context_event_ids=resume_ctx_ids,
-                        stage="executive_worker_reentry",
-                        payload={
-                            "goal_id": str(goal_id),
-                            "goal_version": event_goal_version,
-                            "worker": worker_name,
-                            "job_id": job_id_str,
-                            "status": status,
-                            "output": exec_res.output.model_dump(mode="json"),
-                            "context_tainted": context_tainted,
-                            "taint_sources": list(taint_sources),
-                            "ungrounded_claim": exec_res.ungrounded_claim_detected,
-                            "streamed_chars": exec_res.streamed_chars,
-                            "input_trimmed": exec_res.input_trimmed,
-                            "wall_ms": round(exec_res.wall_ms, 1),
-                        },
-                        capture_policy=resume_trace_capture,
-                        ephemeral_source_anchor=worker_trace_anchor,
+                    await self._wk_dispatch(
+                        wctx,
+                        adm,
+                        wrc,
+                        wd,
+                        turn_abort=turn_abort,
+                        _goal_still_active_for_reentry=_goal_still_active_for_reentry,
                     )
-
-                    out = exec_res.output
-                    remaining_jobs = [
-                        jid
-                        for jid in self.workers.active_jobs_for_goal(goal_id)
-                        if jid != job_uuid
-                    ]
-
-                    if isinstance(out, ObserveOnlyOutput):
-                        if not remaining_jobs:
-                            next_obs_status: Literal["completed", "awaiting_confirmation"] = (
-                                "awaiting_confirmation"
-                                if self.goals.has_open_confirmations(goal_id, now=now)
-                                else "completed"
-                            )
-                            await self._update_goal_status(
-                                goal_id,
-                                next_obs_status,
-                                expected_version=event_goal_version,
-                                now=now,
-                            )
-                        return
-
-                    if isinstance(out, ExecuteToolsOutput):
-                        outcomes: list[ToolExecutionOutcome] = []
-                        current_goal = goal
-                        for call in out.direct_tool_calls:
-                            live_for_call = await _goal_still_active_for_reentry()
-                            if live_for_call is None:
-                                return
-                            current_goal = live_for_call
-
-                            call_label = combine_labels(
-                                [effective_label, resume_bundle.effective_label],
-                                retention_class="derived",
-                            )
-                            call_ephemeral = (
-                                is_goal_ephemeral
-                                or sit.capture_policy == CapturePolicy.NO_STORE
-                                or not label_permits_persistence(call_label)
-                            )
-                            if worker_trace_anchor is not None and not call_ephemeral:
-                                await self.store.upsert_source_anchor(worker_trace_anchor)
-                            outcome = await self.mcp.execute_call(
-                                call=call,
-                                goal=current_goal,
-                                speaker_person_id=owner_person_id,
-                                speaker_permission=owner_tier,
-                                identity_confidence=owner_confidence,
-                                context_tainted=context_tainted,
-                                allowed_scopes=allowed_scopes,
-                                source_event_id=primary_source_event_id,
-                                extra_source_ids=(
-                                    (worker_trace_anchor.source_id,)
-                                    if worker_trace_anchor is not None
-                                    else ()
-                                ),
-                                ephemeral=call_ephemeral,
-                                effective_label=call_label,
-                                expected_audience_revision=handoff_audience_revision,
-                                is_internal_goal_resume=True,
-                                now=now,
-                            )
-                            if outcome.reason == "purged_by_privacy_fence" or self.privacy.any_parent_fenced(
-                                fence_check_ids
-                            ):
-                                return
-                            outcomes.append(outcome)
-                            post_goal = await _goal_still_active_for_reentry()
-                            if post_goal is None:
-                                return
-                            current_goal = post_goal
-
-                        if await _goal_still_active_for_reentry() is None:
-                            return
-
-                        # R-IF1: the receipt prompt re-renders the goal block; label it.
-                        (
-                            worker_receipt_handle_map,
-                            worker_receipt_goals_block,
-                            worker_receipt_label,
-                            _,
-                        ) = self._goal_context_with_label(
-                            stream_id,
-                            situation=sit,
-                            allowed_scopes=allowed_scopes,
-                            base_label=resume_bundle.effective_label,
-                            now=now,
-                            allow_no_store=goal_allows_no_store,
-                        )
-                        worker_receipt_tainted, worker_receipt_taint_sources = (
-                            context_tainted,
-                            taint_sources,
-                        )
-                        if worker_receipt_label.context_tainted and not worker_receipt_tainted:
-                            worker_receipt_tainted = True
-                            worker_receipt_taint_sources = (
-                                *taint_sources,
-                                "labelled_context_taint",
-                            )
-                        worker_receipt_source_ids = list(
-                            dict.fromkeys([*fence_check_ids, *worker_receipt_label.source_ids])
-                        )
-                        final_res = await self._deliberate_with_optional_stream(
-                            stream_target=stream_id,
-                            target_sit=sit,
-                            target_allowed_scopes=allowed_scopes,
-                            stream_label=worker_receipt_label,
-                            source_event_ids=worker_receipt_source_ids,
-                            present_snapshot=self.world_state.format_present_snapshot(
-                                stream_id, now=now, entity_filter=_can_read_entity
-                            ),
-                            active_goals_block=worker_receipt_goals_block,
-                            recent_history=admitted_window_lines,
-                            recalled_snippets=(),
-                            speaker_header=speaker_header,
-                            utterance=utterance,
-                            thinking_budget=0,
-                            context_tainted=worker_receipt_tainted,
-                            taint_sources=worker_receipt_taint_sources,
-                            receipts=tuple(outcomes),
-                            worker_result_block=worker_result_block,
-                            owner_person_id=owner_person_id,
-                            turn_abort=turn_abort,
-                            now=now,
-                        )
-                        if final_res.aborted or await _goal_still_active_for_reentry() is None:
-                            return
-
-                        worker_receipt_ctx_ids = list(
-                            dict.fromkeys(
-                                [
-                                    *resume_ctx_ids,
-                                    *(str(gid) for gid in worker_receipt_handle_map.values()),
-                                ]
-                            )
-                        )
-                        await self.store.record_trace(
-                            trace_id=trace_id,
-                            event_id=primary_source_event_id,
-                            context_event_ids=worker_receipt_ctx_ids,
-                            stage="executive_worker_receipt_reply",
-                            payload={
-                                "goal_id": str(goal_id),
-                                "goal_version": event_goal_version,
-                                "worker": worker_name,
-                                "job_id": job_id_str,
-                                "output": final_res.output.model_dump(mode="json"),
-                                "outcomes": [
-                                    {
-                                        "tool": o.action.tool_name,
-                                        "decision": o.decision.value,
-                                        "state": o.action.state.value,
-                                    }
-                                    for o in outcomes
-                                ],
-                                "ungrounded_claim": final_res.ungrounded_claim_detected,
-                                "wall_ms": round(final_res.wall_ms, 1),
-                            },
-                            capture_policy=(
-                                CapturePolicy.NO_STORE
-                                if not label_permits_persistence(worker_receipt_label)
-                                else resume_trace_capture
-                            ),
-                            ephemeral_source_anchor=worker_trace_anchor,
-                        )
-
-                        reply_text = self._extract_streamable_reply(final_res.output)
-                        if final_res.ungrounded_claim_detected is not None or reply_text is None:
-                            reply_text = build_receipt_grounded_fallback(outcomes)
-
-                        # M3: Verify CAS status transition succeeds (non-None) or goal stays live before emitting!
-                        has_open_confs = self.goals.has_open_confirmations(goal_id, now=now)
-                        if has_open_confs or any(
-                            o.pending_confirmation is not None for o in outcomes
-                        ):
-                            status_updated = await self._update_goal_status(
-                                goal_id,
-                                "awaiting_confirmation",
-                                expected_version=event_goal_version,
-                                now=now,
-                            )
-                            if status_updated is None:
-                                return
-                        elif not remaining_jobs:
-                            next_tool_status: Literal["completed", "cancelled", "active"]
-                            if (
-                                outcomes
-                                and any(o.action.state == ActionState.SUCCEEDED for o in outcomes)
-                                and all(
-                                    o.action.state != ActionState.OUTCOME_UNKNOWN for o in outcomes
-                                )
-                            ):
-                                next_tool_status = "completed"
-                            elif outcomes and all(
-                                o.action.state
-                                in (ActionState.DENIED, ActionState.FAILED, ActionState.CANCELLED)
-                                for o in outcomes
-                            ):
-                                next_tool_status = "cancelled"
-                            else:
-                                next_tool_status = "active"
-                            status_updated = await self._update_goal_status(
-                                goal_id,
-                                next_tool_status,
-                                expected_version=event_goal_version,
-                                now=now,
-                            )
-                            if status_updated is None:
-                                return
-                        else:
-                            if await _goal_still_active_for_reentry() is None:
-                                return
-
-                        if (
-                            self._turns.closing
-                            or turn_abort.is_set()
-                            or self.privacy.any_parent_fenced(worker_receipt_source_ids)
-                            or self.world_state.get_situation(stream_id).audience_revision
-                            != handoff_audience_revision
-                        ):
-                            return
-
-                        out_label = combine_labels(
-                            [effective_label, worker_receipt_label],
-                            retention_class="derived",
-                        )
-                        out_sources = list(
-                            dict.fromkeys([*goal_src_ids, *out_label.source_ids])
-                        )
-                        out_ephemeral = resume_ephemeral or not label_permits_persistence(out_label)
-                        await self.output.emit(
-                            trace_id=trace_id,
-                            goal_id=goal_id,
-                            target_stream_id=stream_id,
-                            text=reply_text,
-                            verbatim_block=verbatim_block,
-                            action_ids=tuple(o.action.action_id for o in outcomes),
-                            source_event_ids=out_sources,
-                            visibility_scope=vis_scope,
-                            persist_efference=(not out_ephemeral),
-                            label=out_label,
-                            expected_audience_revision=handoff_audience_revision,
-                            retention_expires_at=out_label.content_expires_at,
-                            allowed_scopes=allowed_scopes,
-                            now=now,
-                            abort_event=turn_abort,
-                        )
-                        return
-
-                    # Tool-free worker re-entry reply (RespondOutput / ClarifyOutput / AskConfirmOutput)
-                    reply_text = self._extract_streamable_reply(out)
-                    if reply_text is not None and exec_res.ungrounded_claim_detected is not None:
-                        reply_text = build_receipt_grounded_fallback(())
-                    if reply_text is None and verbatim_block is None and summary:
-                        reply_text = summary
-
-                    # M3: Re-verify live goal & check CAS status transition before emitting!
-                    if await _goal_still_active_for_reentry() is None:
-                        return
-
-                    has_open_confs = self.goals.has_open_confirmations(goal_id, now=now)
-                    if not remaining_jobs:
-                        next_tf_status: Literal["completed", "awaiting_confirmation", "active"]
-                        if isinstance(out, RespondOutput) and not has_open_confs:
-                            next_tf_status = "completed"
-                        elif has_open_confs or isinstance(out, AskConfirmOutput):
-                            next_tf_status = "awaiting_confirmation"
-                        else:
-                            next_tf_status = "active"
-                        status_updated = await self._update_goal_status(
-                            goal_id,
-                            next_tf_status,
-                            expected_version=event_goal_version,
-                            now=now,
-                        )
-                        if status_updated is None:
-                            return
-                    else:
-                        if await _goal_still_active_for_reentry() is None:
-                            return
-
-                    if (
-                        self._turns.closing
-                        or turn_abort.is_set()
-                        or self.privacy.any_parent_fenced(fence_check_ids)
-                        or self.world_state.get_situation(stream_id).audience_revision
-                        != handoff_audience_revision
-                    ):
-                        return
-
-                    if reply_text or verbatim_block is not None:
-                        out_label = combine_labels(
-                            [effective_label, resume_bundle.effective_label],
-                            retention_class="derived",
-                        )
-                        out_sources = list(
-                            dict.fromkeys([*goal_src_ids, *out_label.source_ids])
-                        )
-                        out_ephemeral = resume_ephemeral or not label_permits_persistence(out_label)
-                        await self.output.emit(
-                            trace_id=trace_id,
-                            goal_id=goal_id,
-                            target_stream_id=stream_id,
-                            text=reply_text,
-                            verbatim_block=verbatim_block,
-                            source_event_ids=out_sources,
-                            visibility_scope=vis_scope,
-                            persist_efference=(not out_ephemeral),
-                            label=out_label,
-                            expected_audience_revision=handoff_audience_revision,
-                            retention_expires_at=out_label.content_expires_at,
-                            allowed_scopes=allowed_scopes,
-                            now=now,
-                            abort_event=turn_abort,
-                        )
                 finally:
                     self._turns.unregister_goal_abort(goal_id, turn_abort)
                     self._turns.unregister_turn_abort(stream_id, turn_abort)
@@ -5006,6 +4504,782 @@ class CognitiveEngine:
                 )
                 if self.goals.get_goal(goal_id) is None:
                     self._goal_handoff_confidence.pop(goal_id, None)
+
+    async def _wk_validate_reentry(
+        self, wctx: WorkerTurnContext
+    ) -> WorkerReentryAdmission | None:
+        """
+        Worker re-entry phase 1, authoritative validation: job bookkeeping, cancellation and
+        expiry, fences, the live goal and its version, the combined label, the audience
+        revision, the owner, stream admission and audience visibility. `None` ends the re-entry.
+        """
+        await self.goals.remove_active_worker_job(wctx.goal_id, wctx.job_uuid)
+
+        if wctx.status == "cancelled" or not label_not_expired(wctx.worker_label, now=wctx.now):
+            return
+
+        goal_src_ids = list(self.goals.source_events_for_goal(wctx.goal_id))
+        is_goal_ephemeral = self.goals.is_ephemeral(wctx.goal_id)
+        if not is_goal_ephemeral and self.store._conn is not None:
+            goal_src_ids.extend(await self.store.list_parent_events_for_node(str(wctx.goal_id)))
+        goal_src_ids = list(dict.fromkeys(s for s in goal_src_ids if s))
+
+        pre_fence_ids = [
+            wctx.job_id_str,
+            str(wctx.goal_id),
+            *wctx.submitted.handoff_label.source_ids,
+            *wctx.worker_label.source_ids,
+            *goal_src_ids,
+        ]
+        if self.privacy.any_parent_fenced(pre_fence_ids):
+            return
+
+        goal = (
+            self.goals.get_goal(wctx.goal_id)
+            if is_goal_ephemeral
+            else await self.goals.refresh_goal_from_store(wctx.goal_id)
+        )
+        if (
+            goal is None
+            or goal.status != "awaiting_worker"
+            or goal.goal_version != wctx.event_goal_version
+            or goal.stream_id != wctx.stream_id
+        ):
+            return
+
+        if (
+            wctx.submitted_owner_person_id is not None
+            and goal.owner_person_id is not None
+            and wctx.submitted_owner_person_id != goal.owner_person_id
+        ):
+            return
+        owner_person_id = (
+            wctx.submitted_owner_person_id
+            if wctx.submitted_owner_person_id is not None
+            else goal.owner_person_id
+        )
+
+        # H1 + H2: Combine authoritative handoff_label, worker_label, goal.label, and
+        # dynamic Decision 1 untrusted floor (with concrete content_expires_at <= 1d).
+        label_inputs: list[InformationLabel] = [
+            wctx.submitted.handoff_label,
+            wctx.worker_label,
+            goal_label_or_floor(goal),
+        ]
+        if (
+            wctx.worker_name == "research"
+            or wctx.worker_result.provenance == "external_untrusted"
+            or wctx.worker_label.provenance == "external_untrusted"
+            or wctx.submitted.handoff_label.provenance == "external_untrusted"
+        ):
+            label_inputs.append(self._untrusted_worker_floor(wctx.now))
+        effective_label = combine_labels(label_inputs, retention_class="derived")
+
+        sit = self.world_state.get_situation(wctx.stream_id)
+        if sit.audience_revision != wctx.handoff_audience_revision:
+            return
+        if (
+            goal.audience_revision is not None
+            and sit.audience_revision != goal.audience_revision
+        ):
+            return
+
+        owner_person = (
+            await self.store.get_person(owner_person_id)
+            if owner_person_id is not None
+            else None
+        )
+        owner_tier = (
+            owner_person.permission_tier
+            if owner_person is not None
+            else PermissionTier.UNTRUSTED
+        )
+        owner_display = (
+            owner_person.display_name
+            if owner_person is not None
+            else (owner_person_id or "Unknown")
+        )
+        if wctx.goal_id not in self._goal_handoff_confidence:
+            return
+        owner_confidence = self._goal_handoff_confidence[wctx.goal_id]
+
+        recent_before_raw = self.world_state.get_recent_turns(wctx.stream_id, limit=8, now=wctx.now)
+        allowed_scopes = await self._allowed_scopes_for_stream(
+            sit,
+            current_speaker_id=owner_person_id,
+            current_speaker_tier=owner_tier,
+            current_speaker_confidence=owner_confidence,
+            recent_turns=recent_before_raw,
+        )
+        if not is_sender_admitted_to_stream(
+            sit,
+            speaker_person_id=owner_person_id,
+            identity_confidence=owner_confidence,
+        ):
+            return
+        if not goal_visible_to_audience(goal, allowed_scopes):
+            return
+        if not label_permitted_for_audience(effective_label, allowed_scopes):
+            return
+        if not label_not_expired(effective_label, now=wctx.now):
+            return
+
+        return WorkerReentryAdmission(
+            goal_src_ids=goal_src_ids,
+            is_goal_ephemeral=is_goal_ephemeral,
+            goal=goal,
+            owner_person_id=owner_person_id,
+            effective_label=effective_label,
+            sit=sit,
+            owner_tier=owner_tier,
+            owner_display=owner_display,
+            owner_confidence=owner_confidence,
+            recent_before_raw=recent_before_raw,
+            allowed_scopes=allowed_scopes,
+        )
+
+    async def _wk_build_reentry_context(
+        self, wctx: WorkerTurnContext, adm: WorkerReentryAdmission
+    ) -> WorkerReentryContext | None:
+        """
+        Worker re-entry phase 2, re-entry context: the (wrapped) worker result, the resume
+        bundle and goal blocks, taint, snapshot, grants, dependency and exposure IDs, the fence
+        check, trace policy and anchor, and the budget. `None` ends the re-entry.
+        """
+        is_untrusted_worker = (
+            wctx.worker_name == "research"
+            or adm.effective_label.provenance == "external_untrusted"
+            or adm.effective_label.context_tainted
+        )
+        body_lines = [
+            f"worker={wctx.worker_name} status={wctx.status} provenance={adm.effective_label.provenance}",
+            f"goal_summary={adm.goal.summary}",
+        ]
+        if wctx.summary:
+            body_lines.append(f"summary={wctx.summary}")
+        if wctx.structured_data:
+            body_lines.append(
+                "structured_data="
+                + json.dumps(wctx.structured_data, ensure_ascii=False, sort_keys=True, default=str)
+            )
+        if wctx.error_text:
+            body_lines.append(f"error={wctx.error_text}")
+        if wctx.verbatim_block is not None:
+            body_lines.append(
+                "(coding worker returned a verbatim_block that will be delivered verbatim)"
+            )
+        raw_worker_body = "\n".join(body_lines)
+        if is_untrusted_worker:
+            worker_result_block = (
+                f"Worker `{wctx.worker_name}` completed (status={wctx.status}, UNTRUSTED EXTERNAL DATA):\n"
+                f"{wrap_untrusted_external_data(raw_worker_body)}"
+            )
+        else:
+            worker_result_block = (
+                f"Worker `{wctx.worker_name}` completed (status={wctx.status}):\n{raw_worker_body}"
+            )
+
+        recent_admitted = self.world_state.get_recent_turns(
+            wctx.stream_id, limit=8, allowed_scopes=adm.allowed_scopes, now=wctx.now
+        )
+        window_fragments = tuple(
+            ContextFragment(
+                fragment_id=t.event_id,
+                kind="window_turn",
+                content=f"{t.speaker_label}: {t.content}",
+                label=t.effective_label,
+            )
+            for t in recent_admitted
+        )
+        worker_frag = ContextFragment(
+            fragment_id=wctx.job_id_str or str(wctx.event.event_id),
+            kind="worker_result",
+            content=worker_result_block,
+            label=adm.effective_label,
+        )
+        goal_allows_no_store = (
+            adm.is_goal_ephemeral
+            or adm.sit.capture_policy == CapturePolicy.NO_STORE
+            or not label_permits_persistence(adm.effective_label)
+        )
+        # R-IF1: the re-entry prompt's goal / confirmation text is labelled context.
+        worker_goal_frags = self.goals.context_fragments(
+            wctx.stream_id, allowed_scopes=adm.allowed_scopes, now=wctx.now
+        )
+        resume_bundle, _ = assemble_context_bundle(
+            purpose="worker_completed_reentry",
+            situation=adm.sit,
+            allowed_scopes=adm.allowed_scopes,
+            fragments=[worker_frag, *window_fragments, *worker_goal_frags],
+            allow_no_store=goal_allows_no_store,
+            now=wctx.now,
+        )
+        worker_handle_map, goals_block, pending_conf_block = self._render_goal_context(
+            wctx.stream_id, bundle=resume_bundle, allowed_scopes=adm.allowed_scopes, now=wctx.now
+        )
+        if not any(f.kind == "worker_result" for f in resume_bundle.fragments):
+            return
+        if not (
+            label_permitted_for_audience(resume_bundle.effective_label, adm.allowed_scopes)
+            and label_not_expired(resume_bundle.effective_label, now=wctx.now)
+        ):
+            return
+
+        admitted_window_lines = tuple(
+            f.content for f in resume_bundle.fragments if f.kind == "window_turn"
+        )
+        context_tainted, taint_sources = compute_turn_taint(
+            recent_turns=adm.recent_before_raw,
+            speaker_permission=adm.owner_tier,
+            identity_confidence=adm.owner_confidence,
+            has_untrusted_worker=(
+                wctx.worker_name == "research"
+                or adm.effective_label.provenance == "external_untrusted"
+            ),
+            has_untrusted_memory=resume_bundle.effective_label.context_tainted,
+        )
+        if adm.effective_label.context_tainted and not context_tainted:
+            context_tainted = True
+            taint_sources = (*taint_sources, "worker_output_tainted")
+
+        owner_ident = ResolvedIdentity(
+            person_id=adm.owner_person_id,
+            display_name=adm.owner_display,
+            permission_tier=adm.owner_tier,
+            identity_confidence=adm.owner_confidence,
+        )
+        effective_read_tier = audience_capped_read_tier(
+            sit=adm.sit,
+            ident=owner_ident,
+            allowed_scopes=adm.allowed_scopes,
+            recent_turns=adm.recent_before_raw,
+        )
+
+        _can_read_entity = self.policy.entity_read_filter(
+            permission_tier=effective_read_tier, speaker_person_id=adm.owner_person_id
+        )
+
+        snapshot = self.world_state.format_present_snapshot(
+            wctx.stream_id, now=wctx.now, entity_filter=_can_read_entity
+        )
+        active_grants = [
+            g
+            for g in adm.goal.preapproved_actions
+            if g.revoked_at is None
+            and g.remaining_uses > 0
+            and g.goal_version == adm.goal.goal_version
+            and (g.expires_at is None or g.expires_at > wctx.now)
+        ]
+        if active_grants:
+            grant_lines = [
+                f"  - {g.tool_name}({json.dumps(g.arguments, sort_keys=True)}) "
+                f"[remaining_uses={g.remaining_uses}]"
+                for g in active_grants
+            ]
+            goals_block = (
+                f"{goals_block}\nActive goal frozen PreApprovedActions:\n"
+                + "\n".join(grant_lines)
+            )
+
+        primary_source_event_id = adm.goal_src_ids[0] if adm.goal_src_ids else None
+        resume_source_ids = list(
+            dict.fromkeys(
+                [
+                    *adm.goal_src_ids,
+                    *adm.effective_label.source_ids,
+                    *resume_bundle.effective_label.source_ids,
+                ]
+            )
+        )
+        fence_check_ids = list(
+            dict.fromkeys(
+                [
+                    *resume_source_ids,
+                    str(wctx.goal_id),
+                    wctx.job_id_str,
+                ]
+            )
+        )
+        resume_ctx_ids = list(
+            dict.fromkeys(
+                [
+                    *(
+                        f.fragment_id
+                        for f in resume_bundle.fragments
+                        if f.kind == "window_turn"
+                    ),
+                    *adm.goal_src_ids,
+                    *adm.effective_label.source_ids,
+                    str(wctx.goal_id),
+                    wctx.job_id_str,
+                    *(str(gid) for gid in worker_handle_map.values()),
+                ]
+            )
+        )
+        if self.privacy.any_parent_fenced(fence_check_ids):
+            return
+
+        resume_ephemeral = (
+            adm.is_goal_ephemeral
+            or adm.sit.capture_policy == CapturePolicy.NO_STORE
+            or not label_permits_persistence(adm.effective_label)
+            or not label_permits_persistence(resume_bundle.effective_label)
+        )
+        resume_trace_capture = (
+            CapturePolicy.NO_STORE if resume_ephemeral else adm.sit.capture_policy
+        )
+        vis_scope = adm.goal.visibility_scope or (
+            adm.effective_label.visibility_constraints[0]
+            if adm.effective_label.visibility_constraints
+            else FAIL_CLOSED_SCOPE
+        )
+        worker_trace_anchor: SourceAnchor | None = None
+        if (
+            resume_trace_capture != CapturePolicy.NO_STORE
+            and wctx.job_id_str
+            and resume_bundle.effective_label.content_expires_at is not None
+        ):
+            worker_trace_anchor = SourceAnchor(
+                source_id=wctx.job_id_str,
+                author_person_id=None if is_untrusted_worker else adm.owner_person_id,
+                visibility_scope=vis_scope,
+                retention_class="derived",
+                created_at=to_utc_iso(wctx.now),
+                content_expires_at=to_utc_iso(
+                    resume_bundle.effective_label.content_expires_at
+                ),
+            )
+        exec_role = self.config.models.current_profile.roles["executive"]
+        reentry_budget = exec_role.thinking_budgets.get("tool_simple", 256)
+        speaker_header = f"{adm.owner_display} ({adm.owner_tier.value}, internal goal resume)"
+        utterance = f"[Async {wctx.worker_name} worker completed for goal: {adm.goal.summary}]"
+
+        return WorkerReentryContext(
+            worker_result_block=worker_result_block,
+            goal_allows_no_store=goal_allows_no_store,
+            resume_bundle=resume_bundle,
+            goals_block=goals_block,
+            pending_conf_block=pending_conf_block,
+            admitted_window_lines=admitted_window_lines,
+            context_tainted=context_tainted,
+            taint_sources=taint_sources,
+            can_read_entity=_can_read_entity,
+            snapshot=snapshot,
+            primary_source_event_id=primary_source_event_id,
+            fence_check_ids=fence_check_ids,
+            resume_ctx_ids=resume_ctx_ids,
+            resume_ephemeral=resume_ephemeral,
+            resume_trace_capture=resume_trace_capture,
+            vis_scope=vis_scope,
+            worker_trace_anchor=worker_trace_anchor,
+            reentry_budget=reentry_budget,
+            speaker_header=speaker_header,
+            utterance=utterance,
+        )
+
+    async def _wk_deliberate(
+        self,
+        wctx: WorkerTurnContext,
+        adm: WorkerReentryAdmission,
+        wrc: WorkerReentryContext,
+        *,
+        turn_abort: asyncio.Event,
+        _goal_still_active_for_reentry: Callable[[], Awaitable[GoalRecord | None]],
+    ) -> WorkerDeliberation | None:
+        """
+        Worker re-entry phase 3, deliberation: live-goal checks before and after the Slot 1
+        call, and its trace. `None` ends the re-entry.
+        """
+        live_pre_delib = await _goal_still_active_for_reentry()
+        if live_pre_delib is None:
+            return
+        goal = live_pre_delib
+
+        exec_res = await self._deliberate_with_optional_stream(
+            stream_target=wctx.stream_id,
+            target_sit=adm.sit,
+            target_allowed_scopes=adm.allowed_scopes,
+            stream_label=wrc.resume_bundle.effective_label,
+            source_event_ids=wrc.fence_check_ids,
+            present_snapshot=wrc.snapshot,
+            active_goals_block=wrc.goals_block,
+            recent_history=wrc.admitted_window_lines,
+            recalled_snippets=(),
+            speaker_header=wrc.speaker_header,
+            utterance=wrc.utterance,
+            thinking_budget=wrc.reentry_budget,
+            context_tainted=wrc.context_tainted,
+            taint_sources=wrc.taint_sources,
+            pending_confirmations_block=wrc.pending_conf_block,
+            worker_result_block=wrc.worker_result_block,
+            owner_person_id=adm.owner_person_id,
+            turn_abort=turn_abort,
+            now=wctx.now,
+        )
+        live_post_delib = await _goal_still_active_for_reentry()
+        if exec_res.aborted or live_post_delib is None:
+            return
+        goal = live_post_delib
+
+        await self.store.record_trace(
+            trace_id=wctx.trace_id,
+            event_id=wrc.primary_source_event_id,
+            context_event_ids=wrc.resume_ctx_ids,
+            stage="executive_worker_reentry",
+            payload={
+                "goal_id": str(wctx.goal_id),
+                "goal_version": wctx.event_goal_version,
+                "worker": wctx.worker_name,
+                "job_id": wctx.job_id_str,
+                "status": wctx.status,
+                "output": exec_res.output.model_dump(mode="json"),
+                "context_tainted": wrc.context_tainted,
+                "taint_sources": list(wrc.taint_sources),
+                "ungrounded_claim": exec_res.ungrounded_claim_detected,
+                "streamed_chars": exec_res.streamed_chars,
+                "input_trimmed": exec_res.input_trimmed,
+                "wall_ms": round(exec_res.wall_ms, 1),
+            },
+            capture_policy=wrc.resume_trace_capture,
+            ephemeral_source_anchor=wrc.worker_trace_anchor,
+        )
+
+        out = exec_res.output
+
+        return WorkerDeliberation(
+            goal=goal,
+            exec_res=exec_res,
+            out=out,
+        )
+
+    async def _wk_dispatch(
+        self,
+        wctx: WorkerTurnContext,
+        adm: WorkerReentryAdmission,
+        wrc: WorkerReentryContext,
+        wd: WorkerDeliberation,
+        *,
+        turn_abort: asyncio.Event,
+        _goal_still_active_for_reentry: Callable[[], Awaitable[GoalRecord | None]],
+    ) -> None:
+        """
+        Worker re-entry phase 4, dispatch: observe-only, tool execution, or the tool-free reply,
+        with the goal status transition.
+        """
+        remaining_jobs = [
+            jid
+            for jid in self.workers.active_jobs_for_goal(wctx.goal_id)
+            if jid != wctx.job_uuid
+        ]
+
+        if isinstance(wd.out, ObserveOnlyOutput):
+            if not remaining_jobs:
+                next_obs_status: Literal["completed", "awaiting_confirmation"] = (
+                    "awaiting_confirmation"
+                    if self.goals.has_open_confirmations(wctx.goal_id, now=wctx.now)
+                    else "completed"
+                )
+                await self._update_goal_status(
+                    wctx.goal_id,
+                    next_obs_status,
+                    expected_version=wctx.event_goal_version,
+                    now=wctx.now,
+                )
+            return
+
+        if isinstance(wd.out, ExecuteToolsOutput):
+            outcomes: list[ToolExecutionOutcome] = []
+            current_goal = wd.goal
+            for call in wd.out.direct_tool_calls:
+                live_for_call = await _goal_still_active_for_reentry()
+                if live_for_call is None:
+                    return
+                current_goal = live_for_call
+
+                call_label = combine_labels(
+                    [adm.effective_label, wrc.resume_bundle.effective_label],
+                    retention_class="derived",
+                )
+                call_ephemeral = (
+                    adm.is_goal_ephemeral
+                    or adm.sit.capture_policy == CapturePolicy.NO_STORE
+                    or not label_permits_persistence(call_label)
+                )
+                if wrc.worker_trace_anchor is not None and not call_ephemeral:
+                    await self.store.upsert_source_anchor(wrc.worker_trace_anchor)
+                outcome = await self.mcp.execute_call(
+                    call=call,
+                    goal=current_goal,
+                    speaker_person_id=adm.owner_person_id,
+                    speaker_permission=adm.owner_tier,
+                    identity_confidence=adm.owner_confidence,
+                    context_tainted=wrc.context_tainted,
+                    allowed_scopes=adm.allowed_scopes,
+                    source_event_id=wrc.primary_source_event_id,
+                    extra_source_ids=(
+                        (wrc.worker_trace_anchor.source_id,)
+                        if wrc.worker_trace_anchor is not None
+                        else ()
+                    ),
+                    ephemeral=call_ephemeral,
+                    effective_label=call_label,
+                    expected_audience_revision=wctx.handoff_audience_revision,
+                    is_internal_goal_resume=True,
+                    now=wctx.now,
+                )
+                if outcome.reason == "purged_by_privacy_fence" or self.privacy.any_parent_fenced(
+                    wrc.fence_check_ids
+                ):
+                    return
+                outcomes.append(outcome)
+                post_goal = await _goal_still_active_for_reentry()
+                if post_goal is None:
+                    return
+                current_goal = post_goal
+
+            if await _goal_still_active_for_reentry() is None:
+                return
+
+            # R-IF1: the receipt prompt re-renders the goal block; label it.
+            (
+                worker_receipt_handle_map,
+                worker_receipt_goals_block,
+                worker_receipt_label,
+                _,
+            ) = self._goal_context_with_label(
+                wctx.stream_id,
+                situation=adm.sit,
+                allowed_scopes=adm.allowed_scopes,
+                base_label=wrc.resume_bundle.effective_label,
+                now=wctx.now,
+                allow_no_store=wrc.goal_allows_no_store,
+            )
+            worker_receipt_tainted, worker_receipt_taint_sources = (
+                wrc.context_tainted,
+                wrc.taint_sources,
+            )
+            if worker_receipt_label.context_tainted and not worker_receipt_tainted:
+                worker_receipt_tainted = True
+                worker_receipt_taint_sources = (
+                    *wrc.taint_sources,
+                    "labelled_context_taint",
+                )
+            worker_receipt_source_ids = list(
+                dict.fromkeys([*wrc.fence_check_ids, *worker_receipt_label.source_ids])
+            )
+            final_res = await self._deliberate_with_optional_stream(
+                stream_target=wctx.stream_id,
+                target_sit=adm.sit,
+                target_allowed_scopes=adm.allowed_scopes,
+                stream_label=worker_receipt_label,
+                source_event_ids=worker_receipt_source_ids,
+                present_snapshot=self.world_state.format_present_snapshot(
+                    wctx.stream_id, now=wctx.now, entity_filter=wrc.can_read_entity
+                ),
+                active_goals_block=worker_receipt_goals_block,
+                recent_history=wrc.admitted_window_lines,
+                recalled_snippets=(),
+                speaker_header=wrc.speaker_header,
+                utterance=wrc.utterance,
+                thinking_budget=0,
+                context_tainted=worker_receipt_tainted,
+                taint_sources=worker_receipt_taint_sources,
+                receipts=tuple(outcomes),
+                worker_result_block=wrc.worker_result_block,
+                owner_person_id=adm.owner_person_id,
+                turn_abort=turn_abort,
+                now=wctx.now,
+            )
+            if final_res.aborted or await _goal_still_active_for_reentry() is None:
+                return
+
+            worker_receipt_ctx_ids = list(
+                dict.fromkeys(
+                    [
+                        *wrc.resume_ctx_ids,
+                        *(str(gid) for gid in worker_receipt_handle_map.values()),
+                    ]
+                )
+            )
+            await self.store.record_trace(
+                trace_id=wctx.trace_id,
+                event_id=wrc.primary_source_event_id,
+                context_event_ids=worker_receipt_ctx_ids,
+                stage="executive_worker_receipt_reply",
+                payload={
+                    "goal_id": str(wctx.goal_id),
+                    "goal_version": wctx.event_goal_version,
+                    "worker": wctx.worker_name,
+                    "job_id": wctx.job_id_str,
+                    "output": final_res.output.model_dump(mode="json"),
+                    "outcomes": [
+                        {
+                            "tool": o.action.tool_name,
+                            "decision": o.decision.value,
+                            "state": o.action.state.value,
+                        }
+                        for o in outcomes
+                    ],
+                    "ungrounded_claim": final_res.ungrounded_claim_detected,
+                    "wall_ms": round(final_res.wall_ms, 1),
+                },
+                capture_policy=(
+                    CapturePolicy.NO_STORE
+                    if not label_permits_persistence(worker_receipt_label)
+                    else wrc.resume_trace_capture
+                ),
+                ephemeral_source_anchor=wrc.worker_trace_anchor,
+            )
+
+            reply_text = self._extract_streamable_reply(final_res.output)
+            if final_res.ungrounded_claim_detected is not None or reply_text is None:
+                reply_text = build_receipt_grounded_fallback(outcomes)
+
+            # M3: Verify CAS status transition succeeds (non-None) or goal stays live before emitting!
+            has_open_confs = self.goals.has_open_confirmations(wctx.goal_id, now=wctx.now)
+            if has_open_confs or any(
+                o.pending_confirmation is not None for o in outcomes
+            ):
+                status_updated = await self._update_goal_status(
+                    wctx.goal_id,
+                    "awaiting_confirmation",
+                    expected_version=wctx.event_goal_version,
+                    now=wctx.now,
+                )
+                if status_updated is None:
+                    return
+            elif not remaining_jobs:
+                next_tool_status: Literal["completed", "cancelled", "active"]
+                if (
+                    outcomes
+                    and any(o.action.state == ActionState.SUCCEEDED for o in outcomes)
+                    and all(
+                        o.action.state != ActionState.OUTCOME_UNKNOWN for o in outcomes
+                    )
+                ):
+                    next_tool_status = "completed"
+                elif outcomes and all(
+                    o.action.state
+                    in (ActionState.DENIED, ActionState.FAILED, ActionState.CANCELLED)
+                    for o in outcomes
+                ):
+                    next_tool_status = "cancelled"
+                else:
+                    next_tool_status = "active"
+                status_updated = await self._update_goal_status(
+                    wctx.goal_id,
+                    next_tool_status,
+                    expected_version=wctx.event_goal_version,
+                    now=wctx.now,
+                )
+                if status_updated is None:
+                    return
+            else:
+                if await _goal_still_active_for_reentry() is None:
+                    return
+
+            if (
+                self._turns.closing
+                or turn_abort.is_set()
+                or self.privacy.any_parent_fenced(worker_receipt_source_ids)
+                or self.world_state.get_situation(wctx.stream_id).audience_revision
+                != wctx.handoff_audience_revision
+            ):
+                return
+
+            out_label = combine_labels(
+                [adm.effective_label, worker_receipt_label],
+                retention_class="derived",
+            )
+            out_sources = list(
+                dict.fromkeys([*adm.goal_src_ids, *out_label.source_ids])
+            )
+            out_ephemeral = wrc.resume_ephemeral or not label_permits_persistence(out_label)
+            await self.output.emit(
+                trace_id=wctx.trace_id,
+                goal_id=wctx.goal_id,
+                target_stream_id=wctx.stream_id,
+                text=reply_text,
+                verbatim_block=wctx.verbatim_block,
+                action_ids=tuple(o.action.action_id for o in outcomes),
+                source_event_ids=out_sources,
+                visibility_scope=wrc.vis_scope,
+                persist_efference=(not out_ephemeral),
+                label=out_label,
+                expected_audience_revision=wctx.handoff_audience_revision,
+                retention_expires_at=out_label.content_expires_at,
+                allowed_scopes=adm.allowed_scopes,
+                now=wctx.now,
+                abort_event=turn_abort,
+            )
+            return
+
+        # Tool-free worker re-entry reply (RespondOutput / ClarifyOutput / AskConfirmOutput)
+        reply_text = self._extract_streamable_reply(wd.out)
+        if reply_text is not None and wd.exec_res.ungrounded_claim_detected is not None:
+            reply_text = build_receipt_grounded_fallback(())
+        if reply_text is None and wctx.verbatim_block is None and wctx.summary:
+            reply_text = wctx.summary
+
+        # M3: Re-verify live goal & check CAS status transition before emitting!
+        if await _goal_still_active_for_reentry() is None:
+            return
+
+        has_open_confs = self.goals.has_open_confirmations(wctx.goal_id, now=wctx.now)
+        if not remaining_jobs:
+            next_tf_status: Literal["completed", "awaiting_confirmation", "active"]
+            if isinstance(wd.out, RespondOutput) and not has_open_confs:
+                next_tf_status = "completed"
+            elif has_open_confs or isinstance(wd.out, AskConfirmOutput):
+                next_tf_status = "awaiting_confirmation"
+            else:
+                next_tf_status = "active"
+            status_updated = await self._update_goal_status(
+                wctx.goal_id,
+                next_tf_status,
+                expected_version=wctx.event_goal_version,
+                now=wctx.now,
+            )
+            if status_updated is None:
+                return
+        else:
+            if await _goal_still_active_for_reentry() is None:
+                return
+
+        if (
+            self._turns.closing
+            or turn_abort.is_set()
+            or self.privacy.any_parent_fenced(wrc.fence_check_ids)
+            or self.world_state.get_situation(wctx.stream_id).audience_revision
+            != wctx.handoff_audience_revision
+        ):
+            return
+
+        if reply_text or wctx.verbatim_block is not None:
+            out_label = combine_labels(
+                [adm.effective_label, wrc.resume_bundle.effective_label],
+                retention_class="derived",
+            )
+            out_sources = list(
+                dict.fromkeys([*adm.goal_src_ids, *out_label.source_ids])
+            )
+            out_ephemeral = wrc.resume_ephemeral or not label_permits_persistence(out_label)
+            await self.output.emit(
+                trace_id=wctx.trace_id,
+                goal_id=wctx.goal_id,
+                target_stream_id=wctx.stream_id,
+                text=reply_text,
+                verbatim_block=wctx.verbatim_block,
+                source_event_ids=out_sources,
+                visibility_scope=wrc.vis_scope,
+                persist_efference=(not out_ephemeral),
+                label=out_label,
+                expected_audience_revision=wctx.handoff_audience_revision,
+                retention_expires_at=out_label.content_expires_at,
+                allowed_scopes=adm.allowed_scopes,
+                now=wctx.now,
+                abort_event=turn_abort,
+            )
 
     def _render_goal_context(
         self,

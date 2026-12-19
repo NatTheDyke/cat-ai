@@ -118,6 +118,8 @@ Since refactor C6:
 - `runtime/wiring.py` constructs every service once, in a fixed order, as `EngineComponents`. It starts nothing and holds no engine reference.
 - `runtime/turn_control.py` owns the stream and arbiter locks, the turn and goal abort registries, task tracking, the closing flag and idle/shutdown coordination: one `TurnControl` per engine.
 
+Since refactor C7, the foreground turn runs as five phase methods on the engine: perception, first executive pass, commitment resolution, optional second pass and dispatch (`_fg_*`). Worker re-entry runs as four: validation, re-entry context, deliberation and dispatch (`_wk_*`). The turn-state types in `runtime/turn_types.py` carry values across phase boundaries. Phase results are frozen; the slotted `TurnState` holds only what later phases replace.
+
 - **Startup (`CognitiveEngine.start()`):**
   1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 5`.
   2. Bootstraps static personas (`config/security.yaml`) into `persons` / `person_identities`.

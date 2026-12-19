@@ -282,6 +282,43 @@ Move genuine pure label helpers and deterministic decisions into appropriate sec
 
 **Exit:** phase tests plus baseline comparison demonstrate identical unaffected behavior, including early returns; new tests cover all intermediate failure/cancel paths.
 
+**C7 close-out.** Every exit criterion is met, and the change is mechanical. `engine.py` grows from 5,549 to 5,823 lines: the phase signatures, docstrings and carrier construction add lines, and no logic moved out of the engine. That move belongs to C9–C11.
+
+- **Types (`runtime/turn_types.py`).**
+  - `TurnContext` is the frozen snapshot §5.1 describes: the percept, the resolved identity, the situation (which carries the audience revision), the authorized scopes, the IDs, the admitted window and the cancellation handle.
+  - `PerceptionResult` and `ExecutiveContext` are frozen phase results. `ExecutiveContext` holds what the first pass fixes and no later phase replaces: the output target and scopes, rendered goal blocks, admitted window, budget and snapshot.
+  - `TurnState` is the slotted, turn-local carrier for what later phases genuinely replace. A memory escalation rebuilds the deliberation context (recall packet, both bundles, taint, exposure and dependency IDs). The restricted pass and the second pass replace the output and its commitment, and goal association sets the goal. It holds no services and no authority.
+  - The illustrative `DeliberationResult` / `CommitmentResult` / `DispatchResult` are not separate frozen types yet. The second pass replaces exactly those values in two branch copies that C7 must not merge, so they stay in `TurnState` until C8 merges the copies.
+  - Worker re-entry gets `WorkerTurnContext` (what the one-shot claim established), then the frozen results `WorkerReentryAdmission`, `WorkerReentryContext` and `WorkerDeliberation`. It needs no mutable carrier, because `goal` is re-read only in the deliberation phase.
+  - The module imports only the standard library at runtime.
+- **Foreground phases.** `_handle_perception_and_executive` keeps its signature and its single caller. It builds the `TurnContext` and runs five phases in order:
+  - `_fg_perception` (466 lines), from Stage 1/2 to the public re-parse;
+  - `_fg_first_pass` (238), from recall and bundles to the first deliberation and its trace;
+  - `_fg_resolve_commitment` (138), covering observe-only, the restricted pass and goal association;
+  - `_fg_second_pass` (465), covering the thinking or memory escalation and the clarify cap;
+  - `_fg_dispatch` (412), covering tools and receipt, the worker hand-off, or the reply.
+
+  Each phase ends the turn by returning its result, which can be `None`; otherwise it returns its result type or `CONTINUE_TURN`. The three closures became methods (`_fg_bind_goal_abort`, `_fg_eligible_goal_summary`, `_fg_observe_after_restricted_pass`). They still read the goal, summary and commitment bundle at call time, through `TurnState`.
+- **Worker re-entry phases.** These are `_wk_validate_reentry`, `_wk_build_reentry_context`, `_wk_deliberate` and `_wk_dispatch`. A phase that ends the re-entry returns `None`. `_handle_worker_completed` keeps the following, unchanged and in place:
+  - the event checks and the one-shot claim, under the stream lock;
+  - the abort registration and the live-goal closure, which is passed to the last two phases under its own name;
+  - both `finally` blocks: abort unregistration, job removal, stranded-goal release and confidence clean-up.
+
+  The authoritative job and goal validation moved verbatim into `_wk_validate_reentry`.
+- **Timing.** Each phase boundary falls between top-level statements of the original body. No branch was split, combined or reordered. The dispatchers add no await point: only synchronous result checks run between phases, and no I/O. Every snapshot, authorization refresh, abort, fence and audience check, trace write, goal association and abort registration runs at the same point as before.
+- **Verbatim.** An AST check re-inlines the phases and compares the result with the pre-C7 engine. It maps carrier attributes back to locals and closure methods back to closures, removes the added result returns, and splices the worker phases back into the handler.
+  - All 111 top-level statements of the foreground function match. The closures match in body, arguments and docstring. The re-inlined worker handler is identical.
+  - Every other engine method is unchanged, and nothing writes to a frozen carrier.
+  - One deliberately wrong carrier reference makes either check fail.
+- **Tests.** `tests/test_c7_turn_phases.py` (30 tests) covers:
+  - the §5.1 types: frozen results, slotted state, no runtime imports of the engine or services;
+  - foreground sequencing: every phase ending the turn with `None` or a result stops the later phases, and one context and one state reach every phase;
+  - the worker handler: a validation, context or deliberation phase ending the re-entry skips the rest and still releases job, goal and turn registrations;
+  - a stop signal landing in each foreground phase: perception, first pass, restricted commitment pass, deep pass, recall re-entry, receipt re-entry;
+  - an exception raised inside each foreground phase and each worker phase.
+
+  The 15 behavioural pins pass unchanged on the pre-C7 engine. They characterize baseline behavior and are not endorsed. Two of them leave an active goal with no reply: a stop during the receipt re-entry, and an exception in dispatch after goal binding. A mutation run catches all 9 seeded sequencing faults: each of the five ending checks ignored or weakened, a fresh state for dispatch, and the three worker ending checks ignored. It also catches `TurnState` without slots, but only once `__pycache__` was cleared between mutants. A same-size mutant written within the same second as the restored file reuses stale bytecode.
+
 ### C8 — Consolidate repeated executive and stance policies [mechanical or separately approved fix]
 
 Start from the C0 branch-difference inventory, updated for C1–C3. Before merging, show that the semantic fixes landed in every copy, and give each remaining difference a final classification: intentional, an accidental defect already corrected, or an architect decision required. Before sharing any helper with worker re-entry, close the two worker-only gaps the C0 inventory defers (§6): research-worker untrusted wrapping and the per-call liveness check inside the re-entry tool batch.
