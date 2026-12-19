@@ -13,11 +13,11 @@
 | Key dependencies | pydantic 2.14.4, httpx 0.29.0, httpcore 1.0.9, aiosqlite 0.22.1, sqlite-vec 0.1.9, fastembed 0.10.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.8 |
 | Baseline suite | `462 passed` under `.venv/bin/pytest -W error -q`; `ruff check src tests` clean |
 | With C0 tests | `523 passed, 13 xfailed` (all xfails strict); `ruff check src tests` clean |
-| Line coverage (statements) | `engine.py` 1625/2012 (81%) at baseline → 1642/2012 with C0 tests; `privacy.py` 899/1015 (89%) |
-| Branch coverage (arms, `sys.monitoring` BRANCH_LEFT/RIGHT + `co_branches()`) | `engine.py` 1827/2984 (61%; ~64% excluding compiler-generated `__annotate__`); `privacy.py` 752/1118 (67%) |
-| Branch coverage at C0 close (all C0 tests) | `engine.py` 1881/2984 (63%; ~65% excluding `__annotate__`); `privacy.py` 765/1118 (68%). Untaken arms: `_handle_worker_completed` 259 → 212, `_handle_perception_and_executive` 194 → 190, `sweep_expired_retention` 223 → 210 |
+| Line coverage (statements) | `engine.py` 1625/2012 (81%) at baseline → 1642/2012 after C0 part 1 (not re-measured since; branch coverage below is the tracked figure); `privacy.py` 899/1015 (89%) |
+| Branch coverage before C0 (the 462 pre-C0 tests; `tools/branch_coverage.py --ignore-glob='tests/test_c0_*'`) | `engine.py` 1789/2984 (60.0%; 63.7% excluding compiler-generated `__annotate__`); `privacy.py` 752/1118 (67.3%; 70.0%). An earlier draft of this row gave 1827 for `engine.py`, measured after some C0 tests had been added. |
+| Branch coverage at C0 close (`tools/branch_coverage.py`) | `engine.py` 1881/2984 (63.0%; 66.5% excluding `__annotate__`); `privacy.py` 765/1118 (68.4%; 71.2%). Untaken arms: `_handle_worker_completed` 259 → 212, `_handle_perception_and_executive` 215 → 190, `sweep_expired_retention` 223 → 210 |
 
-Line coverage overstates protection of the guard paths: most untaken branch arms are individual disjuncts of fail-closed `or` chains (`aborted or turn_abort.is_set() or any_parent_fenced(...)`). The largest gaps are `_handle_worker_completed` (259 untaken arms), `_handle_perception_and_executive` (194) and `sweep_expired_retention` (223).
+Line coverage overstates protection of the guard paths: most untaken branch arms are individual disjuncts of fail-closed `or` chains (`aborted or turn_abort.is_set() or any_parent_fenced(...)`). Before C0, the largest gaps were `_handle_worker_completed` (259 untaken arms), `_handle_perception_and_executive` (215) and `sweep_expired_retention` (223).
 
 ## 2. Duplicated regions
 
@@ -138,4 +138,3 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 
 - Worker re-entry: research-worker untrusted wrapping (`engine.py:5015`, needs a `web_research` fixture) and the per-call liveness check inside the re-entry tool batch (`_goal_still_active_for_reentry`) are **not covered**. Both are worker-only code that no step changes before C8. Add them in C8, before any commitment/dispatch helper is shared with worker re-entry (recorded in the plan's C8).
 - `narrow_goal_label` returning `None` on `continue` (`engine.py:5966`) is reachable only through a fence on the commitment label's sources or a CAS failure that lands between the caller's own checks and the narrowing. Both are races already guarded by the turn-abort and fence re-checks; no deterministic producer exists without patching internals. A goal-version change between batch calls likewise has no producer other than cancellation, which is covered.
-- Branch-coverage tooling is a scratch `sys.monitoring` plugin, not yet in the repository.
