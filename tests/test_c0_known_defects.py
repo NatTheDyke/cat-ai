@@ -5,7 +5,7 @@ Each test asserts the CORRECT behavior. Open defects are marked `xfail(strict=Tr
 fix commit named in each marker must remove it, and an unexpected pass fails the suite so a
 fix can never land silently. Tests whose defect is fixed stay here as plain regressions
 (L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4, R-ISO1, R-IF1 and R-IF2, fixed in C2;
-H1-P3 D3, fixed in C3).
+H1-P3 D3, fixed in C3; M1-P3, fixed in C4). No defect is open here any more.
 """
 
 from __future__ import annotations
@@ -548,16 +548,9 @@ async def test_r_if2_paraphrase_retains_prior_efference_taint_and_expiry() -> No
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "M1-P3: _validate_safe_regex_ast admits multi-atom fixed repeats after an overlapping "
-        "loop (mcp/builtin_servers/dev_readonly.py:449-475, 1115). Remove in C4."
-    ),
-)
 async def test_m1_p3_fixed_repeat_pattern_completes_or_rejects_fast(tmp_path: Path) -> None:
-    # {16} is the cheapest member of the ledger's family that still fails (~0.6 s baseline);
-    # the ledger's {256}/{512} variants stall for 6.7-8+ s and stay covered by C4's own tests.
+    # {16} was the cheapest member of the ledger's family that failed (~0.6 s baseline); the
+    # {256}/{512} variants are covered by tests/test_c4_regex_search_bounds.py. Fixed in C4.
     repo = tmp_path / "m1_p3_repo"
     repo.mkdir()
     (repo / "sample.py").write_text("a" * 4095 + "!\n", encoding="utf-8")

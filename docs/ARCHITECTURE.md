@@ -5,7 +5,7 @@
 > **Inference Server:** `llama.cpp` (`llama-server`, explicit `id_slot` pinning, `--flash-attn on`, `q8_0` KV cache, streaming SSE abort with server-confirmed slot release, pre-sampling token `logprobs`)
 > **Tooling & Security:** Model Context Protocol (**MCP**) with fixed prefix-cached fast toolsets, isolated worker toolsets, runtime `InformationLabel` enforcement (including RAM), separated exposure/dependency/authority lineage, atomic dispatch claims with bounded `PreApprovedAction` grants, verified stream admission, and write-ahead durable `ActionRecord` accounting
 > **Primary Mode:** Always-On Ambient Companion (Text-First, Modality-Agnostic Core)
-> **Stack:** Python 3.12+, `asyncio`, `Pydantic v2` (`frozen=True`, `AwareDatetime`), SQLite (`WAL` + `secure_delete=ON` + `FTS5` + `sqlite-vec`, Postgres-ready)
+> **Stack:** Python 3.12+, `asyncio`, `Pydantic v2` (`frozen=True`, `AwareDatetime`), SQLite (`WAL` + `secure_delete=ON` + `FTS5` + `sqlite-vec`, Postgres-ready), `google-re2` (linear-time worker code search)
 
 ---
 

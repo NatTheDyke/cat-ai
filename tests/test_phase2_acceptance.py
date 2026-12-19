@@ -5649,6 +5649,7 @@ async def test_audit_p1_m1_m2_m3_l1_l2_e2e_regressions(
 
     # =======================================================================
     # M2 — Unconfigured fail-closed dev_tools_toolset, restricted paths & ReDoS guard
+    # (since refactor C4 regex search runs on RE2, so the classic ReDoS completes linearly)
     # =======================================================================
     repo_dir = tmp_path / "m2_repo"
     (repo_dir / ".git").mkdir(parents=True)
@@ -5683,8 +5684,8 @@ async def test_audit_p1_m1_m2_m3_l1_l2_e2e_regressions(
         {"path": "app.py", "pattern": "(a+)+$", "literal": False},
     )
     redos_ms = (time.perf_counter() - t_redos) * 1000.0
-    assert r_redos["ok"] is False
-    assert r_redos["error"] == "unsafe_regex_pattern"
+    assert r_redos["ok"] is True
+    assert r_redos["read_only"] is True
     assert redos_ms < 50.0
 
     # =======================================================================
@@ -6602,14 +6603,15 @@ async def test_audit_p2_h1_continue_cancelled_goal_fails_closed_across_stances(
         assert harness.queues[2] == []
 
 
-async def test_audit_p2_m1_redos_alternation_and_literal_separated_repeats_rejected(
+async def test_audit_p2_m1_redos_alternation_and_literal_separated_repeats_bounded(
     tmp_path: Path,
 ) -> None:
     """
     Audit Pass 2 M1-P2 E2E Regression (C10.5):
-    - ALL 7 Pass 2 ReDoS patterns (plus C10.1 sibling bypass patterns) are rejected by
-      `DevReadonlyToolset.search_code(literal=False)` as `unsafe_regex_pattern` in `< 50ms`
-      against an adversarial 4000-char line.
+    - ALL 7 Pass 2 ReDoS patterns (plus C10.1 sibling bypass patterns) complete, or are rejected
+      as `unsupported_regex_pattern` (lookaround), in `< 50ms` against an adversarial 4000-char
+      line. Until refactor C4 they were rejected as `unsafe_regex_pattern` by an AST validator;
+      since C4 (M1-P3) `search_code(literal=False)` runs on linear-time RE2.
     - Legitimate code-search regexes (`def\\s+[a-z_]+\\(`, `TODO|FIXME`, `class\\s+\\w+`,
       `async\\s+def\\s+(?:get|set)_\\w+\\(`) continue to match accurately.
     """
@@ -6650,8 +6652,10 @@ async def test_audit_p2_m1_redos_alternation_and_literal_separated_repeats_rejec
             {"path": "sample.py", "pattern": pattern, "literal": False},
         )
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-        assert res["ok"] is False, f"Expected ReDoS pattern {pattern!r} to be rejected!"
-        assert res["error"] == "unsafe_regex_pattern"
+        if pattern.startswith("(?="):
+            assert res == {"ok": False, "error": "unsupported_regex_pattern", "read_only": True}
+        else:
+            assert res["ok"] is True, f"Pattern {pattern!r} failed: {res!r}"
         assert res["read_only"] is True
         assert elapsed_ms < 50.0, f"Pattern {pattern!r} took {elapsed_ms:.1f}ms (>= 50ms)"
 

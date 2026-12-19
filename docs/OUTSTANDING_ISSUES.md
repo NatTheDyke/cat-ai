@@ -60,6 +60,7 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 
 ### 2.2 `[MEDIUM — Invariant-Touching]` `M1-P3` — Multi-Atom Fixed-Repeat ReDoS Bypass in `DevReadonlyToolset.search_code`
 
+- **Status:** **Fixed in Phase 2 refactor C4** ([phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)) with Option A: `search_code(literal=False)` compiles with `google-re2`, the AST validator is removed, and there is no CPython fallback. Regressions: `tests/test_c0_known_defects.py::test_m1_p3_*` and `tests/test_c4_regex_search_bounds.py`; platform and latency are recorded in the plan's C4 close-out.
 - **Severity:** **Medium (Invariant-Touching — Worker Sandbox & Slot 2 Preemption Responsiveness)**
 - **Violated Invariants:**
   - Bounded non-blocking parsing & tool execution (`ARCHITECTURE.md` §8.1, §9, `P9`, `P2-6`, `P2-7`): `CodingWorker` runs on preemptible Slot 2; tool calls inside `asyncio.to_thread` must remain bounded by `MAX_SEARCH_DURATION_SEC = 2.0s` so worker cancellation and Slot 2 preemption cannot pin OS worker threads in uninterruptible C-level backtracking loops.

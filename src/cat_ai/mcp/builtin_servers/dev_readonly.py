@@ -18,11 +18,13 @@ import errno
 import fnmatch
 import os
 import re
-import re._parser as re_parser
 import stat
 import time
+import warnings
 from pathlib import Path
 from typing import Any
+
+import re2
 
 from cat_ai.config import WorkerSandboxConfig
 
@@ -43,70 +45,42 @@ MAX_READ_LINES: int = 400
 MAX_SEARCH_PATTERN_LEN: int = 256
 MAX_SEARCH_LINE_CHARS: int = 4096
 MAX_SEARCH_DURATION_SEC: float = 2.0
-_MAX_UNBOUNDED_OR_LARGE_REPEATS: int = 3
-_LARGE_REPEAT_THRESHOLD: int = 32
-_MAX_FINITE_REPEAT_COUNT: int = 512
-_MAX_VARIABLE_REPEATS: int = 6
-_MAX_BRANCH_NODES: int = 2
-_MAX_BRANCH_PRODUCT: int = 8
-_MAX_LOOP_CHOICE_PRODUCT: int = 16
-_MAX_REGEX_AST_DEPTH: int = 16
 _BINARY_SNIFF_BYTES: int = 8192
 _MAX_TOTAL_LINE_SCAN_BYTES: int = 2 * 1024 * 1024
 _MAX_MATCH_LINE_CHARS: int = 300
+# RE2 memory budget for one compiled search pattern (RE2's own default, stated explicitly).
+# A pattern whose program does not fit is rejected at compile time.
+_RE2_MAX_MEM: int = 8 * 1024 * 1024
 
-_ALL_ASCII_MASK: int = (1 << 128) - 1
-_NON_ASCII_SPACE: int = 1 << 0
-_NON_ASCII_DIGIT: int = 1 << 1
-_NON_ASCII_WORD: int = 1 << 2
-_NON_ASCII_OTHER: int = 1 << 3
-_ALL_NON_ASCII_MASK: int = (
-    _NON_ASCII_SPACE | _NON_ASCII_DIGIT | _NON_ASCII_WORD | _NON_ASCII_OTHER
-)
-_ANY_CHARSET: tuple[int, int] = (_ALL_ASCII_MASK, _ALL_NON_ASCII_MASK)
-_ASCII_SPACE_MASK: int = sum(1 << ord(ch) for ch in " \t\n\r\f\v")
-_ASCII_DIGIT_MASK: int = sum(1 << code for code in range(ord("0"), ord("9") + 1))
-_ASCII_WORD_MASK: int = (
-    _ASCII_DIGIT_MASK
-    | sum(1 << code for code in range(ord("a"), ord("z") + 1))
-    | sum(1 << code for code in range(ord("A"), ord("Z") + 1))
-    | (1 << ord("_"))
-)
-# Exhaustive non-ASCII codepoints that fold to ASCII letters under Python `re.IGNORECASE`:
-# U+0130 (İ), U+0131 (ı) -> i/I; U+017F (ſ) -> s/S; U+212A (K) -> k/K
-_NON_ASCII_IGNORECASE_FOLD_CODES: tuple[int, ...] = (0x0130, 0x0131, 0x017F, 0x212A)
-_GROUPREF_OPCODES: frozenset[Any] = frozenset(
-    {
-        re_parser.GROUPREF,
-        re_parser.GROUPREF_EXISTS,
-        re_parser.GROUPREF_IGNORE,
-        re_parser.GROUPREF_LOC_IGNORE,
-        re_parser.GROUPREF_UNI_IGNORE,
-    }
-)
-_LOOKAROUND_OPCODES: frozenset[Any] = frozenset(
-    {
-        re_parser.ASSERT,
-        re_parser.ASSERT_NOT,
-        re_parser.FAILURE,
-    }
-)
-_REPEAT_OPCODES: frozenset[Any] = frozenset(
-    {
-        re_parser.MAX_REPEAT,
-        re_parser.MIN_REPEAT,
-        re_parser.POSSESSIVE_REPEAT,
-    }
-)
-_CONSUMING_TOKEN_OPCODES: frozenset[Any] = frozenset(
-    {
-        re_parser.LITERAL,
-        re_parser.NOT_LITERAL,
-        re_parser.ANY,
-        re_parser.IN,
-        re_parser.CATEGORY,
-    }
-)
+
+def _compile_search_regex(pattern: str) -> tuple[Any | None, str | None]:
+    """
+    M1-P3 (refactor C4): compile a non-literal search pattern with RE2 (google-re2), whose
+    automaton search runs in time linear in the line length, so no pattern can backtrack.
+    There is no fallback to CPython `re`. Returns `(compiled, None)` or `(None, error)`:
+    `invalid_regex_pattern` when the pattern is not a regex at all (CPython's parser rejects it
+    too), `unsupported_regex_pattern` for regex syntax RE2 does not implement (backreferences,
+    lookaround, atomic groups, possessive quantifiers, conditionals, verbose mode, `\\Z`) or a
+    pattern too large for `_RE2_MAX_MEM`.
+    """
+    options = re2.Options()
+    options.log_errors = False
+    options.never_capture = True
+    options.max_mem = _RE2_MAX_MEM
+    try:
+        return re2.compile(pattern, options), None
+    except (re2.error, ValueError, TypeError) as exc:
+        if "pattern too large" in str(exc):
+            return None, "unsupported_regex_pattern"
+    # Classification only: CPython compiles (never runs) the pattern to tell a malformed
+    # pattern from one RE2 does not support.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            re.compile(pattern)
+        except (re.error, RecursionError, OverflowError, ValueError):
+            return None, "invalid_regex_pattern"
+    return None, "unsupported_regex_pattern"
 
 
 def _is_restricted_filename(name: str) -> bool:
@@ -128,375 +102,6 @@ def _is_restricted_relative_path(rel_path: Path) -> str | None:
         if _is_restricted_filename(part):
             return "path_in_restricted_file"
     return None
-
-
-def _charset_overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
-    return bool((a[0] & b[0]) or (a[1] & b[1]))
-
-
-def _dedup_charsets(charsets: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    return list(dict.fromkeys(charsets))
-
-
-def _literal_charset(code: int, *, ignorecase: bool) -> tuple[int, int]:
-    if code < 128:
-        mask = 1 << code
-        non_ascii = 0
-        if ignorecase:
-            ch = chr(code)
-            lo = ch.lower()
-            up = ch.upper()
-            if len(lo) == 1 and ord(lo) < 128:
-                mask |= 1 << ord(lo)
-            if len(up) == 1 and ord(up) < 128:
-                mask |= 1 << ord(up)
-            if lo in ("i", "k", "s"):
-                # Unicode İ/ı (\u0130/\u0131), Kelvin sign (\u212a), and long s (\u017f)
-                # fold to ASCII i/k/s under Python re.IGNORECASE.
-                non_ascii |= _NON_ASCII_WORD
-        return (mask, non_ascii)
-    if ignorecase:
-        ascii_mask = 0
-        if code in (0x0130, 0x0131):
-            ascii_mask = (1 << ord("i")) | (1 << ord("I"))
-        elif code == 0x017F:
-            ascii_mask = (1 << ord("s")) | (1 << ord("S"))
-        elif code == 0x212A:
-            ascii_mask = (1 << ord("k")) | (1 << ord("K"))
-        return (ascii_mask, _ALL_NON_ASCII_MASK)
-    return (0, _ALL_NON_ASCII_MASK)
-
-
-def _category_charset(category: Any, *, ascii_only: bool) -> tuple[int, int]:
-    if category in (re_parser.CATEGORY_SPACE, re_parser.CATEGORY_UNI_SPACE):
-        return (_ASCII_SPACE_MASK, 0 if ascii_only else _NON_ASCII_SPACE)
-    if category in (re_parser.CATEGORY_NOT_SPACE, re_parser.CATEGORY_UNI_NOT_SPACE):
-        return (
-            _ALL_ASCII_MASK ^ _ASCII_SPACE_MASK,
-            _ALL_NON_ASCII_MASK if ascii_only else (_ALL_NON_ASCII_MASK ^ _NON_ASCII_SPACE),
-        )
-    if category in (re_parser.CATEGORY_DIGIT, re_parser.CATEGORY_UNI_DIGIT):
-        return (_ASCII_DIGIT_MASK, 0 if ascii_only else _NON_ASCII_DIGIT)
-    if category in (re_parser.CATEGORY_NOT_DIGIT, re_parser.CATEGORY_UNI_NOT_DIGIT):
-        return (
-            _ALL_ASCII_MASK ^ _ASCII_DIGIT_MASK,
-            _ALL_NON_ASCII_MASK if ascii_only else (_ALL_NON_ASCII_MASK ^ _NON_ASCII_DIGIT),
-        )
-    if category in (
-        re_parser.CATEGORY_WORD,
-        re_parser.CATEGORY_UNI_WORD,
-        re_parser.CATEGORY_LOC_WORD,
-    ):
-        return (_ASCII_WORD_MASK, 0 if ascii_only else (_NON_ASCII_DIGIT | _NON_ASCII_WORD))
-    if category in (
-        re_parser.CATEGORY_NOT_WORD,
-        re_parser.CATEGORY_UNI_NOT_WORD,
-        re_parser.CATEGORY_LOC_NOT_WORD,
-    ):
-        return (
-            _ALL_ASCII_MASK ^ _ASCII_WORD_MASK,
-            _ALL_NON_ASCII_MASK
-            if ascii_only
-            else (_ALL_NON_ASCII_MASK ^ (_NON_ASCII_DIGIT | _NON_ASCII_WORD)),
-        )
-    return _ANY_CHARSET
-
-
-def _token_charset(op: Any, av: Any, *, flags: int) -> tuple[int, int]:
-    """
-    Conservatively compute the `(ascii_mask, non_ascii_mask)` domain of a single consuming
-    AST token (`LITERAL`, `NOT_LITERAL`, `ANY`, `IN`, `CATEGORY`).
-    Fails closed to `_ANY_CHARSET` (overlaps everything) for unknown nodes.
-    """
-    ignorecase = bool(flags & re.IGNORECASE)
-    ascii_only = bool(flags & re.ASCII)
-    if op == re_parser.ANY:
-        return _ANY_CHARSET
-    if op == re_parser.LITERAL:
-        return _literal_charset(av, ignorecase=ignorecase)
-    if op == re_parser.NOT_LITERAL:
-        lit_ascii, _lit_non_ascii = _literal_charset(av, ignorecase=ignorecase)
-        # Complementing a single literal removes exact ASCII bits; a single codepoint never
-        # exhausts an entire coarse non-ASCII bucket, so keep all non-ASCII bits.
-        return (_ALL_ASCII_MASK ^ lit_ascii, _ALL_NON_ASCII_MASK)
-    if op == re_parser.CATEGORY:
-        return _category_charset(av, ascii_only=ascii_only)
-    if op == re_parser.IN:
-        items = list(av)
-        negated = False
-        if items and items[0][0] == re_parser.NEGATE:
-            negated = True
-            items = items[1:]
-        ascii_mask = 0
-        non_ascii_mask = 0
-        exact_non_ascii_mask = 0
-        for item_op, item_av in items:
-            if item_op == re_parser.LITERAL:
-                a, na = _literal_charset(item_av, ignorecase=ignorecase)
-                ascii_mask |= a
-                non_ascii_mask |= na
-            elif item_op == re_parser.RANGE:
-                lo, hi = item_av
-                ascii_hi = min(hi, 127)
-                for code in range(lo, ascii_hi + 1):
-                    a, na = _literal_charset(code, ignorecase=ignorecase)
-                    ascii_mask |= a
-                    non_ascii_mask |= na
-                if hi >= 128:
-                    non_ascii_mask |= _ALL_NON_ASCII_MASK
-                    if ignorecase:
-                        for cp in _NON_ASCII_IGNORECASE_FOLD_CODES:
-                            if lo <= cp <= hi:
-                                a, na = _literal_charset(cp, ignorecase=True)
-                                ascii_mask |= a
-                                non_ascii_mask |= na
-            elif item_op == re_parser.CATEGORY:
-                a, na = _category_charset(item_av, ascii_only=ascii_only)
-                ascii_mask |= a
-                non_ascii_mask |= na
-                exact_non_ascii_mask |= na
-            else:
-                return _ANY_CHARSET
-        if negated:
-            return (_ALL_ASCII_MASK ^ ascii_mask, _ALL_NON_ASCII_MASK ^ exact_non_ascii_mask)
-        return (ascii_mask, non_ascii_mask)
-    return _ANY_CHARSET
-
-
-def _repeat_atom_charset(subpattern: Any, *, flags: int) -> tuple[int, int]:
-    """
-    Conservatively compute the character-set domain of a single-atom repeat body.
-    Fails closed to `_ANY_CHARSET` (overlaps everything) for multi-atom or unknown nodes.
-    """
-    if len(subpattern) != 1:
-        return _ANY_CHARSET
-    op, av = subpattern[0]
-    if op in _CONSUMING_TOKEN_OPCODES:
-        return _token_charset(op, av, flags=flags)
-    return _ANY_CHARSET
-
-
-def _is_broad_wildcard_charset(cs: tuple[int, int]) -> bool:
-    return cs[0].bit_count() >= 120
-
-
-def _validate_safe_regex_ast(parsed: Any) -> bool:
-    """
-    Provably polynomial static ReDoS AST validator run on `re._parser.parse(pattern)`
-    BEFORE `re.compile`.
-
-    Rejects:
-    - All backreferences (`GROUPREF`, `GROUPREF_EXISTS`, etc.) unconditionally
-    - All lookarounds (`ASSERT`, `ASSERT_NOT`, `FAILURE`) unconditionally
-    - Nested repeats and `BRANCH` alternations inside any loop (`max_count > 1`)
-    - Global `BRANCH` multiplicity exceeding `branch_nodes <= 2` or `branch_product <= 8`
-    - More than 3 unbounded/large repeats (`max_count == MAXREPEAT` or `> 32`)
-    - More than 1 broad wildcard unbounded repeat (`.*`, `.+`, `[^x]*`)
-    - Excessive variable-length repeats (`> 6`), extreme finite repeat bounds (`> 512`),
-      or combined branching × optional choice multiplier (`> 16`) with a looping variable repeat
-    - Overlapping looping variable repeats, including when separated by overlapping consuming
-      tokens (`LITERAL`, `NOT_LITERAL`, `ANY`, `IN`, `CATEGORY`), groups, fixed repeats,
-      optional elements, anchors, or alternation branches — while permitting disjoint repeats
-      such as `def\\s+[a-z_]+\\(` and `[0-9]+-[0-9]+-[0-9]+`.
-    """
-    base_flags = int(parsed.state.flags)
-    unbounded_or_large_count = 0
-    broad_wildcard_count = 0
-    variable_repeat_count = 0
-    branch_nodes = 0
-    branch_product = 1
-    choice_product = 1
-    has_looping_variable_repeat = False
-
-    def _walk_seq(
-        seq: Any,
-        *,
-        flags: int,
-        in_repeat: bool,
-        depth: int,
-        incoming_trailing: list[tuple[int, int]],
-    ) -> tuple[bool, list[tuple[int, int]]]:
-        nonlocal unbounded_or_large_count, broad_wildcard_count, variable_repeat_count
-        nonlocal branch_nodes, branch_product, choice_product, has_looping_variable_repeat
-        if depth > _MAX_REGEX_AST_DEPTH:
-            return False, []
-
-        trailing = list(incoming_trailing)
-
-        for op, av in seq:
-            if op in _GROUPREF_OPCODES:
-                return False, []
-
-            if op in _LOOKAROUND_OPCODES:
-                return False, []
-
-            if op == re_parser.BRANCH:
-                if in_repeat:
-                    return False, []
-                _unused, branches = av
-                branch_nodes += 1
-                branch_factor = max(len(branches), 1)
-                branch_product *= branch_factor
-                choice_product *= branch_factor
-                if branch_nodes > _MAX_BRANCH_NODES or branch_product > _MAX_BRANCH_PRODUCT:
-                    return False, []
-
-                merged_trailing: list[tuple[int, int]] = []
-                for branch in branches:
-                    ok, branch_trailing = _walk_seq(
-                        branch,
-                        flags=flags,
-                        in_repeat=False,
-                        depth=depth + 1,
-                        incoming_trailing=trailing,
-                    )
-                    if not ok:
-                        return False, []
-                    merged_trailing.extend(branch_trailing)
-                trailing = _dedup_charsets(merged_trailing)
-                continue
-
-            if op == re_parser.SUBPATTERN:
-                _group, add_flags, del_flags, sub = av
-                sub_flags = (flags | add_flags) & ~del_flags
-                if add_flags & re.UNICODE:
-                    sub_flags &= ~(re.ASCII | re.LOCALE)
-                elif add_flags & re.ASCII:
-                    sub_flags &= ~(re.UNICODE | re.LOCALE)
-                elif add_flags & re.LOCALE:
-                    sub_flags &= ~(re.ASCII | re.UNICODE)
-                ok, trailing = _walk_seq(
-                    sub,
-                    flags=sub_flags,
-                    in_repeat=in_repeat,
-                    depth=depth + 1,
-                    incoming_trailing=trailing,
-                )
-                if not ok:
-                    return False, []
-                continue
-
-            if op == re_parser.ATOMIC_GROUP:
-                ok, trailing = _walk_seq(
-                    av,
-                    flags=flags,
-                    in_repeat=in_repeat,
-                    depth=depth + 1,
-                    incoming_trailing=trailing,
-                )
-                if not ok:
-                    return False, []
-                continue
-
-            if op in _REPEAT_OPCODES:
-                min_count, max_count, sub = av
-                if in_repeat:
-                    return False, []
-                is_unbounded = max_count == re_parser.MAXREPEAT
-                if not is_unbounded and max_count > _MAX_FINITE_REPEAT_COUNT:
-                    return False, []
-                is_loop = is_unbounded or max_count > 1
-                is_variable = is_unbounded or min_count != max_count
-                is_large = is_unbounded or max_count > _LARGE_REPEAT_THRESHOLD
-                if is_large:
-                    unbounded_or_large_count += 1
-                    if unbounded_or_large_count > _MAX_UNBOUNDED_OR_LARGE_REPEATS:
-                        return False, []
-                if is_variable:
-                    variable_repeat_count += 1
-                    if variable_repeat_count > _MAX_VARIABLE_REPEATS:
-                        return False, []
-
-                if is_loop and is_variable:
-                    has_looping_variable_repeat = True
-                    ok, _ = _walk_seq(
-                        sub,
-                        flags=flags,
-                        in_repeat=True,
-                        depth=depth + 1,
-                        incoming_trailing=[],
-                    )
-                    if not ok:
-                        return False, []
-                    cs = _repeat_atom_charset(sub, flags=flags)
-                    if is_unbounded and _is_broad_wildcard_charset(cs):
-                        broad_wildcard_count += 1
-                        if broad_wildcard_count > 1:
-                            return False, []
-                    if any(_charset_overlaps(prev_cs, cs) for prev_cs in trailing):
-                        return False, []
-                    if min_count == 0:
-                        trailing = _dedup_charsets(trailing + [cs])
-                    else:
-                        trailing = [cs]
-                    continue
-
-                if not is_loop and is_variable:
-                    # Optional repeat (?, {0,1}): min_count == 0, max_count == 1
-                    choice_product *= 2
-                    ok, sub_trailing = _walk_seq(
-                        sub,
-                        flags=flags,
-                        in_repeat=False,
-                        depth=depth + 1,
-                        incoming_trailing=trailing,
-                    )
-                    if not ok:
-                        return False, []
-                    trailing = _dedup_charsets(trailing + sub_trailing)
-                    continue
-
-                # Fixed repeat (min_count == max_count)
-                if max_count == 0:
-                    # Matches empty string: validate sub for forbidden ops, keep trailing intact
-                    ok, _ = _walk_seq(
-                        sub,
-                        flags=flags,
-                        in_repeat=in_repeat,
-                        depth=depth + 1,
-                        incoming_trailing=[],
-                    )
-                    if not ok:
-                        return False, []
-                    continue
-
-                # Fixed repeat k >= 1: for k >= 2, in_repeat=True forbids nested repeats/branches
-                # inside sub, so sub is a pure token/group sequence whose trailing filter is
-                # idempotent across k iterations.
-                ok, trailing = _walk_seq(
-                    sub,
-                    flags=flags,
-                    in_repeat=in_repeat or is_loop,
-                    depth=depth + 1,
-                    incoming_trailing=trailing,
-                )
-                if not ok:
-                    return False, []
-                continue
-
-            if op == re_parser.AT:
-                continue
-
-            if op in _CONSUMING_TOKEN_OPCODES:
-                tok_cs = _token_charset(op, av, flags=flags)
-                trailing = [prev_cs for prev_cs in trailing if _charset_overlaps(prev_cs, tok_cs)]
-                continue
-
-            # Unknown AST opcode -> fail closed
-            return False, []
-
-        return True, trailing
-
-    ok, _ = _walk_seq(
-        parsed,
-        flags=base_flags,
-        in_repeat=False,
-        depth=0,
-        incoming_trailing=[],
-    )
-    if not ok:
-        return False
-    return not (has_looping_variable_repeat and choice_product > _MAX_LOOP_CHOICE_PRODUCT)
 
 
 def _decode_utf8_strict_or_boundary(raw: bytes, *, may_be_truncated: bool) -> str | None:
@@ -684,11 +289,13 @@ class DevReadonlyToolset:
                 "toolset": self.toolset,
                 "tool_name": "dev_tools.search_code",
                 "description": (
-                    "Pure-Python read-only line search across UTF-8 text files inside the "
-                    "jailed workspace root (no subprocesses)."
+                    "Read-only line search across UTF-8 text files inside the jailed workspace "
+                    "root (no subprocesses). Regex mode uses RE2 syntax: no backreferences, "
+                    "lookaround, atomic groups or possessive quantifiers; \\d, \\w and \\s "
+                    "match ASCII only (use \\pL, \\pN for Unicode)."
                 ),
                 "args": {
-                    "pattern": "Substring or regex pattern (<= 256 chars)",
+                    "pattern": "Substring or RE2 regex pattern (<= 256 chars)",
                     "path": "Optional relative file or directory inside root (default '.')",
                     "literal": "True for literal substring match, False for regex (default True)",
                     "limit": "Optional integer max match count (capped by sandbox config)",
@@ -1040,20 +647,11 @@ class DevReadonlyToolset:
         else:
             return {"ok": False, "error": "invalid_limit", "read_only": True}
 
-        compiled: re.Pattern[str] | None = None
+        compiled: Any | None = None
         if not literal:
-            try:
-                parsed_ast = re_parser.parse(pattern)
-            except re.error:
-                return {"ok": False, "error": "invalid_regex_pattern", "read_only": True}
-            except RecursionError:
-                return {"ok": False, "error": "unsafe_regex_pattern", "read_only": True}
-            if not _validate_safe_regex_ast(parsed_ast):
-                return {"ok": False, "error": "unsafe_regex_pattern", "read_only": True}
-            try:
-                compiled = re.compile(pattern)
-            except re.error:
-                return {"ok": False, "error": "invalid_regex_pattern", "read_only": True}
+            compiled, regex_error = _compile_search_regex(pattern)
+            if regex_error is not None:
+                return {"ok": False, "error": regex_error, "read_only": True}
 
         try:
             target = self.resolve_jailed_path(raw_path)

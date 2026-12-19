@@ -1574,11 +1574,15 @@ async def test_dev_readonly_blocks_restricted_dirs_and_secret_db_files_across_al
 
 
 @pytest.mark.asyncio
-async def test_dev_readonly_search_code_rejects_redos_patterns_and_caps_line_and_time(
+async def test_dev_readonly_search_code_bounds_redos_patterns_and_caps_line_and_time(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R1 / M2: ReDoS patterns rejected in < 50ms while legitimate code regexes match cleanly."""
+    """
+    R1 / M2: ReDoS patterns finish in < 50ms while legitimate code regexes match cleanly. Since
+    refactor C4 (M1-P3) regex search runs on RE2: classic ReDoS shapes complete in linear time,
+    and constructs RE2 does not implement are rejected as `unsupported_regex_pattern`.
+    """
     root = tmp_path / "repo"
     root.mkdir()
     (root / "target.py").write_text(
@@ -1593,7 +1597,8 @@ async def test_dev_readonly_search_code_rejects_redos_patterns_and_caps_line_and
 
     dev = DevReadonlyToolset(root_dir=root)
 
-    # 1. ReDoS / unsafe regex patterns rejected BEFORE re.compile in < 50ms
+    # 1. ReDoS patterns complete (RE2) or are rejected as unsupported, in < 50ms
+    unsupported = {r"([a-z]+)\1+", r"(a)(?(1)b+|c+)", r"(?:(?=a)a)+"}
     unsafe_patterns = [
         r"(a+)+$",
         r"(a|aa)+$",
@@ -1615,9 +1620,10 @@ async def test_dev_readonly_search_code_rejects_redos_patterns_and_caps_line_and
             {"pattern": bad_pat, "path": ".", "literal": False},
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert res == {"ok": False, "error": "unsafe_regex_pattern", "read_only": True}, (
-            f"Expected unsafe_regex_pattern for {bad_pat!r}, got {res!r}"
-        )
+        if bad_pat in unsupported:
+            assert res == {"ok": False, "error": "unsupported_regex_pattern", "read_only": True}
+        else:
+            assert res["ok"] is True, f"Pattern {bad_pat!r} failed: {res!r}"
         assert elapsed_ms < 50.0, f"Pattern {bad_pat!r} took {elapsed_ms:.2f}ms (expected < 50ms)"
 
     # 2. Legitimate code regexes still match cleanly
@@ -1664,10 +1670,15 @@ async def test_dev_readonly_search_code_rejects_redos_patterns_and_caps_line_and
 
 
 @pytest.mark.asyncio
-async def test_dev_readonly_search_code_rejects_pass2_redos_bypasses_and_allows_legit_regexes(
+async def test_dev_readonly_search_code_bounds_pass2_redos_bypasses_and_allows_legit_regexes(
     tmp_path: Path,
 ) -> None:
-    """R9 / C10.1 / M1-P2: Reject all 7 Pass 2 ReDoS bypasses + cousins in < 50ms while passing legit code regexes."""
+    """
+    R9 / C10.1 / M1-P2: all 7 Pass 2 ReDoS bypasses + cousins finish in < 50ms while legit code
+    regexes pass. Since refactor C4 (M1-P3) they run on RE2 and complete in linear time, except
+    the constructs RE2 does not implement (lookaround, atomic groups, `\\u` escapes), which are
+    rejected as `unsupported_regex_pattern`.
+    """
     root = tmp_path / "repo"
     root.mkdir()
     # Include a 4001-char adversarial line so any AST bypass would immediately stall re.search
@@ -1688,7 +1699,18 @@ async def test_dev_readonly_search_code_rejects_pass2_redos_bypasses_and_allows_
 
     dev = DevReadonlyToolset(root_dir=root)
 
-    # 1. All 7 Pass 2 audit bypasses + cousins must be rejected in < 50ms
+    # 1. All 7 Pass 2 audit bypasses + cousins must complete or be rejected in < 50ms
+    unsupported = {
+        r"(?=\w+a\w+a\w+$)",
+        r"(?=foo)bar",
+        r"(?!foo)bar",
+        r"(?!)",
+        r"(?<=foo)bar",
+        r"(?<!foo)bar",
+        r"\w+(?>a)\w+$",
+        r"(?i)[a-z]+\u212a[a-z]+$",
+        r"(?i)[a-z]+\u0130[a-z]+$",
+    }
     pass2_unsafe_patterns = [
         # 7 exact Pass 2 audit bypasses (M1-P2)
         "(a|a)" * 30 + "$",
@@ -1736,9 +1758,10 @@ async def test_dev_readonly_search_code_rejects_pass2_redos_bypasses_and_allows_
             {"pattern": bad_pat, "path": ".", "literal": False},
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert res == {"ok": False, "error": "unsafe_regex_pattern", "read_only": True}, (
-            f"Expected unsafe_regex_pattern for {bad_pat!r}, got {res!r}"
-        )
+        if bad_pat in unsupported:
+            assert res == {"ok": False, "error": "unsupported_regex_pattern", "read_only": True}
+        else:
+            assert res["ok"] is True, f"Pattern {bad_pat!r} failed: {res!r}"
         assert elapsed_ms < 50.0, f"Pattern {bad_pat!r} took {elapsed_ms:.2f}ms (expected < 50ms)"
 
     # 2. Legitimate code search regexes still pass and match cleanly
