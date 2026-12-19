@@ -12,7 +12,7 @@
 | Interpreter / platform | CPython 3.14.10, Linux x86_64, SQLite 3.55.0 |
 | Key dependencies | pydantic 2.14.4, httpx 0.29.0, httpcore 1.0.9, aiosqlite 0.22.1, sqlite-vec 0.1.9, fastembed 0.10.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.8 |
 | Baseline suite | `462 passed` under `.venv/bin/pytest -W error -q`; `ruff check src tests` clean |
-| With C0 tests | `518 passed, 13 xfailed` (all xfails strict); `ruff check src tests` clean |
+| With C0 tests | `519 passed, 13 xfailed` (all xfails strict); `ruff check src tests` clean |
 | Line coverage (statements) | `engine.py` 1625/2012 (81%) at baseline → 1642/2012 with C0 tests; `privacy.py` 899/1015 (89%) |
 | Branch coverage (arms, `sys.monitoring` BRANCH_LEFT/RIGHT + `co_branches()`) | `engine.py` 1827/2984 (61%; ~64% excluding compiler-generated `__annotate__`); `privacy.py` 752/1118 (67%) |
 
@@ -108,6 +108,7 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 | `tests/test_c0_worker_reentry_characterization.py` | Foreground `ack_and_work` → `CodingWorker` (jailed fixture repo) → `worker_completed` re-entry, for 8 re-entry outcomes (respond, clarify, ask_confirm, observe_only, execute_tools + receipt, escalate with and without `verbatim_block`, ack_and_work), with pinned effects, `verbatim_block` delivery and golden prompts; 6 guard exits (cancel, purge and roster change, each during the worker job and during the re-entry call). |
 | `tests/test_c0_foreground_guard_characterization.py` | `ExecuteToolsOutput` batch: unguarded, and cancel or purge between calls (the second call does not run and no receipt is requested); `AckAndWorkOutput` cancel or roster change between ack and submit; `_apply_goal_ops` `continue` by owner (target completed, summary kept), by non-owner (new goal owned by the speaker) and with an unknown handle (new goal). |
 | `tests/test_c0_audience_matrix.py` | One clean owner turn under `private_dm`, `complete_member_list`, `partial_unknown`, NO_STORE, PRIVATE_ONLY in a shared room (redirect to `dm:alice`) and successful restricted-commitment isolation. `execute_tools` (reminder + receipt) runs under all six; `respond` runs under three. Pins effects, delivery target and output label, persisted reminder, STM rows, trace-row count and golden prompts. |
+| `tests/test_c0_sweep_characterization.py` | Retention-sweep goal/commitment filtering ahead of C12a, run on a seeded store: goals, actions, confirmations, watches, reminders and efference rows for each owner kind (OWNER, HOUSEHOLD, GUEST, UNTRUSTED, unregistered, none). Also covers record-owner vs goal-owner cross cases, `source_event_id` links, direct derivation edges from untrusted and trusted roots, an executed action (redacted), a two-hop chain, controls, `PurgeReport` counts and idempotence. Fails under a one-tier change to `_PROTECTED_RETENTION_TIERS` or to `_UNEXECUTED_ACTION_STATES`. |
 | `tests/c0_effects.py` | Comparison harness: ID-normalized ordered effects (traces + stance, goals, RAM goals, actions, confirmations, watches, emitted text, executive call count) and normalized prompt capture. |
 | `tests/golden/c0_turn_prompts.json` | Normalized slot 0 / slot 1 prompts per scenario (system prompts stored once by digest). Regenerate only with `C0_UPDATE_GOLDEN=1` and review the diff. |
 
@@ -126,9 +127,14 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 - **Isolated commitment traces:** only the bystander's gate trace and the receipt trace persist; the broad turn's `stage2_full_parse` and `executive_plan` traces are dropped with its NO_STORE label. The executed write needs confirmation because the window is tainted.
 - **PRIVATE_ONLY redirect:** the percept's STM row stays on the room stream under `private:alice`, and every derived row, goal, reminder and emission moves to `dm:alice`.
 
+### 5.2 Retention sweep observations (baseline, not endorsed)
+
+- **C12a scope is two stages, not one.** Besides the owner-tier filters at `1378–1511`, a later untrusted-root stage (`2074–2193`) re-evaluates actions and confirmations: every expired root spoken by a GUEST or UNTRUSTED person, or carrying `external_untrusted` or taint, is an untrusted root. Unexecuted actions linked directly to it are wiped even under a protected goal, executed ones are kept with arguments redacted (`retention_expired_untrusted_args`), and its confirmations are deleted unconditionally. Extract both stages in C12a, or record why the second one stays.
+- **H1-P3 asymmetry made concrete.** Goals have no untrusted-root rule. A protected owner's goal derived from an expiring guest turn survives with its summary, efference row, goal-attached action, confirmation, watch and reminder. The same owner's action linked directly to that turn is wiped. C3 changes the goal side deliberately; the `PROTECTED_*` rows in the test are the ones expected to move.
+- **Watches and reminders** survive if either their own owner or their goal's owner is protected, so a protected person's watch on a wiped guest goal survives. Records with no owner, or owned by an unregistered person, are treated as unprotected.
+
 ## 6. Residual C0 gaps (next C0 increment)
 
 - Worker re-entry: claim rejection (duplicate or mismatched `worker_completed` events), research-worker untrusted wrapping, and guard exits inside the re-entry tool batch. Cancel, purge and roster change before and during re-entry are covered.
 - `_apply_goal_ops` label narrowing on `continue` (`narrow_goal_label` returning `None`). A goal-version change between batch calls has no producer other than cancellation, so it is covered by the cancel case.
-- `sweep_expired_retention` characterization ahead of C12a (goal/commitment filtering phase).
 - Branch-coverage tooling is a scratch `sys.monitoring` plugin, not yet in the repository.
