@@ -15,6 +15,7 @@ Commands:
   /room <name>              Switch active room stream (default: room:living_room)
   /capture <mode>           Set stream CapturePolicy (normal | private_only | no_store)
   /watch <owner> <h1,h2> | <desc>  Register a WatchItem in AttentionAgenda
+  /sleep                    Trigger forced Slot 2 consolidation across pending STM events
   /forget [N]               Atomically purge last N events + derived state in current stream
   /resume                   Clear SpeechStop playback suppression & deliver due reminders
   /state                    Show WorldState present snapshot & active WatchItems
@@ -88,8 +89,10 @@ async def run_cli_simulator(
             tag = f"[bold magenta]cat-ai -> {action.target_stream_id}[/bold magenta]"
             if action.text:
                 console.print(f"{tag}: {action.text}")
+            elif action.verbatim_block:
+                console.print(f"{tag}:")
         if action.verbatim_block:
-            console.print(action.verbatim_block)
+            console.print(action.verbatim_block, markup=False, highlight=False)
 
     def _on_task_done(task: asyncio.Task[OutgoingAction | None]) -> None:
         dispatched_tasks.discard(task)
@@ -110,10 +113,10 @@ async def run_cli_simulator(
             "dm:alice", audience_mode="private_dm", known_audience_ids=("alice",)
         )
 
-        console.print("[bold cyan]cat-ai Phase 1 Multi-Speaker Room Simulator (v2.3)[/bold cyan]")
+        console.print("[bold cyan]cat-ai Phase 2 Multi-Speaker Room Simulator (v2.3)[/bold cyan]")
         console.print(
             "Format: `alice: hello` | `/dm alice: secret` | `/watch alice wed,drinks | Paper due Wed` "
-            "| `/forget` | `/resume` | `/state` | `/goals` | `/quit`"
+            "| `/sleep` | `/forget` | `/resume` | `/state` | `/goals` | `/quit`"
         )
 
         while True:
@@ -158,6 +161,23 @@ async def run_cli_simulator(
                     console.print(
                         f"  - {c.action_summary} (approvers={c.required_approver_ids}, reason={c.reason})"
                     )
+                continue
+            if line == "/sleep" or line.startswith("/sleep "):
+                parts = line.split()
+                max_batches = 20
+                if len(parts) > 1:
+                    try:
+                        max_batches = max(int(parts[1]), 1)
+                    except ValueError:
+                        console.print("[yellow]Usage: /sleep [max_batches][/yellow]")
+                        continue
+                rep = await engine.consolidator.run_once(force=True, max_batches=max_batches)
+                console.print(
+                    f"Consolidation complete: batches={rep.batches_committed}/{rep.batches_attempted}, "
+                    f"events={rep.events_consolidated}, beliefs={rep.beliefs_written} "
+                    f"(superseded={rep.beliefs_superseded}, contested={rep.beliefs_contested}), "
+                    f"episodes={rep.episodes_written}, conflicts={rep.conflicts_emitted}"
+                )
                 continue
             if line.startswith("/forget"):
                 parts = line.split()
@@ -231,7 +251,7 @@ async def run_cli_simulator(
 
 
 def cli_main() -> None:
-    parser = argparse.ArgumentParser(description="Run cat-ai Phase 1 CLI room simulator.")
+    parser = argparse.ArgumentParser(description="Run cat-ai Phase 2 CLI room simulator.")
     parser.add_argument("--db", type=Path, default=Path("data/cat_ai_sim.db"))
     parser.add_argument("--config-dir", type=Path, default=Path("config"))
     args = parser.parse_args()

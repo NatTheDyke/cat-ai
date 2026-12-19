@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 import sqlite3
+import struct
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
@@ -24,6 +27,7 @@ from typing import Any, Self
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import aiosqlite
+import sqlite_vec
 
 from cat_ai.schemas.common import (
     ActionState,
@@ -43,7 +47,8 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.state import ObservedEntityState, SituationalState, WatchItem
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+EMBEDDING_DIMENSIONS = 384
 _SQL_CHUNK_SIZE = 500
 _TERMINAL_GOAL_STATUSES = frozenset({"cancelled", "superseded", "completed"})
 _TERMINAL_REMINDER_STATUSES = frozenset(
@@ -53,7 +58,151 @@ _TERMINAL_REMINDER_STATUSES = frozenset(
         "deleted",
     }
 )
+_VALID_BELIEF_STATUSES = frozenset({"active", "contested", "superseded", "retracted"})
 _FAIL_CLOSED_SCOPE = "private:__none__"
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _serialize_f32_vector(
+    vector: Sequence[float],
+    *,
+    expected_dim: int = EMBEDDING_DIMENSIONS,
+) -> bytes:
+    """Validate and pack a finite float sequence into little-endian IEEE 754 float32 bytes."""
+    if type(vector) in (bytes, bytearray, memoryview):
+        raise ValueError("Expected sequence of float values, not raw bytes.")
+    vals: list[float] = []
+    for item in vector:
+        if type(item) is bool:
+            raise ValueError("Boolean values are forbidden in embedding vectors.")
+        fval = float(item)
+        if not math.isfinite(fval):
+            raise ValueError("Embedding vectors must contain only finite float values.")
+        vals.append(fval)
+    if not vals:
+        raise ValueError("Embedding vector must not be empty.")
+    if len(vals) != expected_dim:
+        raise ValueError(f"Expected embedding vector of length {expected_dim}, got {len(vals)}.")
+    return struct.pack(f"<{expected_dim}f", *vals)
+
+
+def _clean_allowed_scopes(allowed_visibility_scopes: Sequence[str]) -> set[str]:
+    """Return non-empty allowed scopes excluding the fail-closed sentinel."""
+    return {
+        s
+        for raw in allowed_visibility_scopes
+        if (s := str(raw).strip()) and s != _FAIL_CLOSED_SCOPE
+    }
+
+
+def _constraints_permitted(
+    constraints: tuple[str, ...],
+    allowed_set: set[str],
+) -> bool:
+    """Fail-closed conjunction check: every visibility constraint must be allowed."""
+    if not constraints or not allowed_set:
+        return False
+    return all(
+        bool(c) and c != _FAIL_CLOSED_SCOPE and c in allowed_set
+        for c in constraints
+    )
+
+
+def _strictest_visibility_scope(constraints: tuple[str, ...]) -> str:
+    """
+    Derive the strictest representative visibility_scope column value from normalized
+    visibility_constraints (_FAIL_CLOSED_SCOPE > private:* > stream:* > household > public).
+    Multiple distinct private:* principals fail closed to _FAIL_CLOSED_SCOPE.
+    """
+    if not constraints:
+        return _FAIL_CLOSED_SCOPE
+    if _FAIL_CLOSED_SCOPE in constraints or any(not _is_valid_scope(c) for c in constraints):
+        return _FAIL_CLOSED_SCOPE
+    private_scopes = sorted(c for c in constraints if c.startswith("private:"))
+    if len(private_scopes) > 1:
+        return _FAIL_CLOSED_SCOPE
+    if len(private_scopes) == 1:
+        return private_scopes[0]
+    stream_scopes = sorted(c for c in constraints if c.startswith("stream:"))
+    if stream_scopes:
+        return stream_scopes[0]
+    if "household" in constraints:
+        return "household"
+    if "public" in constraints:
+        return "public"
+    return _FAIL_CLOSED_SCOPE
+
+
+def _parse_capture_policy(raw_value: Any) -> CapturePolicy:
+    """Parse stored capture_policy fail-closed (unknown values map to NO_STORE)."""
+    raw_cap = str(raw_value) if raw_value else CapturePolicy.NORMAL.value
+    try:
+        return CapturePolicy(raw_cap)
+    except ValueError:
+        return CapturePolicy.NO_STORE
+
+
+async def _load_sqlite_vec(conn: aiosqlite.Connection) -> None:
+    """Load sqlite-vec extension and immediately disable extension loading afterward."""
+    await conn.enable_load_extension(True)
+    try:
+        await conn.load_extension(sqlite_vec.loadable_path())
+    finally:
+        await conn.enable_load_extension(False)
+
+
+def _monotonic_provenance_sql(table: str) -> str:
+    """SQL expression preserving the least-trusted provenance on UPSERT conflict."""
+    return f"""CASE
+        WHEN {table}.provenance = 'external_untrusted'
+            OR excluded.provenance = 'external_untrusted'
+            THEN 'external_untrusted'
+        WHEN (
+            CASE {table}.provenance
+                WHEN 'external_untrusted' THEN 0
+                WHEN 'inferred' THEN 1
+                WHEN 'self_output' THEN 2
+                WHEN 'user_stated' THEN 3
+                WHEN 'system_internal' THEN 4
+                WHEN 'user_verified' THEN 5
+                ELSE 0
+            END
+        ) <= (
+            CASE excluded.provenance
+                WHEN 'external_untrusted' THEN 0
+                WHEN 'inferred' THEN 1
+                WHEN 'self_output' THEN 2
+                WHEN 'user_stated' THEN 3
+                WHEN 'system_internal' THEN 4
+                WHEN 'user_verified' THEN 5
+                ELSE 0
+            END
+        ) THEN {table}.provenance
+        ELSE excluded.provenance
+    END"""
+
+
+def _monotonic_capture_policy_sql(table: str) -> str:
+    """SQL expression preserving the most restrictive capture_policy on UPSERT conflict."""
+    return f"""CASE
+        WHEN {table}.capture_policy = 'no_store'
+            OR excluded.capture_policy = 'no_store'
+            THEN 'no_store'
+        WHEN {table}.capture_policy = 'private_only'
+            OR excluded.capture_policy = 'private_only'
+            THEN 'private_only'
+        ELSE 'normal'
+    END"""
+
+
+def _knn_k_schedule(limit: int) -> tuple[int, ...]:
+    """Progressive KNN oversampling k values for post-filtered vec0 search."""
+    first = max(limit * 8, 64)
+    out: list[int] = [first]
+    for step in (512, 4096):
+        if step > out[-1]:
+            out.append(step)
+    return tuple(out)
 
 
 def _chunked[T](seq: Iterable[T], size: int = _SQL_CHUNK_SIZE) -> Iterator[list[T]]:
@@ -264,6 +413,8 @@ CREATE TABLE IF NOT EXISTS belief_assertions (
     provenance TEXT NOT NULL,
     visibility_scope TEXT NOT NULL,
     visibility_constraints_json TEXT,
+    capture_policy TEXT NOT NULL DEFAULT 'normal',
+    context_tainted INTEGER NOT NULL DEFAULT 0,
     retention_class TEXT NOT NULL DEFAULT 'approved_ltm',
     content_expires_at TEXT,
     confidence REAL NOT NULL DEFAULT 0.8,
@@ -282,9 +433,11 @@ CREATE TABLE IF NOT EXISTS ltm_episodes (
     stream_id TEXT NOT NULL,
     visibility_scope TEXT NOT NULL,
     visibility_constraints_json TEXT,
+    capture_policy TEXT NOT NULL DEFAULT 'normal',
     participant_ids_json TEXT NOT NULL,
     summary_text TEXT NOT NULL,
     provenance TEXT NOT NULL,
+    context_tainted INTEGER NOT NULL DEFAULT 0,
     retention_class TEXT NOT NULL DEFAULT 'approved_ltm',
     content_expires_at TEXT,
     importance_score REAL NOT NULL DEFAULT 0.5,
@@ -292,6 +445,24 @@ CREATE TABLE IF NOT EXISTS ltm_episodes (
     episode_end TEXT NOT NULL,
     created_at TEXT NOT NULL,
     tombstoned_at TEXT
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS ltm_episodes_fts USING fts5(
+    episode_summary_id UNINDEXED,
+    stream_id UNINDEXED,
+    visibility_scope UNINDEXED,
+    summary_text,
+    tokenize='porter unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS ltm_episodes_vec USING vec0(
+    episode_summary_id TEXT PRIMARY KEY,
+    embedding float[384] distance_metric=cosine
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS belief_assertions_vec USING vec0(
+    assertion_id TEXT PRIMARY KEY,
+    embedding float[384] distance_metric=cosine
 );
 
 CREATE TABLE IF NOT EXISTS source_anchors (
@@ -477,6 +648,10 @@ CREATE INDEX IF NOT EXISTS idx_source_anchors_author ON source_anchors(author_pe
 CREATE INDEX IF NOT EXISTS idx_preapproved_grants_goal ON preapproved_grants(goal_id);
 CREATE INDEX IF NOT EXISTS idx_action_grant_claims_goal ON action_grant_claims(goal_id);
 CREATE INDEX IF NOT EXISTS idx_action_grant_claims_grant ON action_grant_claims(grant_id);
+CREATE INDEX IF NOT EXISTS idx_beliefs_bitemporal
+    ON belief_assertions(subject_key, predicate, assertion_status, valid_from, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_stm_unconsolidated
+    ON short_term_events(consolidated_at, tombstoned_at, event_timestamp);
 """
 
 _V23_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -509,6 +684,17 @@ _V23_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "watch_items": (
         ("created_at", "TEXT"),
         ("label_json", "TEXT"),
+    ),
+}
+
+_V3_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "belief_assertions": (
+        ("capture_policy", "TEXT NOT NULL DEFAULT 'normal'"),
+        ("context_tainted", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "ltm_episodes": (
+        ("capture_policy", "TEXT NOT NULL DEFAULT 'normal'"),
+        ("context_tainted", "INTEGER NOT NULL DEFAULT 0"),
     ),
 }
 
@@ -593,6 +779,8 @@ class StoredBeliefAssertion:
     valid_time_precision: str = "exact"
     invalidated_at: str | None = None
     superseded_by_id: str | None = None
+    capture_policy: CapturePolicy = CapturePolicy.NORMAL
+    context_tainted: bool = False
 
 
 @dataclass(frozen=True)
@@ -612,6 +800,81 @@ class StoredLtmEpisode:
     retention_class: RetentionClass = "approved_ltm"
     content_expires_at: str | None = None
     importance_score: float = 0.5
+    capture_policy: CapturePolicy = CapturePolicy.NORMAL
+    context_tainted: bool = False
+
+
+@dataclass(frozen=True)
+class ScoredBeliefHit:
+    """Scored bi-temporal belief match returned by vector retrieval."""
+
+    belief: StoredBeliefAssertion
+    score: float
+    distance: float | None = None
+
+
+@dataclass(frozen=True)
+class ScoredEpisodeHit:
+    """Scored LTM episode match returned by FTS5 or vector retrieval."""
+
+    episode: StoredLtmEpisode
+    score: float
+    distance: float | None = None
+
+
+@dataclass(frozen=True)
+class ConsolidationBeliefWrite:
+    """Atomic consolidation write descriptor for a belief assertion and its transitions."""
+
+    assertion_id: str
+    subject_key: str
+    predicate: str
+    object_value: str
+    assertion_status: str
+    provenance: str
+    visibility_scope: str
+    visibility_constraints: tuple[str, ...]
+    capture_policy: CapturePolicy
+    context_tainted: bool
+    retention_class: RetentionClass
+    content_expires_at: datetime | str | None
+    confidence: float
+    source_event_time: datetime | str
+    valid_from: datetime | str
+    valid_until: datetime | str | None = None
+    valid_time_precision: str = "exact"
+    recorded_at: datetime | str | None = None
+    source_event_ids: tuple[str, ...] = ()
+    embedding: tuple[float, ...] | None = None
+    supersede_ids: tuple[str, ...] = ()
+    supersede_valid_until: datetime | str | None = None
+    supersede_invalidated_at: datetime | str | None = None
+    contest_ids: tuple[str, ...] = ()
+    source_anchor_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConsolidationEpisodeWrite:
+    """Atomic consolidation write descriptor for an LTM episode summary."""
+
+    episode_summary_id: str
+    stream_id: str
+    visibility_scope: str
+    visibility_constraints: tuple[str, ...]
+    capture_policy: CapturePolicy
+    participant_ids: tuple[str, ...]
+    summary_text: str
+    provenance: str
+    context_tainted: bool
+    retention_class: RetentionClass
+    content_expires_at: datetime | str | None
+    importance_score: float
+    episode_start: datetime | str
+    episode_end: datetime | str
+    created_at: datetime | str | None = None
+    source_event_ids: tuple[str, ...] = ()
+    embedding: tuple[float, ...] | None = None
+    source_anchor_ids: tuple[str, ...] = ()
 
 
 class SqliteCognitiveStore:
@@ -705,22 +968,23 @@ class SqliteCognitiveStore:
         return False
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
-        """Idempotently migrate pre-v2.3 databases to SCHEMA_VERSION = 2."""
+        """Idempotently migrate v0/v1/v2 databases to SCHEMA_VERSION = 3."""
         async with conn.execute("PRAGMA user_version;") as cur:
             row = await cur.fetchone()
         current_version = int(row[0]) if row is not None else 0
 
-        # 1. Inspect existing tables and apply missing ALTER TABLE ADD COLUMN statements
-        for table_name, columns in _V23_COLUMN_MIGRATIONS.items():
-            async with conn.execute(f"PRAGMA table_info({table_name});") as cur:
-                existing_cols = {str(r[1]) for r in await cur.fetchall()}
-            for col_name, col_def in columns:
-                if col_name not in existing_cols:
-                    await conn.execute(
-                        f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def};"
-                    )
+        # 1. Inspect existing tables and apply missing v2 and v3 ALTER TABLE ADD COLUMN statements
+        for migration_map in (_V23_COLUMN_MIGRATIONS, _V3_COLUMN_MIGRATIONS):
+            for table_name, columns in migration_map.items():
+                async with conn.execute(f"PRAGMA table_info({table_name});") as cur:
+                    existing_cols = {str(r[1]) for r in await cur.fetchall()}
+                for col_name, col_def in columns:
+                    if col_name not in existing_cols:
+                        await conn.execute(
+                            f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def};"
+                        )
 
-        # 2. Ensure post-migration indexes exist on all v2.3 columns/tables
+        # 2. Ensure post-migration indexes exist on all v2.3 / v3 columns and tables
         await conn.executescript(POST_MIGRATION_INDEX_SQL)
 
         # 3. Backfill legacy rows conservatively inside one atomic transaction
@@ -746,8 +1010,8 @@ class SqliteCognitiveStore:
                         (json.dumps(list(constraints)), pk_val),
                     )
 
-            # Legacy efference copies created before v2.3 belong to 'derived' retention class
-            if current_version < SCHEMA_VERSION:
+            # Legacy efference copies created before v2 belong to 'derived' retention class
+            if current_version < 2:
                 await conn.execute(
                     """
                     UPDATE short_term_events
@@ -838,10 +1102,73 @@ class SqliteCognitiveStore:
                         ),
                     )
 
+            # v3 conservative backfills: taint, private_only capture policy, and ltm_episodes_fts
+            if current_version < 3:
+                await conn.execute(
+                    """
+                    UPDATE short_term_events
+                    SET context_tainted = 1
+                    WHERE provenance = 'external_untrusted' AND context_tainted = 0
+                    """
+                )
+                await conn.execute(
+                    """
+                    UPDATE belief_assertions
+                    SET context_tainted = 1
+                    WHERE provenance = 'external_untrusted' AND context_tainted = 0
+                    """
+                )
+                await conn.execute(
+                    """
+                    UPDATE ltm_episodes
+                    SET context_tainted = 1
+                    WHERE provenance = 'external_untrusted' AND context_tainted = 0
+                    """
+                )
+                await conn.execute(
+                    """
+                    UPDATE belief_assertions
+                    SET capture_policy = 'private_only'
+                    WHERE visibility_scope LIKE 'private:%' AND capture_policy = 'normal'
+                    """
+                )
+                await conn.execute(
+                    """
+                    UPDATE ltm_episodes
+                    SET capture_policy = 'private_only'
+                    WHERE visibility_scope LIKE 'private:%' AND capture_policy = 'normal'
+                    """
+                )
+                async with conn.execute(
+                    """
+                    SELECT e.episode_summary_id, e.stream_id, e.visibility_scope, e.summary_text
+                    FROM ltm_episodes e
+                    WHERE e.tombstoned_at IS NULL
+                      AND e.capture_policy != 'no_store'
+                      AND COALESCE(e.visibility_constraints_json, '') != '["private:__none__"]'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM ltm_episodes_fts f
+                          WHERE f.episode_summary_id = e.episode_summary_id
+                      )
+                    """
+                ) as cur:
+                    missing_fts_rows = await cur.fetchall()
+                for ep_id, st_id, vis_scope, summary_txt in missing_fts_rows:
+                    await conn.execute(
+                        """
+                        INSERT INTO ltm_episodes_fts (
+                            episode_summary_id, stream_id, visibility_scope, summary_text
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (ep_id, st_id, vis_scope, summary_txt),
+                    )
+
             await conn.execute("COMMIT")
         except BaseException:
-            if conn.in_transaction:
-                await conn.execute("ROLLBACK")
+            try:
+                await asyncio.shield(conn.execute("ROLLBACK"))
+            except (sqlite3.OperationalError, asyncio.CancelledError):
+                pass
             raise
 
         if current_version < SCHEMA_VERSION:
@@ -851,23 +1178,25 @@ class SqliteCognitiveStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
         try:
+            await _load_sqlite_vec(conn)
             await conn.execute("PRAGMA journal_mode = WAL;")
             await conn.execute("PRAGMA busy_timeout = 5000;")
             await conn.execute("PRAGMA secure_delete = ON;")
             await conn.execute("PRAGMA foreign_keys = ON;")
             await conn.executescript(SCHEMA_SQL)
-            await self._migrate_schema(conn)
             # Enable FTS5 secure-delete if supported by the bundled SQLite build (3.42+)
-            try:
-                await conn.execute(
-                    "INSERT INTO short_term_events_fts(short_term_events_fts, rank) "
-                    "VALUES('secure-delete', 1);"
-                )
-            except sqlite3.OperationalError:
-                pass
+            for fts_table in ("short_term_events_fts", "ltm_episodes_fts"):
+                try:
+                    await conn.execute(
+                        f"INSERT INTO {fts_table}({fts_table}, rank) VALUES('secure-delete', 1);"
+                    )
+                except sqlite3.OperationalError:
+                    pass
+            await self._migrate_schema(conn)
 
             read_conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
             try:
+                await _load_sqlite_vec(read_conn)
                 await read_conn.execute("PRAGMA query_only = ON;")
                 await read_conn.execute("PRAGMA busy_timeout = 5000;")
             except BaseException:
@@ -1072,6 +1401,7 @@ class SqliteCognitiveStore:
             cap_policy = CapturePolicy(raw_cap)
         except ValueError:
             cap_policy = CapturePolicy.NO_STORE
+        provenance = str(r[7])
         ret_class: RetentionClass = (
             r[13] if r[13] in ("raw", "derived", "approved_ltm") else "raw"
         )
@@ -1083,12 +1413,12 @@ class SqliteCognitiveStore:
             visibility_scope=r[4],
             speaker_person_id=r[5],
             raw_content=r[6],
-            provenance=r[7],
+            provenance=provenance,
             is_efference_copy=bool(r[8]),
             event_timestamp=r[9],
             visibility_constraints=vis_constraints,
             capture_policy=cap_policy,
-            context_tainted=bool(r[12]),
+            context_tainted=bool(r[12]) or provenance == "external_untrusted",
             retention_class=ret_class,
             retention_expires_at=r[14],
         )
@@ -1158,7 +1488,7 @@ class SqliteCognitiveStore:
                     raw_content,
                     json.dumps(parsed_json, default=str) if parsed_json is not None else None,
                     provenance,
-                    1 if context_tainted else 0,
+                    1 if (context_tainted or provenance == "external_untrusted") else 0,
                     eff_retention_class,
                     1 if is_efference_copy else 0,
                     1 if trainable else 0,
@@ -1211,11 +1541,16 @@ class SqliteCognitiveStore:
         self,
         *,
         query: str,
-        allowed_visibility_scopes: tuple[str, ...],
+        allowed_visibility_scopes: Sequence[str],
         limit: int = 8,
         require_all_tokens: bool = False,
+        now: datetime | None = None,
+        include_expired: bool = True,
     ) -> list[StoredEvent]:
         if not query.strip() or not allowed_visibility_scopes or limit <= 0:
+            return []
+        allowed_set = _clean_allowed_scopes(allowed_visibility_scopes)
+        if not allowed_set:
             return []
         tokens = [
             "".join(ch for ch in tok if ch.isalnum() or ch in ("_", "-"))
@@ -1226,49 +1561,147 @@ class SqliteCognitiveStore:
             return []
         joiner = " AND " if require_all_tokens else " OR "
         fts_query = joiner.join(safe_tokens)
-        allowed_set = set(allowed_visibility_scopes)
-        placeholders = ",".join("?" for _ in allowed_visibility_scopes)
+
+        extra_clauses = ["e.tombstoned_at IS NULL", "e.capture_policy != 'no_store'"]
+        base_params: list[Any] = [fts_query]
+        if not include_expired:
+            effective_now = now if now is not None else utc_now()
+            extra_clauses.append("(e.retention_expires_at IS NULL OR e.retention_expires_at > ?)")
+            base_params.append(to_utc_iso(effective_now))
+        extra_where = " AND ".join(extra_clauses)
+
+        results: list[StoredEvent] = []
+        for fetch_limit in _knn_k_schedule(limit):
+            async with self.read_conn.execute(
+                f"""
+                SELECT e.event_id, e.trace_id, e.goal_id, e.stream_id, e.visibility_scope,
+                       e.speaker_person_id, e.raw_content, e.provenance,
+                       e.is_efference_copy, e.event_timestamp,
+                       e.visibility_constraints_json, e.capture_policy,
+                       e.context_tainted, e.retention_class, e.retention_expires_at
+                FROM short_term_events_fts f
+                JOIN short_term_events e ON e.event_id = f.event_id
+                WHERE short_term_events_fts MATCH ?
+                  AND {extra_where}
+                ORDER BY bm25(short_term_events_fts)
+                LIMIT ?
+                """,
+                [*base_params, fetch_limit],
+            ) as cur:
+                rows = await cur.fetchall()
+            results = []
+            for r in rows:
+                ev = self._row_to_stored_event(r)
+                if ev.capture_policy == CapturePolicy.NO_STORE:
+                    continue
+                if self._is_fenced([ev.event_id, ev.goal_id]):
+                    continue
+                if _constraints_permitted(ev.visibility_constraints, allowed_set):
+                    results.append(ev)
+                    if len(results) >= limit:
+                        return results
+            if len(rows) < fetch_limit:
+                break
+        return results
+
+    async def list_unconsolidated_stm_events(
+        self,
+        *,
+        limit: int = 10,
+        exclude_no_store: bool = True,
+        exclude_efference: bool = False,
+        now: datetime | None = None,
+    ) -> list[StoredEvent]:
+        """Return oldest unconsolidated, non-tombstoned, unexpired STM events for micro-batching."""
+        if limit <= 0:
+            return []
+        effective_now = now if now is not None else utc_now()
+        now_iso = to_utc_iso(effective_now)
+        clauses = [
+            "consolidated_at IS NULL",
+            "tombstoned_at IS NULL",
+            "(retention_expires_at IS NULL OR retention_expires_at > ?)",
+        ]
+        params: list[Any] = [now_iso]
+        if exclude_no_store:
+            clauses.append("capture_policy != 'no_store'")
+        if exclude_efference:
+            clauses.append("is_efference_copy = 0")
+        where = " AND ".join(clauses)
         fetch_limit = max(limit * 4, limit + 16)
         async with self.read_conn.execute(
             f"""
-            SELECT e.event_id, e.trace_id, e.goal_id, e.stream_id, e.visibility_scope,
-                   e.speaker_person_id, e.raw_content, e.provenance,
-                   e.is_efference_copy, e.event_timestamp,
-                   e.visibility_constraints_json, e.capture_policy,
-                   e.context_tainted, e.retention_class, e.retention_expires_at
-            FROM short_term_events_fts f
-            JOIN short_term_events e ON e.event_id = f.event_id
-            WHERE short_term_events_fts MATCH ?
-              AND e.tombstoned_at IS NULL
-              AND e.visibility_scope IN ({placeholders})
-            ORDER BY bm25(short_term_events_fts)
+            SELECT event_id, trace_id, goal_id, stream_id, visibility_scope,
+                   speaker_person_id, raw_content, provenance,
+                   is_efference_copy, event_timestamp,
+                   visibility_constraints_json, capture_policy,
+                   context_tainted, retention_class, retention_expires_at
+            FROM short_term_events
+            WHERE {where}
+            ORDER BY event_timestamp ASC, event_id ASC
             LIMIT ?
             """,
-            [fts_query, *allowed_visibility_scopes, fetch_limit],
+            [*params, fetch_limit],
         ) as cur:
             rows = await cur.fetchall()
-        results: list[StoredEvent] = []
+        out: list[StoredEvent] = []
         for r in rows:
             ev = self._row_to_stored_event(r)
-            if ev.visibility_constraints and all(
-                c in allowed_set for c in ev.visibility_constraints
-            ):
-                results.append(ev)
-                if len(results) >= limit:
-                    break
-        return results
+            if exclude_no_store and ev.capture_policy == CapturePolicy.NO_STORE:
+                continue
+            if self._is_fenced([ev.event_id, ev.goal_id]):
+                continue
+            out.append(ev)
+            if len(out) >= limit:
+                break
+        return out
+
+    async def mark_stm_events_consolidated(
+        self,
+        event_ids: Sequence[str],
+        *,
+        consolidated_at: datetime | None = None,
+    ) -> int:
+        """Mark non-tombstoned, non-NO_STORE, unfenced STM events consolidated in <=500 batches."""
+        clean_ids = list(dict.fromkeys(str(eid) for eid in event_ids if eid))
+        if not clean_ids:
+            return 0
+        ts_iso = to_utc_iso(consolidated_at if consolidated_at is not None else utc_now())
+        total = 0
+        async with self.transaction() as conn:
+            eligible = [eid for eid in clean_ids if not self._is_fenced([eid])]
+            if not eligible:
+                return 0
+            for batch in _chunked(eligible):
+                ph = ",".join("?" for _ in batch)
+                async with conn.execute(
+                    f"""
+                    UPDATE short_term_events
+                    SET consolidated_at = ?
+                    WHERE event_id IN ({ph})
+                      AND tombstoned_at IS NULL
+                      AND consolidated_at IS NULL
+                      AND capture_policy != 'no_store'
+                    """,
+                    [ts_iso, *batch],
+                ) as cur:
+                    total += cur.rowcount
+        return total
 
     async def recent_stm_events(
         self,
         *,
         stream_id: str,
-        allowed_visibility_scopes: tuple[str, ...],
+        allowed_visibility_scopes: Sequence[str],
         limit: int = 12,
     ) -> list[StoredEvent]:
         if not allowed_visibility_scopes or limit <= 0:
             return []
-        allowed_set = set(allowed_visibility_scopes)
-        placeholders = ",".join("?" for _ in allowed_visibility_scopes)
+        allowed_set = _clean_allowed_scopes(allowed_visibility_scopes)
+        if not allowed_set:
+            return []
+        allowed_list = sorted(allowed_set)
+        placeholders = ",".join("?" for _ in allowed_list)
         fetch_limit = max(limit * 4, limit + 16)
         async with self.read_conn.execute(
             f"""
@@ -1280,19 +1713,22 @@ class SqliteCognitiveStore:
             FROM short_term_events
             WHERE stream_id = ?
               AND tombstoned_at IS NULL
+              AND capture_policy != 'no_store'
               AND visibility_scope IN ({placeholders})
             ORDER BY event_timestamp DESC
             LIMIT ?
             """,
-            [stream_id, *allowed_visibility_scopes, fetch_limit],
+            [stream_id, *allowed_list, fetch_limit],
         ) as cur:
             rows = await cur.fetchall()
         filtered: list[StoredEvent] = []
         for r in rows:
             ev = self._row_to_stored_event(r)
-            if ev.visibility_constraints and all(
-                c in allowed_set for c in ev.visibility_constraints
-            ):
+            if ev.capture_policy == CapturePolicy.NO_STORE:
+                continue
+            if self._is_fenced([ev.event_id, ev.goal_id]):
+                continue
+            if _constraints_permitted(ev.visibility_constraints, allowed_set):
                 filtered.append(ev)
                 if len(filtered) >= limit:
                     break
@@ -1387,6 +1823,45 @@ class SqliteCognitiveStore:
                         next_frontier.append(cid)
             frontier = next_frontier
         return by_kind
+
+    async def classify_node_kinds(self, node_ids: Sequence[str]) -> dict[str, str]:
+        """
+        Classify existing node IDs into their exact `derivation_edges.parent_kind`:
+        `"belief_assertion"`, `"ltm_episode"`, `"source_anchor"`, or `"short_term_event"`.
+
+        Checks tables in precedence order (chunked <= 500) so an expired STM event converted
+        into a surviving `source_anchor` classifies accurately as `"source_anchor"`.
+        """
+        clean_ids = list(dict.fromkeys(str(nid) for nid in node_ids if nid))
+        if not clean_ids:
+            return {}
+
+        kinds: dict[str, str] = {}
+        remaining = list(clean_ids)
+        for table, pk_col, kind_name, live_only in (
+            ("belief_assertions", "assertion_id", "belief_assertion", True),
+            ("ltm_episodes", "episode_summary_id", "ltm_episode", True),
+            ("source_anchors", "source_id", "source_anchor", False),
+            ("short_term_events", "event_id", "short_term_event", True),
+        ):
+            if not remaining:
+                break
+            where_extra = " AND tombstoned_at IS NULL" if live_only else ""
+            matched: set[str] = set()
+            for batch in _chunked(remaining):
+                ph = ",".join("?" for _ in batch)
+                async with self.read_conn.execute(
+                    f"SELECT {pk_col} FROM {table} WHERE {pk_col} IN ({ph}){where_extra}",
+                    batch,
+                ) as cur:
+                    for (rid,) in await cur.fetchall():
+                        rid_s = str(rid)
+                        kinds[rid_s] = kind_name
+                        matched.add(rid_s)
+            if matched:
+                remaining = [nid for nid in remaining if nid not in matched]
+
+        return kinds
 
     # ------------------------------------------------------------------
     # Source Anchors & Phase 1 LTM Fixture Helpers (HIGH-3 / P5)
@@ -1501,6 +1976,19 @@ class SqliteCognitiveStore:
     async def _is_node_live_in_tx(
         conn: aiosqlite.Connection, kind: str, node_ids: set[str]
     ) -> set[str]:
+        if not node_ids:
+            return set()
+        if kind == "pending_confirmation":
+            live_confs: set[str] = set()
+            for batch in _chunked(node_ids):
+                ph = ",".join("?" for _ in batch)
+                async with conn.execute(
+                    f"SELECT confirmation_id FROM pending_confirmations "
+                    f"WHERE confirmation_id IN ({ph})",
+                    batch,
+                ) as cur:
+                    live_confs |= {str(r[0]) for r in await cur.fetchall()}
+            return live_confs
         table_map = {
             "belief_assertion": ("belief_assertions", "assertion_id"),
             "ltm_episode": ("ltm_episodes", "episode_summary_id"),
@@ -1509,9 +1997,10 @@ class SqliteCognitiveStore:
             "watch_item": ("watch_items", "watch_id"),
             "reminder": ("reminders", "reminder_id"),
             "action_record": ("action_records", "action_id"),
+            "cognitive_trace": ("cognitive_traces", "trace_row_id"),
         }
         entry = table_map.get(kind)
-        if entry is None or not node_ids:
+        if entry is None:
             return set()
         table, pk_col = entry
         live: set[str] = set()
@@ -1525,7 +2014,10 @@ class SqliteCognitiveStore:
         return live
 
     async def _gc_orphan_source_anchors_in_tx(
-        self, conn: aiosqlite.Connection
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        removed_ids_out: set[str] | None = None,
     ) -> tuple[int, int]:
         """
         Remove every source_anchor that has zero non-tombstoned surviving descendants,
@@ -1550,6 +2042,9 @@ class SqliteCognitiveStore:
 
         if not orphan_ids:
             return 0, 0
+
+        if removed_ids_out is not None:
+            removed_ids_out.update(orphan_ids)
 
         anchors_removed = 0
         edges_deleted = 0
@@ -1578,6 +2073,309 @@ class SqliteCognitiveStore:
             removed, _ = await self._gc_orphan_source_anchors_in_tx(conn)
         return removed
 
+    @staticmethod
+    def _row_to_belief_assertion(r: tuple[Any, ...]) -> StoredBeliefAssertion:
+        constraints = _parse_visibility_constraints_json(r[7], r[6])
+        cap_policy = _parse_capture_policy(r[8])
+        provenance = str(r[5])
+        context_tainted = bool(r[9]) or provenance == "external_untrusted"
+        ret_class: RetentionClass = (
+            r[10] if r[10] in ("raw", "derived", "approved_ltm") else "approved_ltm"
+        )
+        return StoredBeliefAssertion(
+            assertion_id=str(r[0]),
+            subject_key=str(r[1]),
+            predicate=str(r[2]),
+            object_value=str(r[3]),
+            assertion_status=str(r[4]),
+            provenance=provenance,
+            visibility_scope=str(r[6]),
+            visibility_constraints=constraints,
+            capture_policy=cap_policy,
+            context_tainted=context_tainted,
+            retention_class=ret_class,
+            content_expires_at=r[11],
+            confidence=float(r[12]),
+            source_event_time=str(r[13]),
+            valid_from=str(r[14]),
+            valid_until=r[15],
+            valid_time_precision=str(r[16]),
+            recorded_at=str(r[17]),
+            invalidated_at=r[18],
+            superseded_by_id=r[19],
+        )
+
+    @staticmethod
+    def _row_to_ltm_episode(r: tuple[Any, ...]) -> StoredLtmEpisode:
+        constraints = _parse_visibility_constraints_json(r[3], r[2])
+        cap_policy = _parse_capture_policy(r[4])
+        provenance = str(r[7])
+        context_tainted = bool(r[8]) or provenance == "external_untrusted"
+        ret_class: RetentionClass = (
+            r[9] if r[9] in ("raw", "derived", "approved_ltm") else "approved_ltm"
+        )
+        return StoredLtmEpisode(
+            episode_summary_id=str(r[0]),
+            stream_id=str(r[1]),
+            visibility_scope=str(r[2]),
+            visibility_constraints=constraints,
+            capture_policy=cap_policy,
+            participant_ids=tuple(json.loads(r[5])) if r[5] else (),
+            summary_text=str(r[6]),
+            provenance=provenance,
+            context_tainted=context_tainted,
+            retention_class=ret_class,
+            content_expires_at=r[10],
+            importance_score=float(r[11]),
+            episode_start=str(r[12]),
+            episode_end=str(r[13]),
+            created_at=str(r[14]),
+        )
+
+    @staticmethod
+    async def _upsert_belief_in_tx(
+        conn: aiosqlite.Connection,
+        *,
+        assertion_id: str,
+        subject_key: str,
+        predicate: str,
+        object_value: str,
+        assertion_status: str,
+        provenance: str,
+        norm_constraints: tuple[str, ...],
+        capture_policy: CapturePolicy,
+        eff_tainted: bool,
+        retention_class: RetentionClass,
+        exp_iso: str | None,
+        confidence: float,
+        src_iso: str,
+        vf_iso: str,
+        vu_iso: str | None,
+        valid_time_precision: str,
+        rec_iso: str,
+        src_list: Sequence[str],
+        emb_blob: bytes | None,
+    ) -> bool:
+        async with conn.execute(
+            """
+            SELECT visibility_scope, visibility_constraints_json, tombstoned_at
+            FROM belief_assertions
+            WHERE assertion_id = ?
+            """,
+            (assertion_id,),
+        ) as cur_existing:
+            existing = await cur_existing.fetchone()
+        eff_constraints = norm_constraints
+        if existing is not None:
+            if existing[2] is not None:
+                return False
+            prev_constraints = _parse_visibility_constraints_json(existing[1], existing[0])
+            eff_constraints = _normalize_visibility_constraints(
+                None, (*prev_constraints, *norm_constraints)
+            )
+        eff_vis_scope = _strictest_visibility_scope(eff_constraints)
+
+        async with conn.execute(
+            f"""
+            INSERT INTO belief_assertions (
+                assertion_id, subject_key, predicate, object_value, assertion_status,
+                provenance, visibility_scope, visibility_constraints_json,
+                capture_policy, context_tainted, retention_class, content_expires_at,
+                confidence, source_event_time, valid_from, valid_until,
+                valid_time_precision, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(assertion_id) DO UPDATE SET
+                subject_key = excluded.subject_key,
+                predicate = excluded.predicate,
+                object_value = excluded.object_value,
+                assertion_status = excluded.assertion_status,
+                provenance = {_monotonic_provenance_sql("belief_assertions")},
+                visibility_scope = excluded.visibility_scope,
+                visibility_constraints_json = excluded.visibility_constraints_json,
+                capture_policy = {_monotonic_capture_policy_sql("belief_assertions")},
+                context_tainted = MAX(belief_assertions.context_tainted, excluded.context_tainted),
+                retention_class = excluded.retention_class,
+                content_expires_at = CASE
+                    WHEN belief_assertions.content_expires_at IS NULL
+                        THEN excluded.content_expires_at
+                    WHEN excluded.content_expires_at IS NULL
+                        THEN belief_assertions.content_expires_at
+                    WHEN excluded.content_expires_at < belief_assertions.content_expires_at
+                        THEN excluded.content_expires_at
+                    ELSE belief_assertions.content_expires_at
+                END,
+                confidence = excluded.confidence,
+                valid_from = excluded.valid_from,
+                valid_until = excluded.valid_until,
+                valid_time_precision = excluded.valid_time_precision
+            WHERE belief_assertions.tombstoned_at IS NULL
+            """,
+            (
+                assertion_id,
+                subject_key,
+                predicate,
+                object_value,
+                assertion_status,
+                provenance,
+                eff_vis_scope,
+                json.dumps(list(eff_constraints)),
+                capture_policy.value,
+                1 if eff_tainted else 0,
+                retention_class,
+                exp_iso,
+                float(confidence),
+                src_iso,
+                vf_iso,
+                vu_iso,
+                valid_time_precision,
+                rec_iso,
+            ),
+        ) as cur:
+            if cur.rowcount <= 0:
+                return False
+        if emb_blob is not None:
+            # sqlite-vec 0.1.9 rejects INSERT OR REPLACE on TEXT PRIMARY KEY; use DELETE + INSERT
+            await conn.execute(
+                "DELETE FROM belief_assertions_vec WHERE assertion_id = ?",
+                (assertion_id,),
+            )
+            await conn.execute(
+                "INSERT INTO belief_assertions_vec (assertion_id, embedding) VALUES (?, ?)",
+                (assertion_id, emb_blob),
+            )
+        for sid in src_list:
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO derivation_edges (
+                    parent_id, parent_kind, child_id, child_kind, created_at
+                ) VALUES (?, 'short_term_event', ?, 'belief_assertion', ?)
+                """,
+                (sid, assertion_id, rec_iso),
+            )
+        return True
+
+    @staticmethod
+    async def _upsert_episode_in_tx(
+        conn: aiosqlite.Connection,
+        *,
+        episode_summary_id: str,
+        stream_id: str,
+        norm_constraints: tuple[str, ...],
+        capture_policy: CapturePolicy,
+        participant_ids: Sequence[str],
+        summary_text: str,
+        provenance: str,
+        eff_tainted: bool,
+        retention_class: RetentionClass,
+        exp_iso: str | None,
+        importance_score: float,
+        start_iso: str,
+        end_iso: str,
+        created_iso: str,
+        src_list: Sequence[str],
+        emb_blob: bytes | None,
+    ) -> bool:
+        async with conn.execute(
+            """
+            SELECT visibility_scope, visibility_constraints_json, tombstoned_at
+            FROM ltm_episodes
+            WHERE episode_summary_id = ?
+            """,
+            (episode_summary_id,),
+        ) as cur_existing:
+            existing = await cur_existing.fetchone()
+        eff_constraints = norm_constraints
+        if existing is not None:
+            if existing[2] is not None:
+                return False
+            prev_constraints = _parse_visibility_constraints_json(existing[1], existing[0])
+            eff_constraints = _normalize_visibility_constraints(
+                None, (*prev_constraints, *norm_constraints)
+            )
+        eff_vis_scope = _strictest_visibility_scope(eff_constraints)
+
+        async with conn.execute(
+            f"""
+            INSERT INTO ltm_episodes (
+                episode_summary_id, stream_id, visibility_scope,
+                visibility_constraints_json, capture_policy, participant_ids_json,
+                summary_text, provenance, context_tainted, retention_class,
+                content_expires_at, importance_score, episode_start, episode_end, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(episode_summary_id) DO UPDATE SET
+                visibility_scope = excluded.visibility_scope,
+                visibility_constraints_json = excluded.visibility_constraints_json,
+                capture_policy = {_monotonic_capture_policy_sql("ltm_episodes")},
+                participant_ids_json = excluded.participant_ids_json,
+                summary_text = excluded.summary_text,
+                provenance = {_monotonic_provenance_sql("ltm_episodes")},
+                context_tainted = MAX(ltm_episodes.context_tainted, excluded.context_tainted),
+                retention_class = excluded.retention_class,
+                content_expires_at = CASE
+                    WHEN ltm_episodes.content_expires_at IS NULL
+                        THEN excluded.content_expires_at
+                    WHEN excluded.content_expires_at IS NULL
+                        THEN ltm_episodes.content_expires_at
+                    WHEN excluded.content_expires_at < ltm_episodes.content_expires_at
+                        THEN excluded.content_expires_at
+                    ELSE ltm_episodes.content_expires_at
+                END,
+                importance_score = excluded.importance_score
+            WHERE ltm_episodes.tombstoned_at IS NULL
+            """,
+            (
+                episode_summary_id,
+                stream_id,
+                eff_vis_scope,
+                json.dumps(list(eff_constraints)),
+                capture_policy.value,
+                json.dumps(list(participant_ids)),
+                summary_text,
+                provenance,
+                1 if eff_tainted else 0,
+                retention_class,
+                exp_iso,
+                float(importance_score),
+                start_iso,
+                end_iso,
+                created_iso,
+            ),
+        ) as cur:
+            if cur.rowcount <= 0:
+                return False
+        await conn.execute(
+            "DELETE FROM ltm_episodes_fts WHERE episode_summary_id = ?",
+            (episode_summary_id,),
+        )
+        await conn.execute(
+            """
+            INSERT INTO ltm_episodes_fts (
+                episode_summary_id, stream_id, visibility_scope, summary_text
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (episode_summary_id, stream_id, eff_vis_scope, summary_text),
+        )
+        if emb_blob is not None:
+            # sqlite-vec 0.1.9 rejects INSERT OR REPLACE on TEXT PRIMARY KEY; use DELETE + INSERT
+            await conn.execute(
+                "DELETE FROM ltm_episodes_vec WHERE episode_summary_id = ?",
+                (episode_summary_id,),
+            )
+            await conn.execute(
+                "INSERT INTO ltm_episodes_vec (episode_summary_id, embedding) VALUES (?, ?)",
+                (episode_summary_id, emb_blob),
+            )
+        for sid in src_list:
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO derivation_edges (
+                    parent_id, parent_kind, child_id, child_kind, created_at
+                ) VALUES (?, 'short_term_event', ?, 'ltm_episode', ?)
+                """,
+                (sid, episode_summary_id, created_iso),
+            )
+        return True
+
     async def upsert_belief_assertion(
         self,
         *,
@@ -1598,7 +2396,14 @@ class SqliteCognitiveStore:
         recorded_at: datetime | str | None = None,
         assertion_status: str = "active",
         source_event_ids: Sequence[str] = (),
+        capture_policy: CapturePolicy = CapturePolicy.NORMAL,
+        context_tainted: bool = False,
+        embedding: Sequence[float] | None = None,
     ) -> bool:
+        if capture_policy == CapturePolicy.NO_STORE:
+            return False
+        if assertion_status not in _VALID_BELIEF_STATUSES:
+            raise ValueError(f"Invalid assertion_status: {assertion_status!r}")
         now_dt = utc_now()
         src_iso = _normalize_iso_req(source_event_time, now_dt)
         vf_iso = _normalize_iso_req(valid_from, datetime.fromisoformat(src_iso))
@@ -1608,71 +2413,357 @@ class SqliteCognitiveStore:
         norm_constraints = _normalize_visibility_constraints(
             visibility_scope, visibility_constraints
         )
+        eff_tainted = bool(context_tainted or provenance == "external_untrusted")
+        emb_blob = _serialize_f32_vector(embedding) if embedding is not None else None
         src_list = [str(e) for e in source_event_ids if e]
         async with self.transaction() as conn:
             if self._is_fenced([assertion_id, *src_list]):
                 return False
             if await self._any_row_tombstoned("short_term_events", "event_id", src_list):
                 return False
+            if await self._any_row_tombstoned("belief_assertions", "assertion_id", [assertion_id]):
+                return False
+            return await self._upsert_belief_in_tx(
+                conn,
+                assertion_id=assertion_id,
+                subject_key=subject_key,
+                predicate=predicate,
+                object_value=object_value,
+                assertion_status=assertion_status,
+                provenance=provenance,
+                norm_constraints=norm_constraints,
+                capture_policy=capture_policy,
+                eff_tainted=eff_tainted,
+                retention_class=retention_class,
+                exp_iso=exp_iso,
+                confidence=confidence,
+                src_iso=src_iso,
+                vf_iso=vf_iso,
+                vu_iso=vu_iso,
+                valid_time_precision=valid_time_precision,
+                rec_iso=rec_iso,
+                src_list=src_list,
+                emb_blob=emb_blob,
+            )
+
+    async def get_belief_assertion(self, assertion_id: str) -> StoredBeliefAssertion | None:
+        """Return a live non-tombstoned, non-NO_STORE belief assertion by ID, or None."""
+        async with self.read_conn.execute(
+            """
+            SELECT assertion_id, subject_key, predicate, object_value, assertion_status,
+                   provenance, visibility_scope, visibility_constraints_json,
+                   capture_policy, context_tainted, retention_class, content_expires_at,
+                   confidence, source_event_time, valid_from, valid_until,
+                   valid_time_precision, recorded_at, invalidated_at, superseded_by_id
+            FROM belief_assertions
+            WHERE assertion_id = ?
+              AND tombstoned_at IS NULL
+              AND capture_policy != 'no_store'
+            """,
+            (assertion_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        belief = self._row_to_belief_assertion(row)
+        if belief.capture_policy == CapturePolicy.NO_STORE:
+            return None
+        return belief
+
+    async def query_belief_assertions(
+        self,
+        *,
+        world_time_utc: datetime | str | None = None,
+        belief_time_utc: datetime | str | None = None,
+        allowed_visibility_scopes: Sequence[str],
+        now: datetime | None = None,
+        subject_key: str | None = None,
+        predicate: str | None = None,
+        text_query: str | None = None,
+        include_contested: bool = True,
+        statuses: Sequence[str] | None = None,
+        include_expired: bool = False,
+        limit: int = 10,
+    ) -> list[StoredBeliefAssertion]:
+        """Execute a 3-time bi-temporal, audience-filtered belief query (§7.1)."""
+        if not allowed_visibility_scopes or limit <= 0:
+            return []
+        allowed_set = _clean_allowed_scopes(allowed_visibility_scopes)
+        if not allowed_set:
+            return []
+
+        effective_now = now if now is not None else utc_now()
+        now_iso = to_utc_iso(effective_now)
+        wt_iso = _normalize_iso_req(world_time_utc, effective_now)
+        bt_iso = _normalize_iso_req(belief_time_utc, effective_now)
+
+        clauses = [
+            "valid_from <= ?",
+            "(valid_until IS NULL OR valid_until > ?)",
+            "recorded_at <= ?",
+            "(invalidated_at IS NULL OR invalidated_at > ?)",
+            "tombstoned_at IS NULL",
+            "capture_policy != 'no_store'",
+        ]
+        params: list[Any] = [wt_iso, wt_iso, bt_iso, bt_iso]
+
+        if not include_expired:
+            clauses.append("(content_expires_at IS NULL OR content_expires_at > ?)")
+            params.append(now_iso)
+        if not include_contested:
+            clauses.append("assertion_status != 'contested'")
+        if statuses is not None:
+            clean_statuses = [str(s) for s in statuses if s]
+            if not clean_statuses:
+                return []
+            ph = ",".join("?" for _ in clean_statuses)
+            clauses.append(f"assertion_status IN ({ph})")
+            params.extend(clean_statuses)
+        if subject_key is not None:
+            clauses.append("lower(subject_key) = lower(?)")
+            params.append(subject_key)
+        if predicate is not None:
+            clauses.append("lower(predicate) = lower(?)")
+            params.append(predicate)
+
+        query_tokens: list[str] = []
+        has_text_filter = False
+        if text_query is not None and text_query.strip():
+            has_text_filter = True
+            query_tokens = list(dict.fromkeys(_TOKEN_RE.findall(text_query.lower())))
+            if not query_tokens:
+                return []
+
+        where = " AND ".join(clauses)
+        async with self.read_conn.execute(
+            f"""
+            SELECT assertion_id, subject_key, predicate, object_value, assertion_status,
+                   provenance, visibility_scope, visibility_constraints_json,
+                   capture_policy, context_tainted, retention_class, content_expires_at,
+                   confidence, source_event_time, valid_from, valid_until,
+                   valid_time_precision, recorded_at, invalidated_at, superseded_by_id
+            FROM belief_assertions
+            WHERE {where}
+            ORDER BY confidence DESC, recorded_at DESC, assertion_id ASC
+            """,
+            params,
+        ) as cur:
+            rows = await cur.fetchall()
+
+        admitted: list[StoredBeliefAssertion] = []
+        for r in rows:
+            belief = self._row_to_belief_assertion(r)
+            if belief.capture_policy == CapturePolicy.NO_STORE:
+                continue
+            if self._is_fenced([belief.assertion_id]):
+                continue
+            if not _constraints_permitted(belief.visibility_constraints, allowed_set):
+                continue
+            admitted.append(belief)
+
+        if not has_text_filter:
+            return admitted[:limit]
+
+        scored: list[tuple[float, StoredBeliefAssertion]] = []
+        for belief in admitted:
+            blob = f"{belief.subject_key} {belief.predicate} {belief.object_value}".lower()
+            blob_tokens = set(_TOKEN_RE.findall(blob))
+            overlap = 0.0
+            for tok in query_tokens:
+                if tok in blob_tokens:
+                    overlap += 1.0
+                elif len(tok) >= 3 and tok in blob:
+                    overlap += 0.5
+            if overlap > 0.0:
+                scored.append((overlap / len(query_tokens), belief))
+
+        scored.sort(key=lambda item: item[1].assertion_id)
+        scored.sort(key=lambda item: item[1].recorded_at, reverse=True)
+        scored.sort(key=lambda item: (item[0], item[1].confidence), reverse=True)
+        return [item[1] for item in scored[:limit]]
+
+    async def contest_belief_assertion(
+        self,
+        assertion_ids: Sequence[str],
+    ) -> int:
+        """Mark non-tombstoned, non-retracted beliefs contested without closing valid/tx times."""
+        clean_ids = list(dict.fromkeys(str(aid) for aid in assertion_ids if aid))
+        if not clean_ids:
+            return 0
+        total = 0
+        async with self.transaction() as conn:
+            eligible = [aid for aid in clean_ids if not self._is_fenced([aid])]
+            if not eligible:
+                return 0
+            for batch in _chunked(eligible):
+                ph = ",".join("?" for _ in batch)
+                async with conn.execute(
+                    f"""
+                    UPDATE belief_assertions
+                    SET assertion_status = 'contested'
+                    WHERE assertion_id IN ({ph})
+                      AND tombstoned_at IS NULL
+                      AND assertion_status != 'retracted'
+                    """,
+                    batch,
+                ) as cur:
+                    total += cur.rowcount
+        return total
+
+    async def supersede_belief_assertion(
+        self,
+        *,
+        old_assertion_id: str,
+        new_assertion_id: str,
+        valid_until: datetime | str | None = None,
+        invalidated_at: datetime | str | None = None,
+    ) -> bool:
+        """Supersede an existing belief, setting valid_until and/or invalidated_at."""
+        if not old_assertion_id or not new_assertion_id:
+            return False
+        vu_iso = _normalize_iso_opt(valid_until)
+        inv_iso = _normalize_iso_opt(invalidated_at)
+        if vu_iso is None and inv_iso is None:
+            inv_iso = to_utc_iso(utc_now())
+        async with self.transaction() as conn:
+            if self._is_fenced([old_assertion_id, new_assertion_id]):
+                return False
             async with conn.execute(
                 """
-                INSERT INTO belief_assertions (
-                    assertion_id, subject_key, predicate, object_value, assertion_status,
-                    provenance, visibility_scope, visibility_constraints_json,
-                    retention_class, content_expires_at, confidence, source_event_time,
-                    valid_from, valid_until, valid_time_precision, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(assertion_id) DO UPDATE SET
-                    subject_key = excluded.subject_key,
-                    predicate = excluded.predicate,
-                    object_value = excluded.object_value,
-                    assertion_status = excluded.assertion_status,
-                    visibility_scope = excluded.visibility_scope,
-                    visibility_constraints_json = excluded.visibility_constraints_json,
-                    retention_class = excluded.retention_class,
-                    content_expires_at = CASE
-                        WHEN belief_assertions.content_expires_at IS NULL
-                            THEN excluded.content_expires_at
-                        WHEN excluded.content_expires_at IS NULL
-                            THEN belief_assertions.content_expires_at
-                        WHEN excluded.content_expires_at < belief_assertions.content_expires_at
-                            THEN excluded.content_expires_at
-                        ELSE belief_assertions.content_expires_at
-                    END,
-                    confidence = excluded.confidence
-                WHERE belief_assertions.tombstoned_at IS NULL
+                UPDATE belief_assertions
+                SET assertion_status = 'superseded',
+                    superseded_by_id = ?,
+                    valid_until = COALESCE(?, valid_until),
+                    invalidated_at = COALESCE(?, invalidated_at)
+                WHERE assertion_id = ?
+                  AND tombstoned_at IS NULL
+                  AND assertion_status != 'retracted'
                 """,
-                (
-                    assertion_id,
-                    subject_key,
-                    predicate,
-                    object_value,
-                    assertion_status,
-                    provenance,
-                    visibility_scope,
-                    json.dumps(list(norm_constraints)),
-                    retention_class,
-                    exp_iso,
-                    float(confidence),
-                    src_iso,
-                    vf_iso,
-                    vu_iso,
-                    valid_time_precision,
-                    rec_iso,
-                ),
+                (new_assertion_id, vu_iso, inv_iso, old_assertion_id),
             ) as cur:
-                if cur.rowcount <= 0:
-                    return False
-            for sid in src_list:
-                await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO derivation_edges (
-                        parent_id, parent_kind, child_id, child_kind, created_at
-                    ) VALUES (?, 'short_term_event', ?, 'belief_assertion', ?)
-                    """,
-                    (sid, assertion_id, rec_iso),
+                return cur.rowcount > 0
+
+    async def retract_belief_assertion(
+        self,
+        assertion_id: str,
+        *,
+        invalidated_at: datetime | str | None = None,
+    ) -> bool:
+        """Retract a belief assertion by setting assertion_status='retracted' and invalidated_at."""
+        if not assertion_id:
+            return False
+        inv_iso = _normalize_iso_req(invalidated_at, utc_now())
+        async with self.transaction() as conn:
+            if self._is_fenced([assertion_id]):
+                return False
+            async with conn.execute(
+                """
+                UPDATE belief_assertions
+                SET assertion_status = 'retracted',
+                    invalidated_at = ?
+                WHERE assertion_id = ?
+                  AND tombstoned_at IS NULL
+                """,
+                (inv_iso, assertion_id),
+            ) as cur:
+                return cur.rowcount > 0
+
+    async def search_belief_assertions_vec(
+        self,
+        *,
+        query_embedding: Sequence[float],
+        allowed_visibility_scopes: Sequence[str],
+        world_time_utc: datetime | str | None = None,
+        belief_time_utc: datetime | str | None = None,
+        now: datetime | None = None,
+        include_contested: bool = True,
+        include_expired: bool = False,
+        limit: int = 8,
+    ) -> list[ScoredBeliefHit]:
+        """Progressive KNN vector search over belief_assertions_vec with full 3-time/scope gates."""
+        if not allowed_visibility_scopes or limit <= 0:
+            return []
+        allowed_set = _clean_allowed_scopes(allowed_visibility_scopes)
+        if not allowed_set:
+            return []
+        query_blob = _serialize_f32_vector(query_embedding)
+        effective_now = now if now is not None else utc_now()
+        now_iso = to_utc_iso(effective_now)
+        wt_iso = _normalize_iso_req(world_time_utc, effective_now)
+        bt_iso = _normalize_iso_req(belief_time_utc, effective_now)
+
+        join_clauses = [
+            "b.assertion_id = knn.assertion_id",
+            "b.tombstoned_at IS NULL",
+            "b.capture_policy != 'no_store'",
+            "b.valid_from <= ?",
+            "(b.valid_until IS NULL OR b.valid_until > ?)",
+            "b.recorded_at <= ?",
+            "(b.invalidated_at IS NULL OR b.invalidated_at > ?)",
+        ]
+        join_params: list[Any] = [wt_iso, wt_iso, bt_iso, bt_iso]
+        if not include_expired:
+            join_clauses.append("(b.content_expires_at IS NULL OR b.content_expires_at > ?)")
+            join_params.append(now_iso)
+        if not include_contested:
+            join_clauses.append("b.assertion_status != 'contested'")
+        join_cond = " AND ".join(join_clauses)
+
+        hits: list[ScoredBeliefHit] = []
+        for k_val in _knn_k_schedule(limit):
+            async with self.read_conn.execute(
+                f"""
+                WITH knn AS (
+                    SELECT assertion_id, distance
+                    FROM belief_assertions_vec
+                    WHERE embedding MATCH ? AND k = ?
                 )
-        return True
+                SELECT knn.distance,
+                       b.assertion_id, b.subject_key, b.predicate, b.object_value,
+                       b.assertion_status, b.provenance, b.visibility_scope,
+                       b.visibility_constraints_json, b.capture_policy, b.context_tainted,
+                       b.retention_class, b.content_expires_at, b.confidence,
+                       b.source_event_time, b.valid_from, b.valid_until,
+                       b.valid_time_precision, b.recorded_at, b.invalidated_at,
+                       b.superseded_by_id
+                FROM knn
+                LEFT JOIN belief_assertions b ON {join_cond}
+                """,
+                [query_blob, k_val, *join_params],
+            ) as cur:
+                rows = await cur.fetchall()
+
+            hits = []
+            for r in rows:
+                if r[1] is None:
+                    continue
+                belief = self._row_to_belief_assertion(r[1:])
+                if belief.capture_policy == CapturePolicy.NO_STORE:
+                    continue
+                if self._is_fenced([belief.assertion_id]):
+                    continue
+                if not _constraints_permitted(belief.visibility_constraints, allowed_set):
+                    continue
+                raw_dist = r[0]
+                if raw_dist is None:
+                    dist = 1.0
+                    score = 0.0
+                else:
+                    dist = float(raw_dist)
+                    score = max(0.0, min(1.0, 1.0 - dist))
+                hits.append(ScoredBeliefHit(belief=belief, score=score, distance=dist))
+
+            if len(hits) >= limit or len(rows) < k_val:
+                break
+
+        hits.sort(
+            key=lambda h: (
+                -h.score,
+                h.distance if h.distance is not None else 1.0,
+                h.belief.assertion_id,
+            )
+        )
+        return hits[:limit]
 
     async def list_belief_assertions(
         self,
@@ -1683,7 +2774,14 @@ class SqliteCognitiveStore:
     ) -> list[StoredBeliefAssertion]:
         if allowed_visibility_scopes is not None and not allowed_visibility_scopes:
             return []
-        clauses = ["tombstoned_at IS NULL"]
+        allowed_set = (
+            _clean_allowed_scopes(allowed_visibility_scopes)
+            if allowed_visibility_scopes is not None
+            else None
+        )
+        if allowed_set is not None and not allowed_set:
+            return []
+        clauses = ["tombstoned_at IS NULL", "capture_policy != 'no_store'"]
         params: list[Any] = []
         if not include_expired:
             effective_now = now if now is not None else utc_now()
@@ -1694,9 +2792,9 @@ class SqliteCognitiveStore:
             f"""
             SELECT assertion_id, subject_key, predicate, object_value, assertion_status,
                    provenance, visibility_scope, visibility_constraints_json,
-                   retention_class, content_expires_at, confidence, source_event_time,
-                   valid_from, valid_until, valid_time_precision, recorded_at,
-                   invalidated_at, superseded_by_id
+                   capture_policy, context_tainted, retention_class, content_expires_at,
+                   confidence, source_event_time, valid_from, valid_until,
+                   valid_time_precision, recorded_at, invalidated_at, superseded_by_id
             FROM belief_assertions
             WHERE {where}
             ORDER BY recorded_at ASC, assertion_id ASC
@@ -1704,34 +2802,18 @@ class SqliteCognitiveStore:
             params,
         ) as cur:
             rows = await cur.fetchall()
-        allowed_set = set(allowed_visibility_scopes) if allowed_visibility_scopes is not None else None
         out: list[StoredBeliefAssertion] = []
         for r in rows:
-            constraints = _parse_visibility_constraints_json(r[7], r[6])
-            if allowed_set is not None and not all(c in allowed_set for c in constraints):
+            belief = self._row_to_belief_assertion(r)
+            if belief.capture_policy == CapturePolicy.NO_STORE:
                 continue
-            out.append(
-                StoredBeliefAssertion(
-                    assertion_id=r[0],
-                    subject_key=r[1],
-                    predicate=r[2],
-                    object_value=r[3],
-                    assertion_status=r[4],
-                    provenance=r[5],
-                    visibility_scope=r[6],
-                    visibility_constraints=constraints,
-                    retention_class=r[8],
-                    content_expires_at=r[9],
-                    confidence=float(r[10]),
-                    source_event_time=r[11],
-                    valid_from=r[12],
-                    valid_until=r[13],
-                    valid_time_precision=r[14],
-                    recorded_at=r[15],
-                    invalidated_at=r[16],
-                    superseded_by_id=r[17],
-                )
-            )
+            if self._is_fenced([belief.assertion_id]):
+                continue
+            if allowed_set is not None and not _constraints_permitted(
+                belief.visibility_constraints, allowed_set
+            ):
+                continue
+            out.append(belief)
         return out
 
     async def upsert_ltm_episode(
@@ -1751,7 +2833,12 @@ class SqliteCognitiveStore:
         episode_end: datetime | str | None = None,
         created_at: datetime | str | None = None,
         source_event_ids: Sequence[str] = (),
+        capture_policy: CapturePolicy = CapturePolicy.NORMAL,
+        context_tainted: bool = False,
+        embedding: Sequence[float] | None = None,
     ) -> bool:
+        if capture_policy == CapturePolicy.NO_STORE:
+            return False
         now_dt = utc_now()
         start_iso = _normalize_iso_req(episode_start, now_dt)
         end_iso = _normalize_iso_req(episode_end, datetime.fromisoformat(start_iso))
@@ -1760,66 +2847,37 @@ class SqliteCognitiveStore:
         norm_constraints = _normalize_visibility_constraints(
             visibility_scope, visibility_constraints
         )
+        eff_tainted = bool(context_tainted or provenance == "external_untrusted")
+        emb_blob = _serialize_f32_vector(embedding) if embedding is not None else None
         src_list = [str(e) for e in source_event_ids if e]
         async with self.transaction() as conn:
             if self._is_fenced([episode_summary_id, *src_list]):
                 return False
             if await self._any_row_tombstoned("short_term_events", "event_id", src_list):
                 return False
-            async with conn.execute(
-                """
-                INSERT INTO ltm_episodes (
-                    episode_summary_id, stream_id, visibility_scope,
-                    visibility_constraints_json, participant_ids_json, summary_text,
-                    provenance, retention_class, content_expires_at, importance_score,
-                    episode_start, episode_end, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(episode_summary_id) DO UPDATE SET
-                    visibility_scope = excluded.visibility_scope,
-                    visibility_constraints_json = excluded.visibility_constraints_json,
-                    participant_ids_json = excluded.participant_ids_json,
-                    summary_text = excluded.summary_text,
-                    retention_class = excluded.retention_class,
-                    content_expires_at = CASE
-                        WHEN ltm_episodes.content_expires_at IS NULL
-                            THEN excluded.content_expires_at
-                        WHEN excluded.content_expires_at IS NULL
-                            THEN ltm_episodes.content_expires_at
-                        WHEN excluded.content_expires_at < ltm_episodes.content_expires_at
-                            THEN excluded.content_expires_at
-                        ELSE ltm_episodes.content_expires_at
-                    END,
-                    importance_score = excluded.importance_score
-                WHERE ltm_episodes.tombstoned_at IS NULL
-                """,
-                (
-                    episode_summary_id,
-                    stream_id,
-                    visibility_scope,
-                    json.dumps(list(norm_constraints)),
-                    json.dumps(list(participant_ids)),
-                    summary_text,
-                    provenance,
-                    retention_class,
-                    exp_iso,
-                    float(importance_score),
-                    start_iso,
-                    end_iso,
-                    created_iso,
-                ),
-            ) as cur:
-                if cur.rowcount <= 0:
-                    return False
-            for sid in src_list:
-                await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO derivation_edges (
-                        parent_id, parent_kind, child_id, child_kind, created_at
-                    ) VALUES (?, 'short_term_event', ?, 'ltm_episode', ?)
-                    """,
-                    (sid, episode_summary_id, created_iso),
-                )
-        return True
+            if await self._any_row_tombstoned(
+                "ltm_episodes", "episode_summary_id", [episode_summary_id]
+            ):
+                return False
+            return await self._upsert_episode_in_tx(
+                conn,
+                episode_summary_id=episode_summary_id,
+                stream_id=stream_id,
+                norm_constraints=norm_constraints,
+                capture_policy=capture_policy,
+                participant_ids=participant_ids,
+                summary_text=summary_text,
+                provenance=provenance,
+                eff_tainted=eff_tainted,
+                retention_class=retention_class,
+                exp_iso=exp_iso,
+                importance_score=importance_score,
+                start_iso=start_iso,
+                end_iso=end_iso,
+                created_iso=created_iso,
+                src_list=src_list,
+                emb_blob=emb_blob,
+            )
 
     async def list_ltm_episodes(
         self,
@@ -1830,7 +2888,14 @@ class SqliteCognitiveStore:
     ) -> list[StoredLtmEpisode]:
         if allowed_visibility_scopes is not None and not allowed_visibility_scopes:
             return []
-        clauses = ["tombstoned_at IS NULL"]
+        allowed_set = (
+            _clean_allowed_scopes(allowed_visibility_scopes)
+            if allowed_visibility_scopes is not None
+            else None
+        )
+        if allowed_set is not None and not allowed_set:
+            return []
+        clauses = ["tombstoned_at IS NULL", "capture_policy != 'no_store'"]
         params: list[Any] = []
         if not include_expired:
             effective_now = now if now is not None else utc_now()
@@ -1840,9 +2905,9 @@ class SqliteCognitiveStore:
         async with self.read_conn.execute(
             f"""
             SELECT episode_summary_id, stream_id, visibility_scope,
-                   visibility_constraints_json, participant_ids_json, summary_text,
-                   provenance, retention_class, content_expires_at, importance_score,
-                   episode_start, episode_end, created_at
+                   visibility_constraints_json, capture_policy, participant_ids_json,
+                   summary_text, provenance, context_tainted, retention_class,
+                   content_expires_at, importance_score, episode_start, episode_end, created_at
             FROM ltm_episodes
             WHERE {where}
             ORDER BY created_at ASC, episode_summary_id ASC
@@ -1850,30 +2915,500 @@ class SqliteCognitiveStore:
             params,
         ) as cur:
             rows = await cur.fetchall()
-        allowed_set = set(allowed_visibility_scopes) if allowed_visibility_scopes is not None else None
         out: list[StoredLtmEpisode] = []
         for r in rows:
-            constraints = _parse_visibility_constraints_json(r[3], r[2])
-            if allowed_set is not None and not all(c in allowed_set for c in constraints):
+            ep = self._row_to_ltm_episode(r)
+            if ep.capture_policy == CapturePolicy.NO_STORE:
                 continue
-            out.append(
-                StoredLtmEpisode(
-                    episode_summary_id=r[0],
-                    stream_id=r[1],
-                    visibility_scope=r[2],
-                    visibility_constraints=constraints,
-                    participant_ids=tuple(json.loads(r[4])) if r[4] else (),
-                    summary_text=r[5],
-                    provenance=r[6],
-                    retention_class=r[7],
-                    content_expires_at=r[8],
-                    importance_score=float(r[9]),
-                    episode_start=r[10],
-                    episode_end=r[11],
-                    created_at=r[12],
-                )
-            )
+            if self._is_fenced([ep.episode_summary_id]):
+                continue
+            if allowed_set is not None and not _constraints_permitted(
+                ep.visibility_constraints, allowed_set
+            ):
+                continue
+            out.append(ep)
         return out
+
+    async def search_ltm_episodes_fts(
+        self,
+        *,
+        query: str,
+        allowed_visibility_scopes: Sequence[str],
+        now: datetime | None = None,
+        include_expired: bool = False,
+        limit: int = 8,
+        require_all_tokens: bool = False,
+    ) -> list[ScoredEpisodeHit]:
+        """Audience-filtered FTS5 lexical search over ltm_episodes_fts."""
+        if not query.strip() or not allowed_visibility_scopes or limit <= 0:
+            return []
+        allowed_set = _clean_allowed_scopes(allowed_visibility_scopes)
+        if not allowed_set:
+            return []
+        tokens = [
+            "".join(ch for ch in tok if ch.isalnum() or ch in ("_", "-"))
+            for tok in query.split()
+        ]
+        safe_tokens = [f'"{t}"' for t in tokens if t]
+        if not safe_tokens:
+            return []
+        joiner = " AND " if require_all_tokens else " OR "
+        fts_query = joiner.join(safe_tokens)
+
+        clauses = ["e.tombstoned_at IS NULL", "e.capture_policy != 'no_store'"]
+        base_params: list[Any] = [fts_query]
+        if not include_expired:
+            effective_now = now if now is not None else utc_now()
+            clauses.append("(e.content_expires_at IS NULL OR e.content_expires_at > ?)")
+            base_params.append(to_utc_iso(effective_now))
+        extra_where = " AND ".join(clauses)
+
+        hits: list[ScoredEpisodeHit] = []
+        for fetch_limit in _knn_k_schedule(limit):
+            async with self.read_conn.execute(
+                f"""
+                SELECT bm25(ltm_episodes_fts) AS rank,
+                       e.episode_summary_id, e.stream_id, e.visibility_scope,
+                       e.visibility_constraints_json, e.capture_policy, e.participant_ids_json,
+                       e.summary_text, e.provenance, e.context_tainted, e.retention_class,
+                       e.content_expires_at, e.importance_score, e.episode_start,
+                       e.episode_end, e.created_at
+                FROM ltm_episodes_fts f
+                JOIN ltm_episodes e ON e.episode_summary_id = f.episode_summary_id
+                WHERE ltm_episodes_fts MATCH ?
+                  AND {extra_where}
+                ORDER BY rank ASC, e.episode_summary_id ASC
+                LIMIT ?
+                """,
+                [*base_params, fetch_limit],
+            ) as cur:
+                rows = await cur.fetchall()
+
+            hits = []
+            for r in rows:
+                ep = self._row_to_ltm_episode(r[1:])
+                if ep.capture_policy == CapturePolicy.NO_STORE:
+                    continue
+                if self._is_fenced([ep.episode_summary_id]):
+                    continue
+                if not _constraints_permitted(ep.visibility_constraints, allowed_set):
+                    continue
+                raw_rank = r[0]
+                score = max(0.0, -float(raw_rank)) if raw_rank is not None else 0.0
+                hits.append(ScoredEpisodeHit(episode=ep, score=score, distance=None))
+                if len(hits) >= limit:
+                    return hits
+            if len(rows) < fetch_limit:
+                break
+        return hits
+
+    async def search_ltm_episodes_vec(
+        self,
+        *,
+        query_embedding: Sequence[float],
+        allowed_visibility_scopes: Sequence[str],
+        now: datetime | None = None,
+        include_expired: bool = False,
+        limit: int = 8,
+    ) -> list[ScoredEpisodeHit]:
+        """Progressive KNN vector search over ltm_episodes_vec with scope/expiry/fence gates."""
+        if not allowed_visibility_scopes or limit <= 0:
+            return []
+        allowed_set = _clean_allowed_scopes(allowed_visibility_scopes)
+        if not allowed_set:
+            return []
+        query_blob = _serialize_f32_vector(query_embedding)
+        effective_now = now if now is not None else utc_now()
+        now_iso = to_utc_iso(effective_now)
+
+        join_clauses = [
+            "e.episode_summary_id = knn.episode_summary_id",
+            "e.tombstoned_at IS NULL",
+            "e.capture_policy != 'no_store'",
+        ]
+        join_params: list[Any] = []
+        if not include_expired:
+            join_clauses.append("(e.content_expires_at IS NULL OR e.content_expires_at > ?)")
+            join_params.append(now_iso)
+        join_cond = " AND ".join(join_clauses)
+
+        hits: list[ScoredEpisodeHit] = []
+        for k_val in _knn_k_schedule(limit):
+            async with self.read_conn.execute(
+                f"""
+                WITH knn AS (
+                    SELECT episode_summary_id, distance
+                    FROM ltm_episodes_vec
+                    WHERE embedding MATCH ? AND k = ?
+                )
+                SELECT knn.distance,
+                       e.episode_summary_id, e.stream_id, e.visibility_scope,
+                       e.visibility_constraints_json, e.capture_policy, e.participant_ids_json,
+                       e.summary_text, e.provenance, e.context_tainted, e.retention_class,
+                       e.content_expires_at, e.importance_score, e.episode_start,
+                       e.episode_end, e.created_at
+                FROM knn
+                LEFT JOIN ltm_episodes e ON {join_cond}
+                """,
+                [query_blob, k_val, *join_params],
+            ) as cur:
+                rows = await cur.fetchall()
+
+            hits = []
+            for r in rows:
+                if r[1] is None:
+                    continue
+                ep = self._row_to_ltm_episode(r[1:])
+                if ep.capture_policy == CapturePolicy.NO_STORE:
+                    continue
+                if self._is_fenced([ep.episode_summary_id]):
+                    continue
+                if not _constraints_permitted(ep.visibility_constraints, allowed_set):
+                    continue
+                raw_dist = r[0]
+                if raw_dist is None:
+                    dist = 1.0
+                    score = 0.0
+                else:
+                    dist = float(raw_dist)
+                    score = max(0.0, min(1.0, 1.0 - dist))
+                hits.append(ScoredEpisodeHit(episode=ep, score=score, distance=dist))
+
+            if len(hits) >= limit or len(rows) < k_val:
+                break
+
+        hits.sort(
+            key=lambda h: (
+                -h.score,
+                h.distance if h.distance is not None else 1.0,
+                h.episode.episode_summary_id,
+            )
+        )
+        return hits[:limit]
+
+    async def commit_consolidation_batch(
+        self,
+        *,
+        stm_event_ids: Sequence[str],
+        beliefs: Sequence[ConsolidationBeliefWrite] = (),
+        episodes: Sequence[ConsolidationEpisodeWrite] = (),
+        consolidated_at: datetime | None = None,
+    ) -> bool:
+        """
+        Atomically commit a consolidation micro-batch inside ONE BEGIN IMMEDIATE transaction:
+        - Rejects on any purge-fenced ID, any missing/tombstoned/consolidated/NO_STORE STM row,
+          or any NO_STORE belief/episode.
+        - Writes all beliefs (+ vectors, supersede/contest updates, edges), all episodes
+          (+ FTS5, vectors, edges), and sets short_term_events.consolidated_at atomically.
+        - Any error or rejection rolls back completely with zero partial writes.
+        """
+        clean_stm_ids = list(dict.fromkeys(str(eid) for eid in stm_event_ids if eid))
+        if not clean_stm_ids:
+            return False
+
+        ts_dt = consolidated_at if consolidated_at is not None else utc_now()
+        ts_iso = to_utc_iso(ts_dt)
+
+        # Pre-validate all beliefs and episodes before opening the DB transaction
+        prepared_beliefs: list[dict[str, Any]] = []
+        prepared_episodes: list[dict[str, Any]] = []
+        fence_ids: list[str] = list(clean_stm_ids)
+        extra_src_event_ids: set[str] = set()
+        all_source_anchor_ids: set[str] = set()
+        belief_ids: list[str] = []
+        episode_ids: list[str] = []
+
+        for b in beliefs:
+            if b.capture_policy == CapturePolicy.NO_STORE:
+                return False
+            if b.assertion_status not in _VALID_BELIEF_STATUSES:
+                raise ValueError(f"Invalid assertion_status: {b.assertion_status!r}")
+            src_iso = _normalize_iso_req(b.source_event_time, ts_dt)
+            vf_iso = _normalize_iso_req(b.valid_from, datetime.fromisoformat(src_iso))
+            vu_iso = _normalize_iso_opt(b.valid_until)
+            rec_iso = _normalize_iso_req(b.recorded_at, ts_dt)
+            exp_iso = _normalize_iso_opt(b.content_expires_at)
+            sup_vu_iso = _normalize_iso_opt(b.supersede_valid_until)
+            sup_inv_iso = _normalize_iso_opt(b.supersede_invalidated_at)
+            if b.supersede_ids and sup_vu_iso is None and sup_inv_iso is None:
+                sup_inv_iso = ts_iso
+            norm_constraints = _normalize_visibility_constraints(
+                b.visibility_scope, b.visibility_constraints or None
+            )
+            eff_tainted = bool(b.context_tainted or b.provenance == "external_untrusted")
+            emb_blob = _serialize_f32_vector(b.embedding) if b.embedding is not None else None
+            src_list = [str(e) for e in b.source_event_ids if e]
+            anchor_list = list(dict.fromkeys(str(a) for a in b.source_anchor_ids if a))
+            sup_list = list(dict.fromkeys(str(i) for i in b.supersede_ids if i))
+            contest_list = list(dict.fromkeys(str(i) for i in b.contest_ids if i))
+
+            belief_ids.append(b.assertion_id)
+            fence_ids.append(b.assertion_id)
+            fence_ids.extend(src_list)
+            fence_ids.extend(anchor_list)
+            fence_ids.extend(sup_list)
+            fence_ids.extend(contest_list)
+            extra_src_event_ids.update(src_list)
+            all_source_anchor_ids.update(anchor_list)
+
+            prepared_beliefs.append(
+                {
+                    "assertion_id": b.assertion_id,
+                    "subject_key": b.subject_key,
+                    "predicate": b.predicate,
+                    "object_value": b.object_value,
+                    "assertion_status": b.assertion_status,
+                    "provenance": b.provenance,
+                    "visibility_scope": b.visibility_scope,
+                    "norm_constraints": norm_constraints,
+                    "capture_policy": b.capture_policy,
+                    "eff_tainted": eff_tainted,
+                    "retention_class": b.retention_class,
+                    "exp_iso": exp_iso,
+                    "confidence": float(b.confidence),
+                    "src_iso": src_iso,
+                    "vf_iso": vf_iso,
+                    "vu_iso": vu_iso,
+                    "valid_time_precision": b.valid_time_precision,
+                    "rec_iso": rec_iso,
+                    "src_list": src_list,
+                    "anchor_list": anchor_list,
+                    "emb_blob": emb_blob,
+                    "supersede_ids": sup_list,
+                    "sup_vu_iso": sup_vu_iso,
+                    "sup_inv_iso": sup_inv_iso,
+                    "contest_ids": contest_list,
+                }
+            )
+
+        for ep in episodes:
+            if ep.capture_policy == CapturePolicy.NO_STORE:
+                return False
+            start_iso = _normalize_iso_req(ep.episode_start, ts_dt)
+            end_iso = _normalize_iso_req(ep.episode_end, datetime.fromisoformat(start_iso))
+            created_iso = _normalize_iso_req(ep.created_at, ts_dt)
+            exp_iso = _normalize_iso_opt(ep.content_expires_at)
+            norm_constraints = _normalize_visibility_constraints(
+                ep.visibility_scope, ep.visibility_constraints or None
+            )
+            eff_tainted = bool(ep.context_tainted or ep.provenance == "external_untrusted")
+            emb_blob = _serialize_f32_vector(ep.embedding) if ep.embedding is not None else None
+            src_list = [str(e) for e in ep.source_event_ids if e]
+            anchor_list = list(dict.fromkeys(str(a) for a in ep.source_anchor_ids if a))
+
+            episode_ids.append(ep.episode_summary_id)
+            fence_ids.append(ep.episode_summary_id)
+            fence_ids.extend(src_list)
+            fence_ids.extend(anchor_list)
+            extra_src_event_ids.update(src_list)
+            all_source_anchor_ids.update(anchor_list)
+
+            prepared_episodes.append(
+                {
+                    "episode_summary_id": ep.episode_summary_id,
+                    "stream_id": ep.stream_id,
+                    "visibility_scope": ep.visibility_scope,
+                    "norm_constraints": norm_constraints,
+                    "capture_policy": ep.capture_policy,
+                    "participant_ids": ep.participant_ids,
+                    "summary_text": ep.summary_text,
+                    "provenance": ep.provenance,
+                    "eff_tainted": eff_tainted,
+                    "retention_class": ep.retention_class,
+                    "exp_iso": exp_iso,
+                    "importance_score": float(ep.importance_score),
+                    "start_iso": start_iso,
+                    "end_iso": end_iso,
+                    "created_iso": created_iso,
+                    "src_list": src_list,
+                    "anchor_list": anchor_list,
+                    "emb_blob": emb_blob,
+                }
+            )
+
+        try:
+            async with self.transaction() as conn:
+                if self._is_fenced(fence_ids):
+                    return False
+
+                # Verify EVERY stm_event_id exists, is unfenced, live, unconsolidated, non-NO_STORE
+                verified_stm: set[str] = set()
+                for batch in _chunked(clean_stm_ids):
+                    ph = ",".join("?" for _ in batch)
+                    async with conn.execute(
+                        f"""
+                        SELECT event_id, goal_id, capture_policy, consolidated_at, tombstoned_at
+                        FROM short_term_events
+                        WHERE event_id IN ({ph})
+                        """,
+                        batch,
+                    ) as cur:
+                        rows = await cur.fetchall()
+                    for eid, gid, cap_val, cons_at, tomb_at in rows:
+                        if tomb_at is not None or cons_at is not None:
+                            return False
+                        if _parse_capture_policy(cap_val) == CapturePolicy.NO_STORE:
+                            return False
+                        if gid is not None and self._is_fenced([str(gid)]):
+                            return False
+                        verified_stm.add(str(eid))
+                if len(verified_stm) != len(clean_stm_ids):
+                    return False
+
+                # Verify EVERY referenced source_anchor exists in source_anchors (never rejecting
+                # surviving anchors via short_term_events.tombstoned_at!).
+                if all_source_anchor_ids:
+                    verified_anchors: set[str] = set()
+                    for batch in _chunked(all_source_anchor_ids):
+                        ph = ",".join("?" for _ in batch)
+                        async with conn.execute(
+                            f"SELECT source_id FROM source_anchors WHERE source_id IN ({ph})",
+                            batch,
+                        ) as cur:
+                            verified_anchors |= {str(r[0]) for r in await cur.fetchall()}
+                    if len(verified_anchors) != len(all_source_anchor_ids):
+                        return False
+
+                # Reject if any extra source event or target belief/episode is tombstoned
+                other_srcs = list(extra_src_event_ids - verified_stm)
+                if other_srcs and await self._any_row_tombstoned(
+                    "short_term_events", "event_id", other_srcs
+                ):
+                    return False
+                if belief_ids and await self._any_row_tombstoned(
+                    "belief_assertions", "assertion_id", belief_ids
+                ):
+                    return False
+                if episode_ids and await self._any_row_tombstoned(
+                    "ltm_episodes", "episode_summary_id", episode_ids
+                ):
+                    return False
+
+                # Write all beliefs (+ vectors, supersessions, contests, derivation edges)
+                for b_item in prepared_beliefs:
+                    ok = await self._upsert_belief_in_tx(
+                        conn,
+                        assertion_id=b_item["assertion_id"],
+                        subject_key=b_item["subject_key"],
+                        predicate=b_item["predicate"],
+                        object_value=b_item["object_value"],
+                        assertion_status=b_item["assertion_status"],
+                        provenance=b_item["provenance"],
+                        norm_constraints=b_item["norm_constraints"],
+                        capture_policy=b_item["capture_policy"],
+                        eff_tainted=b_item["eff_tainted"],
+                        retention_class=b_item["retention_class"],
+                        exp_iso=b_item["exp_iso"],
+                        confidence=b_item["confidence"],
+                        src_iso=b_item["src_iso"],
+                        vf_iso=b_item["vf_iso"],
+                        vu_iso=b_item["vu_iso"],
+                        valid_time_precision=b_item["valid_time_precision"],
+                        rec_iso=b_item["rec_iso"],
+                        src_list=b_item["src_list"],
+                        emb_blob=b_item["emb_blob"],
+                    )
+                    if not ok:
+                        raise _ClaimRollback("belief_write_rejected")
+
+                    for aid in b_item["anchor_list"]:
+                        await conn.execute(
+                            """
+                            INSERT OR IGNORE INTO derivation_edges (
+                                parent_id, parent_kind, child_id, child_kind, created_at
+                            ) VALUES (?, 'source_anchor', ?, 'belief_assertion', ?)
+                            """,
+                            (aid, b_item["assertion_id"], ts_iso),
+                        )
+
+                    for old_id in b_item["supersede_ids"]:
+                        await conn.execute(
+                            """
+                            UPDATE belief_assertions
+                            SET assertion_status = 'superseded',
+                                superseded_by_id = ?,
+                                valid_until = COALESCE(?, valid_until),
+                                invalidated_at = COALESCE(?, invalidated_at)
+                            WHERE assertion_id = ?
+                              AND tombstoned_at IS NULL
+                              AND assertion_status != 'retracted'
+                            """,
+                            (
+                                b_item["assertion_id"],
+                                b_item["sup_vu_iso"],
+                                b_item["sup_inv_iso"],
+                                old_id,
+                            ),
+                        )
+
+                    for batch in _chunked(b_item["contest_ids"]):
+                        ph = ",".join("?" for _ in batch)
+                        await conn.execute(
+                            f"""
+                            UPDATE belief_assertions
+                            SET assertion_status = 'contested'
+                            WHERE assertion_id IN ({ph})
+                              AND tombstoned_at IS NULL
+                              AND assertion_status != 'retracted'
+                            """,
+                            batch,
+                        )
+
+                # Write all episodes (+ FTS5, vectors, derivation edges)
+                for ep_item in prepared_episodes:
+                    ok = await self._upsert_episode_in_tx(
+                        conn,
+                        episode_summary_id=ep_item["episode_summary_id"],
+                        stream_id=ep_item["stream_id"],
+                        norm_constraints=ep_item["norm_constraints"],
+                        capture_policy=ep_item["capture_policy"],
+                        participant_ids=ep_item["participant_ids"],
+                        summary_text=ep_item["summary_text"],
+                        provenance=ep_item["provenance"],
+                        eff_tainted=ep_item["eff_tainted"],
+                        retention_class=ep_item["retention_class"],
+                        exp_iso=ep_item["exp_iso"],
+                        importance_score=ep_item["importance_score"],
+                        start_iso=ep_item["start_iso"],
+                        end_iso=ep_item["end_iso"],
+                        created_iso=ep_item["created_iso"],
+                        src_list=ep_item["src_list"],
+                        emb_blob=ep_item["emb_blob"],
+                    )
+                    if not ok:
+                        raise _ClaimRollback("episode_write_rejected")
+
+                    for aid in ep_item["anchor_list"]:
+                        await conn.execute(
+                            """
+                            INSERT OR IGNORE INTO derivation_edges (
+                                parent_id, parent_kind, child_id, child_kind, created_at
+                            ) VALUES (?, 'source_anchor', ?, 'ltm_episode', ?)
+                            """,
+                            (aid, ep_item["episode_summary_id"], ts_iso),
+                        )
+
+                # Mark all STM events consolidated atomically
+                marked = 0
+                for batch in _chunked(clean_stm_ids):
+                    ph = ",".join("?" for _ in batch)
+                    async with conn.execute(
+                        f"""
+                        UPDATE short_term_events
+                        SET consolidated_at = ?
+                        WHERE event_id IN ({ph})
+                          AND tombstoned_at IS NULL
+                          AND consolidated_at IS NULL
+                          AND capture_policy != 'no_store'
+                        """,
+                        [ts_iso, *batch],
+                    ) as cur:
+                        marked += cur.rowcount
+                if marked != len(clean_stm_ids):
+                    raise _ClaimRollback("stm_consolidation_mark_mismatch")
+                return True
+        except _ClaimRollback:
+            return False
 
     # ------------------------------------------------------------------
     # Goals, Bounded PreApprovedAction Grants, Atomic Dispatch Claims & Confirmations
@@ -3437,22 +4972,38 @@ class SqliteCognitiveStore:
         context_event_ids: Sequence[str] = (),
         capture_policy: CapturePolicy = CapturePolicy.NORMAL,
         trainable: bool = False,
+        ephemeral_source_anchor: SourceAnchor | None = None,
     ) -> str | None:
         if capture_policy == CapturePolicy.NO_STORE:
             return None
         effective_trainable = (
             False if capture_policy == CapturePolicy.PRIVATE_ONLY else trainable
         )
+        anchor_id: str | None = None
+        if ephemeral_source_anchor is not None:
+            anchor_id = str(ephemeral_source_anchor.source_id).strip()
+            if not anchor_id:
+                raise ValueError("ephemeral_source_anchor.source_id must be non-empty.")
         row_id = str(uuid4())
         event_id_str = str(event_id) if event_id is not None else None
         ctx_strs = [str(cid) for cid in (context_event_ids or ())]
+        check_ids: list[str | None] = [event_id_str, *ctx_strs]
+        if anchor_id is not None:
+            check_ids.append(anchor_id)
+        created_iso = to_utc_iso(utc_now())
         async with self.transaction() as conn:
-            if self._is_fenced([event_id_str, *ctx_strs]):
+            if self._is_fenced(check_ids):
                 return None
-            if await self._any_row_tombstoned(
-                "short_term_events", "event_id", [event_id_str, *ctx_strs]
-            ):
+            if await self._any_row_tombstoned("short_term_events", "event_id", check_ids):
                 return None
+            if await self._any_row_tombstoned("belief_assertions", "assertion_id", check_ids):
+                return None
+            if await self._any_row_tombstoned("ltm_episodes", "episode_summary_id", check_ids):
+                return None
+            if await self._any_row_tombstoned("goals", "goal_id", check_ids):
+                return None
+            if ephemeral_source_anchor is not None:
+                await self._upsert_source_anchor_in_tx(conn, ephemeral_source_anchor)
             await conn.execute(
                 """
                 INSERT INTO cognitive_traces (
@@ -3466,12 +5017,14 @@ class SqliteCognitiveStore:
                     stage,
                     json.dumps(payload, default=str, ensure_ascii=False),
                     1 if effective_trainable else 0,
-                    to_utc_iso(utc_now()),
+                    created_iso,
                 ),
             )
             linked = set(ctx_strs)
             if event_id_str is not None:
                 linked.add(event_id_str)
+            if anchor_id is not None:
+                linked.add(anchor_id)
             if linked:
                 await conn.executemany(
                     """
@@ -3479,6 +5032,15 @@ class SqliteCognitiveStore:
                     VALUES (?, ?)
                     """,
                     [(row_id, cid) for cid in linked],
+                )
+            if anchor_id is not None:
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO derivation_edges (
+                        parent_id, parent_kind, child_id, child_kind, created_at
+                    ) VALUES (?, 'source_anchor', ?, 'cognitive_trace', ?)
+                    """,
+                    (anchor_id, row_id, created_iso),
                 )
         return row_id
 

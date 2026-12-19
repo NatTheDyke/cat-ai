@@ -896,17 +896,16 @@ async def test_high2b_c_d_e_continue_preapproved_private_watch_nostore_and_belie
         {"json": _stage2_json(topic_summary="Morning tasks")},
         {
             "json": {
-                "stance": "ack_and_work",
+                "stance": "clarify",
                 "goal_summary": "Morning tasks",
                 "streamable_reply": "On it.",
-                "worker_jobs": [{"worker": "research", "phrased_context": "Check morning tasks"}],
             }
         },
         # (b) Turn 2: Alice continues g1 & freezes preapproved_actions containing PREAPP_SECRET_555
         {"json": _stage2_json(topic_summary=f"Allow {pre_secret}")},
         {
             "json": {
-                "stance": "ack_and_work",
+                "stance": "clarify",
                 "goal_op": "continue",
                 "target_goal_handle": "g1",
                 "proposed_preapproved_actions": [
@@ -917,7 +916,6 @@ async def test_high2b_c_d_e_continue_preapproved_private_watch_nostore_and_belie
                     }
                 ],
                 "streamable_reply": "Pre-approved.",
-                "worker_jobs": [{"worker": "research", "phrased_context": "Prepare reminder"}],
             }
         },
         # (c) Turn 3: Alice in dm:alice creates private watch containing WATCH_SECRET_666

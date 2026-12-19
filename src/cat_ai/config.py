@@ -7,7 +7,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from cat_ai.schemas.common import CapturePolicy, FrozenModel, PermissionTier, ToolRiskTier
 
@@ -163,9 +163,115 @@ class HardwareProfileConfig(FrozenModel):
     roles: dict[str, RoleModelConfig]
 
 
+class EmbeddingConfig(FrozenModel):
+    """CPU-only ONNX / mock embedding provider settings (0.00 GiB GPU VRAM)."""
+
+    model_name: str = "BAAI/bge-small-en-v1.5"
+    dimensions: int = Field(default=384, ge=1)
+    provider: Literal["fastembed", "mock"] = "fastembed"
+    cache_dir: str | None = None
+    threads: int = Field(default=2, ge=1)
+
+
+class ConsolidationConfig(FrozenModel):
+    """Preemptible Slot 2 micro-batch sleep consolidation settings."""
+
+    enabled: bool = True
+    idle_timeout_sec: float = Field(default=30.0, ge=0.0)
+    min_batch_size: int = Field(default=5, ge=1)
+    max_batch_size: int = Field(default=10, ge=1)
+    poll_interval_sec: float = Field(default=5.0, gt=0.0)
+    max_retries_per_batch: int = Field(default=3, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_batch_bounds(self) -> ConsolidationConfig:
+        if self.max_batch_size < self.min_batch_size:
+            raise ValueError(
+                f"max_batch_size ({self.max_batch_size}) must be >= "
+                f"min_batch_size ({self.min_batch_size})"
+            )
+        return self
+
+
+class WorkerSandboxConfig(FrozenModel):
+    """Strict isolation and resource caps for research & coding worker toolsets."""
+
+    allow_live_network: bool = False
+    research_max_tokens_per_page: int = Field(default=2000, ge=64, le=8000)
+    research_max_ingestion_tokens: int = Field(default=12000, ge=256, le=24000)
+    research_request_timeout_sec: float = Field(default=10.0, gt=0.0)
+    dev_root_dir: str | None = None
+    dev_max_file_bytes: int = Field(default=65536, ge=256)
+    dev_max_results: int = Field(default=50, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_research_bounds(self) -> WorkerSandboxConfig:
+        if self.research_max_ingestion_tokens < self.research_max_tokens_per_page:
+            raise ValueError(
+                f"research_max_ingestion_tokens ({self.research_max_ingestion_tokens}) must be >= "
+                f"research_max_tokens_per_page ({self.research_max_tokens_per_page})"
+            )
+        return self
+
+
+class McpServerEntryConfig(FrozenModel):
+    transport: Literal["builtin", "stdio", "sse"] = "builtin"
+    module: str | None = None
+    enabled: bool = True
+    max_tokens_per_page: int | None = Field(default=None, ge=64)
+    max_ingestion_tokens: int | None = Field(default=None, ge=256)
+    allow_live_network: bool | None = None
+    read_only: bool | None = None
+    max_file_bytes: int | None = Field(default=None, ge=256)
+    max_results: int | None = Field(default=None, ge=1)
+
+
+_EXECUTIVE_FORBIDDEN_TOOLSETS: frozenset[str] = frozenset({"web_research", "dev_tools"})
+_WORKER_FORBIDDEN_TOOLSETS: frozenset[str] = frozenset({"home", "personal"})
+
+
+class McpServersConfig(FrozenModel):
+    """Scoped MCP server registry enforcing strict Executive vs. Worker toolset isolation."""
+
+    executive_fixed_toolsets: tuple[str, ...] = ("personal", "home")
+    worker_toolsets: dict[Literal["research", "coding"], tuple[str, ...]] = Field(
+        default_factory=lambda: {"research": ("web_research",), "coding": ("dev_tools",)}
+    )
+    worker_sandbox: WorkerSandboxConfig = Field(default_factory=WorkerSandboxConfig)
+    servers: dict[str, McpServerEntryConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_isolation(self) -> McpServersConfig:
+        exec_set = set(self.executive_fixed_toolsets)
+        bad_exec = exec_set & _EXECUTIVE_FORBIDDEN_TOOLSETS
+        if bad_exec:
+            raise ValueError(
+                f"Worker toolsets must never be mounted in executive_fixed_toolsets: {sorted(bad_exec)}"
+            )
+        all_worker_toolsets: set[str] = set()
+        for worker_name, toolsets in self.worker_toolsets.items():
+            w_set = set(toolsets)
+            bad_worker = w_set & _WORKER_FORBIDDEN_TOOLSETS
+            if bad_worker:
+                raise ValueError(
+                    f"Executive fast toolsets must never be mounted on worker '{worker_name}': "
+                    f"{sorted(bad_worker)}"
+                )
+            all_worker_toolsets.update(w_set)
+        overlap = exec_set & all_worker_toolsets
+        if overlap:
+            raise ValueError(
+                f"Toolsets cannot appear in both executive_fixed_toolsets and worker_toolsets: "
+                f"{sorted(overlap)}"
+            )
+        return self
+
+
 class ModelsConfig(FrozenModel):
     active_profile: str
     profiles: dict[str, HardwareProfileConfig]
+    embeddings: EmbeddingConfig | None = None
+    consolidation: ConsolidationConfig | None = None
 
     @property
     def current_profile(self) -> HardwareProfileConfig:
@@ -283,6 +389,10 @@ class AppConfig(FrozenModel):
     models: ModelsConfig
     salience: SalienceConfig
     security: SecurityConfig
+    mcp_servers: McpServersConfig = Field(default_factory=McpServersConfig)
+    embeddings: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
+    consolidation: ConsolidationConfig = Field(default_factory=ConsolidationConfig)
+    worker_sandbox: WorkerSandboxConfig = Field(default_factory=WorkerSandboxConfig)
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -293,11 +403,56 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
+def _load_optional_yaml(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    return _load_yaml(path)
+
+
 def load_config(config_dir: Path | str = "config") -> AppConfig:
-    """Load and validate all YAML configs from config_dir."""
+    """Load and validate all YAML configs from config_dir (with safe Phase 2 defaults)."""
     base = Path(config_dir)
+    models_raw = dict(_load_yaml(base / "models.yaml"))
+    worker_sandbox_from_models = models_raw.pop("worker_sandbox", None)
+    models_cfg = ModelsConfig.model_validate(models_raw)
+    salience_cfg = SalienceConfig.model_validate(_load_yaml(base / "salience.yaml"))
+    security_cfg = SecurityConfig.model_validate(_load_yaml(base / "security.yaml"))
+
+    mcp_raw = _load_optional_yaml(base / "mcp_servers.yaml")
+    mcp_cfg = McpServersConfig.model_validate(mcp_raw) if mcp_raw is not None else McpServersConfig()
+
+    embeddings_raw = _load_optional_yaml(base / "embeddings.yaml")
+    if embeddings_raw is not None:
+        embeddings_cfg = EmbeddingConfig.model_validate(embeddings_raw)
+    elif models_cfg.embeddings is not None:
+        embeddings_cfg = models_cfg.embeddings
+    else:
+        embeddings_cfg = EmbeddingConfig()
+
+    consolidation_raw = _load_optional_yaml(base / "consolidation.yaml")
+    if consolidation_raw is not None:
+        consolidation_cfg = ConsolidationConfig.model_validate(consolidation_raw)
+    elif models_cfg.consolidation is not None:
+        consolidation_cfg = models_cfg.consolidation
+    else:
+        consolidation_cfg = ConsolidationConfig()
+
+    worker_sandbox_raw = _load_optional_yaml(base / "worker_sandbox.yaml")
+    if worker_sandbox_raw is not None:
+        worker_sandbox_cfg = WorkerSandboxConfig.model_validate(worker_sandbox_raw)
+    elif mcp_raw is not None and "worker_sandbox" in mcp_raw:
+        worker_sandbox_cfg = mcp_cfg.worker_sandbox
+    elif worker_sandbox_from_models is not None:
+        worker_sandbox_cfg = WorkerSandboxConfig.model_validate(worker_sandbox_from_models)
+    else:
+        worker_sandbox_cfg = mcp_cfg.worker_sandbox
+
     return AppConfig(
-        models=ModelsConfig.model_validate(_load_yaml(base / "models.yaml")),
-        salience=SalienceConfig.model_validate(_load_yaml(base / "salience.yaml")),
-        security=SecurityConfig.model_validate(_load_yaml(base / "security.yaml")),
+        models=models_cfg,
+        salience=salience_cfg,
+        security=security_cfg,
+        mcp_servers=mcp_cfg,
+        embeddings=embeddings_cfg,
+        consolidation=consolidation_cfg,
+        worker_sandbox=worker_sandbox_cfg,
     )

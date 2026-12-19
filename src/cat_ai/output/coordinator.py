@@ -20,7 +20,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -40,6 +40,7 @@ from cat_ai.security.context_assembler import (
     CAPTURE_POLICY_RANK,
     FAIL_CLOSED_SCOPE,
     PROVENANCE_RANK,
+    label_not_expired,
     label_permits_persistence,
     label_permitted_for_audience,
 )
@@ -63,6 +64,7 @@ class _ActiveStream:
     audience_revision: int | None = None
     label: InformationLabel | None = None
     allowed_scopes: tuple[str, ...] | None = None
+    clock_offset: timedelta = timedelta(0)
     end_notified: bool = False
 
 
@@ -232,6 +234,7 @@ class OutputCoordinator:
         audience_revision: int | None = None,
         label: InformationLabel | None = None,
         allowed_scopes: tuple[str, ...] | None = None,
+        now: datetime | None = None,
     ) -> asyncio.Event:
         """Create a fresh abort_event for an upcoming Executive turn on `stream_id`."""
         self._stopped_streams.discard(stream_id)
@@ -245,6 +248,11 @@ class OutputCoordinator:
                 ]
             )
         )
+        clock_offset = timedelta(0)
+        if now is not None:
+            delta = now - utc_now()
+            if abs(delta.total_seconds()) > 10.0:
+                clock_offset = delta
         streams = self._active_streams.setdefault(stream_id, {})
         streams.pop(token, None)
         streams[token] = _ActiveStream(
@@ -254,6 +262,7 @@ class OutputCoordinator:
             audience_revision=audience_revision,
             label=label,
             allowed_scopes=allowed_scopes,
+            clock_offset=clock_offset,
         )
         self._world_state.set_output_active(stream_id, True)
         return ev
@@ -285,7 +294,11 @@ class OutputCoordinator:
                 and entry.allowed_scopes is not None
                 and not label_permitted_for_audience(entry.label, entry.allowed_scopes)
             )
-            if not (force or rev_mismatch or fenced or scope_violation):
+            expired = (
+                entry.label is not None
+                and not label_not_expired(entry.label, now=utc_now() + entry.clock_offset)
+            )
+            if not (force or rev_mismatch or fenced or scope_violation or expired):
                 continue
             if await self._abort_active_entry(stream_id, entry):
                 aborted_count += 1
@@ -356,6 +369,12 @@ class OutputCoordinator:
             ):
                 await self._abort_active_entry(stream_id, entry)
                 return False
+            if (
+                entry.label is not None
+                and not label_not_expired(entry.label, now=utc_now() + entry.clock_offset)
+            ):
+                await self._abort_active_entry(stream_id, entry)
+                return False
         elif turn_token is not None or stream_id in self._stopped_streams:
             return False
 
@@ -400,12 +419,15 @@ class OutputCoordinator:
         delivery_id: str | None = None,
         retention_expires_at: datetime | None = None,
         allowed_scopes: tuple[str, ...] | None = None,
+        now: datetime | None = None,
     ) -> OutgoingAction | None:
         """
-        Emit an OutgoingAction with audience/label/fence revalidation, playback vs. reminder
-        delivery separation (HIGH-6 / P8), sink failure detection, and labelled Efference
-        Copy persistence (CRITICAL-1 / ADD-3).
+        Emit an OutgoingAction with audience/label/expiry/fence revalidation, playback vs. reminder
+        delivery separation (HIGH-6 / P8), sink failure detection, verbatim_block preservation,
+        and labelled Efference Copy persistence (CRITICAL-1 / ADD-3 / C7.2).
         """
+        effective_now = now or utc_now()
+
         # Respect Purge Fence: never emit an action derived from already-forgotten source events
         raw_src_ids = list(source_event_ids or ())
         if label is not None and label.source_ids:
@@ -428,6 +450,9 @@ class OutputCoordinator:
         ):
             return None
 
+        if label is not None and not label_not_expired(label, now=effective_now):
+            return None
+
         eff_label = _synthesize_efference_label(
             label=label,
             situation=sit,
@@ -438,6 +463,8 @@ class OutputCoordinator:
         if allowed_scopes is not None and not label_permitted_for_audience(
             eff_label, allowed_scopes
         ):
+            return None
+        if not label_not_expired(eff_label, now=effective_now):
             return None
 
         # HIGH-6 / P8: Separate SpeechStop playback suppression from reminder delivery lifecycle
@@ -453,7 +480,6 @@ class OutputCoordinator:
                 self._stopped_streams.discard(target_stream_id)
                 return None
 
-        now = utc_now()
         out_action = OutgoingAction(
             trace_id=trace_id,
             goal_id=goal_id,
@@ -465,7 +491,7 @@ class OutputCoordinator:
             audience_revision=sit.audience_revision,
             delivery_id=delivery_id,
             label=eff_label,
-            created_at=now,
+            created_at=effective_now,
         )
 
         delivered_ok = True
@@ -537,9 +563,12 @@ class OutputCoordinator:
             return None
 
         # Record labelled Efference Copy back into WorldState + Raw STM (CRITICAL-1 / ADD-3 / M10)
-        efference_text = text or ""
-        if verbatim_block:
-            efference_text = f"{efference_text}\n{verbatim_block}".strip()
+        if text and verbatim_block:
+            efference_text = f"{text}\n{verbatim_block}"
+        elif verbatim_block:
+            efference_text = verbatim_block
+        else:
+            efference_text = text or ""
 
         if efference_text:
             if src_ids and self._privacy.any_parent_fenced(src_ids):
@@ -562,7 +591,7 @@ class OutputCoordinator:
                     identity_confidence=1.0,
                     content=efference_text,
                     is_efference_copy=True,
-                    timestamp=now,
+                    timestamp=effective_now,
                     label=eff_label,
                 )
             )
@@ -578,6 +607,21 @@ class OutputCoordinator:
                 eff_vis_scope = _strictest_visibility_scope(
                     visibility_scope, eff_label.visibility_constraints
                 )
+                exp_candidates = [
+                    dt
+                    for dt in (eff_label.content_expires_at, retention_expires_at)
+                    if dt is not None
+                ]
+                eff_retention_expires_at = min(exp_candidates) if exp_candidates else None
+                node_kinds = (
+                    await self._store.classify_node_kinds(src_ids) if src_ids else {}
+                )
+                if src_ids and self._privacy.any_parent_fenced(src_ids):
+                    self._world_state.evict_ids({eff_event_id})
+                    return None
+                stm_parent_ids = [
+                    pid for pid in src_ids if node_kinds.get(pid) != "source_anchor"
+                ]
                 persisted = await self._store.append_short_term_event(
                     event_id=eff_event_id,
                     trace_id=str(trace_id),
@@ -590,20 +634,20 @@ class OutputCoordinator:
                     provenance=eff_label.provenance,
                     context_tainted=eff_label.context_tainted,
                     retention_class="derived",
-                    retention_expires_at=eff_label.content_expires_at or retention_expires_at,
-                    event_timestamp=now,
+                    retention_expires_at=eff_retention_expires_at,
+                    event_timestamp=effective_now,
                     is_efference_copy=True,
                     capture_policy=eff_label.capture_policy,
-                    parent_event_ids=src_ids,
+                    parent_event_ids=stm_parent_ids,
                 )
                 if persisted:
                     for pid in src_ids:
                         await self._store.add_derivation_edge(
                             parent_id=pid,
-                            parent_kind="short_term_event",
+                            parent_kind=node_kinds.get(pid, "short_term_event"),
                             child_id=eff_event_id,
                             child_kind="short_term_event",
-                            now=now,
+                            now=effective_now,
                         )
                 else:
                     self._world_state.evict_ids({eff_event_id})

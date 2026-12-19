@@ -30,6 +30,9 @@ _SQL_CHUNK_SIZE = 500
 _PROTECTED_RETENTION_TIERS = frozenset(
     {PermissionTier.OWNER, PermissionTier.HOUSEHOLD}
 )
+_UNTRUSTED_OR_GUEST_TIERS = frozenset(
+    {PermissionTier.GUEST, PermissionTier.UNTRUSTED}
+)
 _DEFAULT_SAFE_STUB_TOOLS = frozenset(
     {
         "home.set_thermostat",
@@ -72,6 +75,14 @@ _EXECUTED_OR_INFLIGHT_STATES = frozenset(
         ActionState.FAILED.value,
         ActionState.OUTCOME_UNKNOWN.value,
         ActionState.EXECUTING.value,
+    }
+)
+_UNEXECUTED_ACTION_STATES = frozenset(
+    {
+        ActionState.PROPOSED.value,
+        ActionState.AUTHORIZED.value,
+        ActionState.DENIED.value,
+        ActionState.CANCELLED.value,
     }
 )
 
@@ -122,6 +133,9 @@ class PurgeReport:
     anchors_removed: int = 0
     edges_deleted: int = 0
     incomplete_checkpoint: bool = False
+    ltm_fts_deleted: int = 0
+    episode_vecs_deleted: int = 0
+    belief_vecs_deleted: int = 0
 
 
 class PrivacyManager:
@@ -155,6 +169,7 @@ class PrivacyManager:
         self._on_ram_evict = on_ram_evict
         self._on_retention_ram_evict = on_retention_ram_evict
         self._purge_fence: set[str] = set()
+        self._retention_anchor_fence_suppress: set[str] = set()
         self._store.set_purge_fence_checker(self.any_parent_fenced)
 
     def is_fenced(self, record_id: str) -> bool:
@@ -166,7 +181,12 @@ class PrivacyManager:
 
     def add_to_purge_fence(self, record_ids: set[str] | list[str]) -> None:
         """Record RAM-only / ephemeral evicted IDs in the Purge Fence as well (CRITICAL-3)."""
-        self._purge_fence.update(record_ids)
+        if self._retention_anchor_fence_suppress:
+            self._purge_fence.update(
+                rid for rid in record_ids if rid not in self._retention_anchor_fence_suppress
+            )
+        else:
+            self._purge_fence.update(record_ids)
 
     def compute_ltm_retention_expiry(
         self, source_event_time: datetime, tier: PermissionTier
@@ -393,15 +413,38 @@ class PrivacyManager:
                             continue
                         _add_candidate(h.event_id)
 
-            # 2. Search surviving LTM beliefs, episodes, reminders & watches and trace back to
-            # source_anchors / STM (never failing open when allowed_visibility_scopes is empty).
+            # 2. Search surviving LTM beliefs, episodes (FTS5 + scan), reminders & watches and
+            # trace back to source_anchors / STM (never failing open on empty scopes).
             matched_derived_ids: list[tuple[str, str]] = []
+            seen_derived: set[tuple[str, str]] = set()
+
+            def _add_derived(item_id: str, item_kind: str) -> None:
+                key = (item_id, item_kind)
+                if key not in seen_derived:
+                    seen_derived.add(key)
+                    matched_derived_ids.append(key)
+
+            if scopes_tuple:
+                for q in clean_queries:
+                    ep_fts_hits = await self._store.search_ltm_episodes_fts(
+                        query=q,
+                        allowed_visibility_scopes=scopes_tuple,
+                        include_expired=True,
+                        limit=limit,
+                        require_all_tokens=True,
+                    )
+                    for hit in ep_fts_hits:
+                        ep = hit.episode
+                        if stream_id is not None and ep.stream_id != stream_id:
+                            continue
+                        _add_derived(ep.episode_summary_id, "ltm_episode")
+
             for belief in await self._store.list_belief_assertions(
                 allowed_visibility_scopes=scopes_tuple, include_expired=True
             ):
                 blob = f"{belief.subject_key} {belief.predicate} {belief.object_value}"
                 if any(self._query_matches_text(q, blob) for q in clean_queries):
-                    matched_derived_ids.append((belief.assertion_id, "belief_assertion"))
+                    _add_derived(belief.assertion_id, "belief_assertion")
 
             for episode in await self._store.list_ltm_episodes(
                 allowed_visibility_scopes=scopes_tuple, include_expired=True
@@ -409,7 +452,7 @@ class PrivacyManager:
                 if stream_id is not None and episode.stream_id != stream_id:
                     continue
                 if any(self._query_matches_text(q, episode.summary_text) for q in clean_queries):
-                    matched_derived_ids.append((episode.episode_summary_id, "ltm_episode"))
+                    _add_derived(episode.episode_summary_id, "ltm_episode")
 
             for rem in await self._store.list_reminders(status=None):
                 if stream_id is not None and rem.stream_id != stream_id:
@@ -417,7 +460,7 @@ class PrivacyManager:
                 if allowed_scope_set is not None and rem.visibility_scope not in allowed_scope_set:
                     continue
                 if any(self._query_matches_text(q, rem.text) for q in clean_queries):
-                    matched_derived_ids.append((rem.reminder_id, "reminder"))
+                    _add_derived(rem.reminder_id, "reminder")
 
             for watch in await self._store.list_watch_items():
                 if (
@@ -427,7 +470,7 @@ class PrivacyManager:
                     continue
                 blob = f"{watch.description} {' '.join(watch.match_hints)}"
                 if any(self._query_matches_text(q, blob) for q in clean_queries):
-                    matched_derived_ids.append((str(watch.watch_id), "watch_item"))
+                    _add_derived(str(watch.watch_id), "watch_item")
 
             if matched_derived_ids:
                 conn = self._store.read_conn
@@ -535,9 +578,13 @@ class PrivacyManager:
         self._purge_fence.update(pre_added)
         added_to_fence = set(pre_added)
         all_purged: set[str] = set()
+        gc_removed_anchors: set[str] = set()
         actions_redacted_stubs = 0
         anchors_removed = 0
         edges_deleted = 0
+        ltm_fts_deleted = 0
+        episode_vecs_deleted = 0
+        belief_vecs_deleted = 0
 
         try:
             async with self._store.transaction() as conn:
@@ -694,11 +741,15 @@ class PrivacyManager:
                         "SELECT trace_row_id FROM cognitive_traces WHERE event_id IN ({ph})",
                         stm_ids,
                     )
+                exposed_context_ids = (
+                    stm_ids | goal_ids | belief_ids | episode_ids | watch_ids | anchor_ids
+                )
+                if exposed_context_ids:
                     trace_row_ids |= await self._select_ids(
                         conn,
                         "SELECT trace_row_id FROM trace_context_events "
                         "WHERE context_event_id IN ({ph})",
-                        stm_ids,
+                        exposed_context_ids,
                     )
 
                 all_purged = (
@@ -880,6 +931,9 @@ class PrivacyManager:
                     """
                     UPDATE belief_assertions
                     SET subject_key = '', predicate = '', object_value = '',
+                        visibility_scope = 'private:__none__',
+                        visibility_constraints_json = '["private:__none__"]',
+                        superseded_by_id = NULL,
                         assertion_status = 'retracted',
                         invalidated_at = ?, tombstoned_at = ?
                     WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL
@@ -887,15 +941,44 @@ class PrivacyManager:
                     belief_ids,
                     [now_iso, now_iso],
                 )
+                if belief_ids:
+                    await self._wipe(
+                        conn,
+                        "UPDATE belief_assertions SET superseded_by_id = NULL "
+                        "WHERE superseded_by_id IN ({ph})",
+                        belief_ids,
+                        [],
+                    )
+                belief_vecs_deleted = await self._wipe(
+                    conn,
+                    "DELETE FROM belief_assertions_vec WHERE assertion_id IN ({ph})",
+                    belief_ids,
+                    [],
+                )
                 episodes_purged = await self._wipe(
                     conn,
                     """
                     UPDATE ltm_episodes
-                    SET summary_text = '', participant_ids_json = '[]', tombstoned_at = ?
+                    SET stream_id = '', summary_text = '', participant_ids_json = '[]',
+                        visibility_scope = 'private:__none__',
+                        visibility_constraints_json = '["private:__none__"]',
+                        tombstoned_at = ?
                     WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL
                     """,
                     episode_ids,
                     [now_iso],
+                )
+                ltm_fts_deleted = await self._wipe(
+                    conn,
+                    "DELETE FROM ltm_episodes_fts WHERE episode_summary_id IN ({ph})",
+                    episode_ids,
+                    [],
+                )
+                episode_vecs_deleted = await self._wipe(
+                    conn,
+                    "DELETE FROM ltm_episodes_vec WHERE episode_summary_id IN ({ph})",
+                    episode_ids,
+                    [],
                 )
                 traces_purged = await self._wipe(
                     conn,
@@ -914,11 +997,11 @@ class PrivacyManager:
                         trace_row_ids,
                         [],
                     )
-                if stm_ids:
+                if exposed_context_ids:
                     await self._wipe(
                         conn,
                         "DELETE FROM trace_context_events WHERE context_event_id IN ({ph})",
-                        stm_ids,
+                        exposed_context_ids,
                         [],
                     )
 
@@ -945,16 +1028,23 @@ class PrivacyManager:
                         anchor_ids,
                         [],
                     )
-                gc_anchors, gc_edges = await self._store._gc_orphan_source_anchors_in_tx(conn)
+                gc_removed_anchors.clear()
+                gc_anchors, gc_edges = await self._store._gc_orphan_source_anchors_in_tx(
+                    conn, removed_ids_out=gc_removed_anchors
+                )
                 anchors_removed += gc_anchors
                 edges_deleted += gc_edges
+                if gc_removed_anchors:
+                    newly_gc_fenced = gc_removed_anchors - self._purge_fence
+                    self._purge_fence.update(newly_gc_fenced)
+                    added_to_fence |= newly_gc_fenced
         except BaseException:
             self._purge_fence.difference_update(added_to_fence)
             raise
 
         # Evict RAM ONLY after the SQLite transaction has committed cleanly (H3).
         if self._on_ram_evict is not None:
-            self._on_ram_evict(all_purged)
+            self._on_ram_evict(all_purged | gc_removed_anchors)
 
         wal_truncated = await self._store.checkpoint_wal_truncate()
 
@@ -975,6 +1065,9 @@ class PrivacyManager:
             anchors_removed=anchors_removed,
             edges_deleted=edges_deleted,
             incomplete_checkpoint=not wal_truncated,
+            ltm_fts_deleted=ltm_fts_deleted,
+            episode_vecs_deleted=episode_vecs_deleted,
+            belief_vecs_deleted=belief_vecs_deleted,
         )
 
     # ------------------------------------------------------------------
@@ -1027,10 +1120,13 @@ class PrivacyManager:
         added_to_fence: set[str] = set()
         expired_ids: list[str] = []
         all_wiped: set[str] = set()
+        gc_removed_anchors: set[str] = set()
+        surviving_anchor_ids: set[str] = set()
         stm_purged = 0
         fts_deleted = 0
         goals_purged = 0
         actions_purged = 0
+        actions_redacted_stubs = 0
         confs_del = 0
         watch_purged = 0
         reminders_purged = 0
@@ -1039,6 +1135,9 @@ class PrivacyManager:
         traces_purged = 0
         anchors_removed = 0
         edges_deleted = 0
+        ltm_fts_deleted = 0
+        episode_vecs_deleted = 0
+        belief_vecs_deleted = 0
         mutated = False
 
         try:
@@ -1046,7 +1145,8 @@ class PrivacyManager:
                 async with conn.execute(
                     """
                     SELECT event_id, speaker_person_id, visibility_scope, event_timestamp,
-                           is_efference_copy, retention_class, retention_expires_at
+                           is_efference_copy, retention_class, retention_expires_at,
+                           provenance, context_tainted
                     FROM short_term_events
                     WHERE retention_expires_at IS NOT NULL
                       AND retention_expires_at <= ?
@@ -1080,17 +1180,124 @@ class PrivacyManager:
                 ) as cur:
                     direct_expired_episodes = {str(r[0]) for r in await cur.fetchall()}
 
+                async with conn.execute(
+                    """
+                    SELECT confirmation_id
+                    FROM pending_confirmations
+                    WHERE expires_at <= ?
+                    """,
+                    (now_iso,),
+                ) as cur:
+                    direct_expired_confs = {str(r[0]) for r in await cur.fetchall()}
+
+                # Defense-in-depth: if any source_anchor passed its own content_expires_at,
+                # evaluate its live LTM/efference/trace/action/confirmation descendants against
+                # Decision 1 ceilings even if a legacy LTM row lacked content_expires_at.
+                async with conn.execute(
+                    """
+                    SELECT source_id, author_person_id
+                    FROM source_anchors
+                    WHERE content_expires_at IS NOT NULL
+                      AND content_expires_at <= ?
+                    """,
+                    (now_iso,),
+                ) as cur:
+                    expired_anchor_rows = await cur.fetchall()
+                expired_anchor_ids = [str(r[0]) for r in expired_anchor_rows]
+                expired_anchor_authors: dict[str, str | None] = {
+                    str(r[0]): (str(r[1]) if r[1] is not None else None)
+                    for r in expired_anchor_rows
+                }
+                expired_anchor_set = set(expired_anchor_ids)
+                direct_expired_anchor_stm: set[str] = set()
+                direct_expired_anchor_traces: set[str] = set()
+                direct_expired_anchor_actions: set[str] = set()
+                direct_expired_anchor_confs: set[str] = set()
+                if expired_anchor_ids:
+                    anchor_desc = await self._store.collect_descendants(expired_anchor_ids)
+                    cand_ab = anchor_desc.get("belief_assertion", set()) - direct_expired_beliefs
+                    if cand_ab:
+                        direct_expired_beliefs |= await self._select_ids(
+                            conn,
+                            "SELECT assertion_id FROM belief_assertions "
+                            "WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL",
+                            cand_ab,
+                        )
+                    cand_ae = anchor_desc.get("ltm_episode", set()) - direct_expired_episodes
+                    if cand_ae:
+                        direct_expired_episodes |= await self._select_ids(
+                            conn,
+                            "SELECT episode_summary_id FROM ltm_episodes "
+                            "WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL",
+                            cand_ae,
+                        )
+                    cand_as = anchor_desc.get("short_term_event", set())
+                    if cand_as:
+                        direct_expired_anchor_stm = await self._select_ids(
+                            conn,
+                            "SELECT event_id FROM short_term_events "
+                            "WHERE event_id IN ({ph}) "
+                            "AND is_efference_copy = 1 "
+                            "AND COALESCE(retention_class, 'derived') != 'approved_ltm' "
+                            "AND tombstoned_at IS NULL",
+                            cand_as,
+                        )
+                    cand_at = set(anchor_desc.get("cognitive_trace", set()))
+                    cand_at |= await self._select_ids(
+                        conn,
+                        "SELECT trace_row_id FROM trace_context_events "
+                        "WHERE context_event_id IN ({ph})",
+                        expired_anchor_set,
+                    )
+                    if cand_at:
+                        direct_expired_anchor_traces = await self._select_ids(
+                            conn,
+                            "SELECT trace_row_id FROM cognitive_traces "
+                            "WHERE trace_row_id IN ({ph}) AND tombstoned_at IS NULL",
+                            cand_at,
+                        )
+                    cand_aa = anchor_desc.get("action_record", set())
+                    if cand_aa:
+                        direct_expired_anchor_actions = await self._select_ids(
+                            conn,
+                            "SELECT action_id FROM action_records "
+                            "WHERE action_id IN ({ph}) AND tombstoned_at IS NULL "
+                            "AND (state IN ('proposed', 'authorized', 'denied', 'cancelled') "
+                            "OR (consumed_grant_id IS NULL AND redacted_reason IS NULL))",
+                            cand_aa,
+                        )
+                    cand_ac = anchor_desc.get("pending_confirmation", set())
+                    if cand_ac:
+                        direct_expired_anchor_confs = await self._select_ids(
+                            conn,
+                            "SELECT confirmation_id FROM pending_confirmations "
+                            "WHERE confirmation_id IN ({ph})",
+                            cand_ac,
+                        )
+
                 if (
                     not expired_stm_rows
                     and not direct_expired_beliefs
                     and not direct_expired_episodes
+                    and not direct_expired_anchor_stm
+                    and not direct_expired_anchor_traces
+                    and not direct_expired_confs
+                    and not direct_expired_anchor_actions
+                    and not direct_expired_anchor_confs
                 ):
                     async with conn.execute("SELECT 1 FROM source_anchors LIMIT 1") as cur_a:
                         has_anchors = (await cur_a.fetchone()) is not None
                     if has_anchors:
+                        gc_removed_anchors.clear()
                         anchors_removed, edges_deleted = (
-                            await self._store._gc_orphan_source_anchors_in_tx(conn)
+                            await self._store._gc_orphan_source_anchors_in_tx(
+                                conn, removed_ids_out=gc_removed_anchors
+                            )
                         )
+                        if gc_removed_anchors:
+                            newly_gc_fenced = gc_removed_anchors - self._purge_fence
+                            self._purge_fence.update(newly_gc_fenced)
+                            added_to_fence |= newly_gc_fenced
                         mutated = (anchors_removed > 0) or (edges_deleted > 0)
                     if not mutated:
                         return PurgeReport((), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, True)
@@ -1130,10 +1337,19 @@ class PrivacyManager:
                         if expired_ids
                         else {}
                     )
-                    cand_stm_ids = set(descendants.get("short_term_event", set())) - expired_set
+                    cand_stm_ids = (
+                        set(descendants.get("short_term_event", set()))
+                        | direct_expired_anchor_stm
+                    ) - expired_set
                     cand_goal_ids = set(descendants.get("goal", set()))
-                    cand_action_ids = set(descendants.get("action_record", set()))
-                    cand_conf_ids = set(descendants.get("pending_confirmation", set()))
+                    cand_action_ids = (
+                        set(descendants.get("action_record", set()))
+                        | direct_expired_anchor_actions
+                    )
+                    cand_conf_ids = (
+                        set(descendants.get("pending_confirmation", set()))
+                        | direct_expired_anchor_confs
+                    )
                     cand_watch_ids = set(descendants.get("watch_item", set()))
                     cand_reminder_ids = set(descendants.get("reminder", set()))
                     cand_belief_ids = (
@@ -1142,7 +1358,10 @@ class PrivacyManager:
                     cand_episode_ids = (
                         set(descendants.get("ltm_episode", set())) | direct_expired_episodes
                     )
-                    cand_trace_ids = set(descendants.get("cognitive_trace", set()))
+                    cand_trace_ids = (
+                        set(descendants.get("cognitive_trace", set()))
+                        | direct_expired_anchor_traces
+                    )
 
                     if expired_set:
                         cand_watch_ids |= await self._select_ids(
@@ -1335,7 +1554,7 @@ class PrivacyManager:
                         changed = True
                         while changed:
                             changed = False
-                            wipe_nodes_now = wipe_stm_ids | wipe_goal_ids
+                            wipe_nodes_now = wipe_stm_ids | wipe_goal_ids | expired_anchor_set
                             for eid, (is_eff, ret_cls, gid, spk, vscope, ev_ts) in stm_meta.items():
                                 if eid in wipe_stm_ids or not is_eff:
                                     continue
@@ -1349,7 +1568,7 @@ class PrivacyManager:
                                     expired_stm_meta.setdefault(eid, (spk, vscope, ev_ts))
                                     changed = True
 
-                    wipe_nodes = wipe_stm_ids | wipe_goal_ids
+                    wipe_nodes = wipe_stm_ids | wipe_goal_ids | expired_anchor_set
 
                     # Decision 1: Evaluate LTM beliefs & episodes against policy ceilings + anchors!
                     anchors_needed: dict[str, list[tuple[str, str, datetime | None]]] = {}
@@ -1538,6 +1757,466 @@ class PrivacyManager:
                     wipe_episode_ids = await _evaluate_ltm_table(
                         "ltm_episodes", "episode_summary_id", "ltm_episode", cand_episode_ids
                     )
+
+                    # H3: Cascade expiring LTM rows (wipe_belief_ids | wipe_episode_ids) to fixed
+                    # point across derivation_edges into derived STM efference copies (strictly
+                    # is_efference_copy=1 AND retention_class != 'approved_ltm' — NEVER wiping
+                    # unrelated human STM turns!), derived LTM beliefs/episodes, non-protected
+                    # goals/actions/confirmations/watches/reminders, and traces BEFORE computing
+                    # anchors_needed, wiping rows, and GC'ing orphan source_anchors.
+                    if wipe_belief_ids or wipe_episode_ids:
+                        cascade_wiped_nodes: set[str] = set(wipe_belief_ids) | set(wipe_episode_ids)
+                        cascade_expanded: set[str] = set()
+                        cascade_fk_goals_expanded: set[str] = set()
+                        cascade_fk_actions_expanded: set[str] = set()
+                        cascade_fk_stm_expanded: set[str] = set()
+
+                        while True:
+                            frontier = cascade_wiped_nodes - cascade_expanded
+                            if not frontier:
+                                break
+                            cascade_expanded |= frontier
+
+                            step_stm: set[str] = set()
+                            step_beliefs: set[str] = set()
+                            step_episodes: set[str] = set()
+                            step_goals: set[str] = set()
+                            step_actions: set[str] = set()
+                            step_confs: set[str] = set()
+                            step_watches: set[str] = set()
+                            step_reminders: set[str] = set()
+
+                            for batch in _chunked(frontier):
+                                ph = ",".join("?" for _ in batch)
+                                async with conn.execute(
+                                    f"""
+                                    SELECT child_id, child_kind
+                                    FROM derivation_edges
+                                    WHERE parent_id IN ({ph})
+                                    """,
+                                    batch,
+                                ) as cur:
+                                    for child_id, child_kind in await cur.fetchall():
+                                        cid = str(child_id)
+                                        ck = str(child_kind)
+                                        if ck == "short_term_event":
+                                            step_stm.add(cid)
+                                        elif ck == "belief_assertion":
+                                            step_beliefs.add(cid)
+                                        elif ck == "ltm_episode":
+                                            step_episodes.add(cid)
+                                        elif ck == "goal":
+                                            step_goals.add(cid)
+                                        elif ck == "action_record":
+                                            step_actions.add(cid)
+                                        elif ck == "pending_confirmation":
+                                            step_confs.add(cid)
+                                        elif ck == "watch_item":
+                                            step_watches.add(cid)
+                                        elif ck == "reminder":
+                                            step_reminders.add(cid)
+                                        elif ck == "cognitive_trace":
+                                            cand_trace_ids.add(cid)
+
+                            # Derived STM efference copies ONLY (never human turns or approved_ltm!)
+                            stm_to_check = step_stm - cascade_wiped_nodes
+                            if stm_to_check:
+                                for batch in _chunked(stm_to_check):
+                                    ph = ",".join("?" for _ in batch)
+                                    async with conn.execute(
+                                        f"""
+                                        SELECT event_id, is_efference_copy, retention_class,
+                                               speaker_person_id, visibility_scope, event_timestamp
+                                        FROM short_term_events
+                                        WHERE event_id IN ({ph}) AND tombstoned_at IS NULL
+                                        """,
+                                        batch,
+                                    ) as cur:
+                                        for eid, is_eff, ret_cls, spk, vscope, ev_ts in (
+                                            await cur.fetchall()
+                                        ):
+                                            if not bool(is_eff):
+                                                continue
+                                            if str(ret_cls or "derived") == "approved_ltm":
+                                                continue
+                                            eid_s = str(eid)
+                                            wipe_stm_ids.add(eid_s)
+                                            expired_stm_meta.setdefault(
+                                                eid_s,
+                                                (
+                                                    str(spk) if spk is not None else None,
+                                                    str(vscope),
+                                                    str(ev_ts),
+                                                ),
+                                            )
+                                            cascade_wiped_nodes.add(eid_s)
+
+                            # Derived LTM beliefs & episodes (cannot outlive expiring LTM parents)
+                            belief_to_check = step_beliefs - cascade_wiped_nodes
+                            if belief_to_check:
+                                live_b = await self._select_ids(
+                                    conn,
+                                    "SELECT assertion_id FROM belief_assertions "
+                                    "WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL",
+                                    belief_to_check,
+                                )
+                                wipe_belief_ids |= live_b
+                                cascade_wiped_nodes |= live_b
+
+                            episode_to_check = step_episodes - cascade_wiped_nodes
+                            if episode_to_check:
+                                live_ep = await self._select_ids(
+                                    conn,
+                                    "SELECT episode_summary_id FROM ltm_episodes "
+                                    "WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL",
+                                    episode_to_check,
+                                )
+                                wipe_episode_ids |= live_ep
+                                cascade_wiped_nodes |= live_ep
+
+                            # Non-protected goals (preserve OWNER/HOUSEHOLD goals!)
+                            cand_goal_ids |= step_goals
+                            goal_to_check = step_goals - cascade_wiped_nodes
+                            if goal_to_check:
+                                for batch in _chunked(goal_to_check):
+                                    ph = ",".join("?" for _ in batch)
+                                    async with conn.execute(
+                                        f"""
+                                        SELECT goal_id, owner_person_id
+                                        FROM goals
+                                        WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
+                                        """,
+                                        batch,
+                                    ) as cur:
+                                        for gid, owner_id in await cur.fetchall():
+                                            if not _is_protected_owner(owner_id):
+                                                gid_s = str(gid)
+                                                wipe_goal_ids.add(gid_s)
+                                                cascade_wiped_nodes.add(gid_s)
+
+                            # Expand FK children of newly wiped cascade goals
+                            unexpanded_goals = (
+                                wipe_goal_ids & cascade_wiped_nodes
+                            ) - cascade_fk_goals_expanded
+                            if unexpanded_goals:
+                                cascade_fk_goals_expanded |= unexpanded_goals
+                                step_actions |= await self._select_ids(
+                                    conn,
+                                    "SELECT action_id FROM action_records WHERE goal_id IN ({ph})",
+                                    unexpanded_goals,
+                                )
+                                step_confs |= await self._select_ids(
+                                    conn,
+                                    "SELECT confirmation_id FROM pending_confirmations "
+                                    "WHERE goal_id IN ({ph})",
+                                    unexpanded_goals,
+                                )
+                                step_watches |= await self._select_ids(
+                                    conn,
+                                    "SELECT watch_id FROM watch_items "
+                                    "WHERE source_goal_id IN ({ph})",
+                                    unexpanded_goals,
+                                )
+                                step_reminders |= await self._select_ids(
+                                    conn,
+                                    "SELECT reminder_id FROM reminders WHERE goal_id IN ({ph})",
+                                    unexpanded_goals,
+                                )
+                                for batch in _chunked(unexpanded_goals):
+                                    ph = ",".join("?" for _ in batch)
+                                    async with conn.execute(
+                                        f"""
+                                        SELECT event_id, retention_class, speaker_person_id,
+                                               visibility_scope, event_timestamp
+                                        FROM short_term_events
+                                        WHERE goal_id IN ({ph})
+                                          AND is_efference_copy = 1
+                                          AND tombstoned_at IS NULL
+                                        """,
+                                        batch,
+                                    ) as cur:
+                                        for eid, ret_cls, spk, vscope, ev_ts in (
+                                            await cur.fetchall()
+                                        ):
+                                            if str(ret_cls or "derived") == "approved_ltm":
+                                                continue
+                                            eid_s = str(eid)
+                                            wipe_stm_ids.add(eid_s)
+                                            expired_stm_meta.setdefault(
+                                                eid_s,
+                                                (
+                                                    str(spk) if spk is not None else None,
+                                                    str(vscope),
+                                                    str(ev_ts),
+                                                ),
+                                            )
+                                            cascade_wiped_nodes.add(eid_s)
+
+                            # Expand FK children of newly wiped cascade STM events
+                            unexpanded_stm = (
+                                wipe_stm_ids & cascade_wiped_nodes
+                            ) - cascade_fk_stm_expanded
+                            if unexpanded_stm:
+                                cascade_fk_stm_expanded |= unexpanded_stm
+                                step_watches |= await self._select_ids(
+                                    conn,
+                                    "SELECT watch_id FROM watch_items "
+                                    "WHERE source_event_id IN ({ph})",
+                                    unexpanded_stm,
+                                )
+                                step_reminders |= await self._select_ids(
+                                    conn,
+                                    "SELECT reminder_id FROM reminders "
+                                    "WHERE source_event_id IN ({ph})",
+                                    unexpanded_stm,
+                                )
+
+                            # Non-protected actions
+                            cand_action_ids |= step_actions
+                            action_to_check = step_actions - cascade_wiped_nodes
+                            if action_to_check:
+                                for batch in _chunked(action_to_check):
+                                    ph = ",".join("?" for _ in batch)
+                                    async with conn.execute(
+                                        f"""
+                                        SELECT a.action_id, g.owner_person_id
+                                        FROM action_records a
+                                        LEFT JOIN goals g ON g.goal_id = a.goal_id
+                                        WHERE a.action_id IN ({ph}) AND a.tombstoned_at IS NULL
+                                        """,
+                                        batch,
+                                    ) as cur:
+                                        for aid, goal_owner_id in await cur.fetchall():
+                                            if not _is_protected_owner(goal_owner_id):
+                                                aid_s = str(aid)
+                                                wipe_action_ids.add(aid_s)
+                                                cascade_wiped_nodes.add(aid_s)
+
+                            unexpanded_actions = (
+                                wipe_action_ids & cascade_wiped_nodes
+                            ) - cascade_fk_actions_expanded
+                            if unexpanded_actions:
+                                cascade_fk_actions_expanded |= unexpanded_actions
+                                step_confs |= await self._select_ids(
+                                    conn,
+                                    "SELECT confirmation_id FROM pending_confirmations "
+                                    "WHERE action_id IN ({ph})",
+                                    unexpanded_actions,
+                                )
+
+                            # Non-protected confirmations
+                            cand_conf_ids |= step_confs
+                            conf_to_check = step_confs - wipe_conf_ids
+                            if conf_to_check:
+                                for batch in _chunked(conf_to_check):
+                                    ph = ",".join("?" for _ in batch)
+                                    async with conn.execute(
+                                        f"""
+                                        SELECT c.confirmation_id, g.owner_person_id
+                                        FROM pending_confirmations c
+                                        LEFT JOIN goals g ON g.goal_id = c.goal_id
+                                        WHERE c.confirmation_id IN ({ph})
+                                        """,
+                                        batch,
+                                    ) as cur:
+                                        for cid, goal_owner_id in await cur.fetchall():
+                                            if not _is_protected_owner(goal_owner_id):
+                                                wipe_conf_ids.add(str(cid))
+
+                            # Non-protected watch_items
+                            cand_watch_ids |= step_watches
+                            watch_to_check = step_watches - cascade_wiped_nodes
+                            if watch_to_check:
+                                for batch in _chunked(watch_to_check):
+                                    ph = ",".join("?" for _ in batch)
+                                    async with conn.execute(
+                                        f"""
+                                        SELECT w.watch_id, w.owner_person_id, g.owner_person_id
+                                        FROM watch_items w
+                                        LEFT JOIN goals g ON g.goal_id = w.source_goal_id
+                                        WHERE w.watch_id IN ({ph}) AND w.tombstoned_at IS NULL
+                                        """,
+                                        batch,
+                                    ) as cur:
+                                        for wid, owner_id, goal_owner_id in await cur.fetchall():
+                                            if not _is_protected_owner(
+                                                owner_id
+                                            ) and not _is_protected_owner(goal_owner_id):
+                                                wid_s = str(wid)
+                                                wipe_watch_ids.add(wid_s)
+                                                cascade_wiped_nodes.add(wid_s)
+
+                            # Non-protected reminders
+                            cand_reminder_ids |= step_reminders
+                            rem_to_check = step_reminders - cascade_wiped_nodes
+                            if rem_to_check:
+                                for batch in _chunked(rem_to_check):
+                                    ph = ",".join("?" for _ in batch)
+                                    async with conn.execute(
+                                        f"""
+                                        SELECT r.reminder_id, r.owner_person_id, g.owner_person_id
+                                        FROM reminders r
+                                        LEFT JOIN goals g ON g.goal_id = r.goal_id
+                                        WHERE r.reminder_id IN ({ph}) AND r.tombstoned_at IS NULL
+                                        """,
+                                        batch,
+                                    ) as cur:
+                                        for rid, owner_id, goal_owner_id in await cur.fetchall():
+                                            if not _is_protected_owner(
+                                                owner_id
+                                            ) and not _is_protected_owner(goal_owner_id):
+                                                rid_s = str(rid)
+                                                wipe_reminder_ids.add(rid_s)
+                                                cascade_wiped_nodes.add(rid_s)
+
+                    # M2-P2 (C10.3): Untrusted/guest/expired-anchor action & confirmation sweep,
+                    # plus unconditional cleanup of expired pending_confirmations (expires_at <= now).
+                    untrusted_expiring_roots: set[str] = set()
+                    for r in expired_stm_rows:
+                        eid = str(r[0])
+                        spk = str(r[1]) if r[1] is not None else None
+                        is_eff_row = bool(r[4]) or spk == "self"
+                        prov = str(r[7])
+                        ctx_tainted = bool(r[8])
+                        if (
+                            prov == "external_untrusted"
+                            or ctx_tainted
+                            or (not is_eff_row and _tier_for(spk) in _UNTRUSTED_OR_GUEST_TIERS)
+                            or (
+                                spk not in (None, "self")
+                                and _tier_for(spk) in _UNTRUSTED_OR_GUEST_TIERS
+                            )
+                        ):
+                            untrusted_expiring_roots.add(eid)
+                    extra_wiped_stm = wipe_stm_ids - expired_set
+                    if extra_wiped_stm:
+                        untrusted_expiring_roots |= await self._select_ids(
+                            conn,
+                            "SELECT event_id FROM short_term_events "
+                            "WHERE event_id IN ({ph}) AND tombstoned_at IS NULL "
+                            "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
+                            extra_wiped_stm,
+                        )
+                    for aid, auth_pid in expired_anchor_authors.items():
+                        if auth_pid is None or _tier_for(auth_pid) in _UNTRUSTED_OR_GUEST_TIERS:
+                            untrusted_expiring_roots.add(aid)
+                    if wipe_belief_ids:
+                        untrusted_expiring_roots |= await self._select_ids(
+                            conn,
+                            "SELECT assertion_id FROM belief_assertions "
+                            "WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL "
+                            "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
+                            wipe_belief_ids,
+                        )
+                    if wipe_episode_ids:
+                        untrusted_expiring_roots |= await self._select_ids(
+                            conn,
+                            "SELECT episode_summary_id FROM ltm_episodes "
+                            "WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL "
+                            "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
+                            wipe_episode_ids,
+                        )
+
+                    untrusted_cand_actions: set[str] = set()
+                    untrusted_cand_confs: set[str] = set()
+                    if untrusted_expiring_roots:
+                        untrusted_desc = await self._store.collect_descendants(
+                            list(untrusted_expiring_roots)
+                        )
+                        untrusted_cand_actions = set(untrusted_desc.get("action_record", set()))
+                        untrusted_cand_confs = set(
+                            untrusted_desc.get("pending_confirmation", set())
+                        )
+                        cand_trace_ids |= untrusted_desc.get("cognitive_trace", set())
+
+                    redact_action_ids: set[str] = set()
+                    eval_action_ids = (
+                        cand_action_ids | direct_expired_anchor_actions | untrusted_cand_actions
+                    ) - wipe_action_ids
+                    if eval_action_ids:
+                        for batch in _chunked(eval_action_ids):
+                            ph = ",".join("?" for _ in batch)
+                            async with conn.execute(
+                                f"""
+                                SELECT a.action_id, a.state, a.consumed_grant_id,
+                                       a.redacted_reason, g.owner_person_id
+                                FROM action_records a
+                                LEFT JOIN goals g ON g.goal_id = a.goal_id
+                                WHERE a.action_id IN ({ph}) AND a.tombstoned_at IS NULL
+                                """,
+                                batch,
+                            ) as cur:
+                                for aid, state, consumed_gid, red_reason, goal_owner_id in (
+                                    await cur.fetchall()
+                                ):
+                                    aid_s = str(aid)
+                                    if not _is_protected_owner(goal_owner_id):
+                                        wipe_action_ids.add(aid_s)
+                                    elif aid_s in untrusted_cand_actions:
+                                        if str(state) in _UNEXECUTED_ACTION_STATES:
+                                            wipe_action_ids.add(aid_s)
+                                        elif consumed_gid is None and red_reason is None:
+                                            redact_action_ids.add(aid_s)
+
+                    if wipe_action_ids:
+                        wipe_conf_ids |= await self._select_ids(
+                            conn,
+                            "SELECT confirmation_id FROM pending_confirmations "
+                            "WHERE action_id IN ({ph})",
+                            wipe_action_ids,
+                        )
+                    unconditional_conf_cands = (
+                        direct_expired_confs | untrusted_cand_confs | direct_expired_anchor_confs
+                    ) - wipe_conf_ids
+                    if unconditional_conf_cands:
+                        wipe_conf_ids |= await self._select_ids(
+                            conn,
+                            "SELECT confirmation_id FROM pending_confirmations "
+                            "WHERE confirmation_id IN ({ph})",
+                            unconditional_conf_cands,
+                        )
+                    remaining_conf_cands = cand_conf_ids - wipe_conf_ids
+                    if remaining_conf_cands:
+                        for batch in _chunked(remaining_conf_cands):
+                            ph = ",".join("?" for _ in batch)
+                            async with conn.execute(
+                                f"""
+                                SELECT c.confirmation_id, g.owner_person_id
+                                FROM pending_confirmations c
+                                LEFT JOIN goals g ON g.goal_id = c.goal_id
+                                WHERE c.confirmation_id IN ({ph})
+                                """,
+                                batch,
+                            ) as cur:
+                                for cid, goal_owner_id in await cur.fetchall():
+                                    if not _is_protected_owner(goal_owner_id):
+                                        wipe_conf_ids.add(str(cid))
+
+                    # Prune any anchors/edges that pointed to LTM/commitment children later wiped
+                    # by the LTM expiry cascade, and refresh wipe_nodes for trace evaluation.
+                    wiped_non_trace = (
+                        wipe_stm_ids
+                        | wipe_goal_ids
+                        | wipe_action_ids
+                        | wipe_watch_ids
+                        | wipe_reminder_ids
+                        | wipe_belief_ids
+                        | wipe_episode_ids
+                    )
+                    if anchors_needed:
+                        pruned_anchors: dict[str, list[tuple[str, str, datetime | None]]] = {}
+                        for src_id, children in anchors_needed.items():
+                            kept = [entry for entry in children if entry[0] not in wiped_non_trace]
+                            if kept:
+                                pruned_anchors[src_id] = kept
+                        anchors_needed = pruned_anchors
+                    if direct_surviving_edges:
+                        direct_surviving_edges = [
+                            edge
+                            for edge in direct_surviving_edges
+                            if edge[0] not in wiped_non_trace and edge[2] not in wiped_non_trace
+                        ]
+                    wipe_nodes = wiped_non_trace | expired_anchor_set
 
                     # HIGH-3: Anchor surviving protected commitments (reminders, watch_items, goals)
                     # before wiping expiring raw STM rows and clear reminders/watch_items.source_event_id
@@ -1747,8 +2426,9 @@ class PrivacyManager:
                                     (json.dumps(lbl_data, default=str), wid),
                                 )
 
-                    # Collect cognitive_traces referencing wiped STM rows (or derived solely from wiped)
-                    wipe_trace_ids: set[str] = set()
+                    # Collect cognitive_traces referencing wiped STM/LTM/watch/goal/anchor rows
+                    # (prompt exposure NEVER cascades back to goals/reminders/events!)
+                    wipe_trace_ids: set[str] = set(direct_expired_anchor_traces)
                     if wipe_stm_ids:
                         wipe_trace_ids |= await self._select_ids(
                             conn,
@@ -1756,11 +2436,20 @@ class PrivacyManager:
                             "WHERE tombstoned_at IS NULL AND event_id IN ({ph})",
                             wipe_stm_ids,
                         )
+                    wiped_context_ids = (
+                        wipe_stm_ids
+                        | wipe_goal_ids
+                        | wipe_belief_ids
+                        | wipe_episode_ids
+                        | wipe_watch_ids
+                        | expired_anchor_set
+                    )
+                    if wiped_context_ids:
                         wipe_trace_ids |= await self._select_ids(
                             conn,
                             "SELECT trace_row_id FROM trace_context_events "
                             "WHERE context_event_id IN ({ph})",
-                            wipe_stm_ids,
+                            wiped_context_ids,
                         )
                     if cand_trace_ids:
                         tr_parents: dict[str, set[str]] = {}
@@ -1778,7 +2467,7 @@ class PrivacyManager:
                                     tr_parents.setdefault(str(cid), set()).add(str(pid))
                         for tid in cand_trace_ids:
                             parents = tr_parents.get(tid, set())
-                            if parents and parents.issubset(wipe_nodes):
+                            if parents & wipe_nodes:
                                 wipe_trace_ids.add(tid)
 
                     all_wiped = (
@@ -1792,7 +2481,12 @@ class PrivacyManager:
                         | wipe_episode_ids
                         | wipe_trace_ids
                     )
-                    newly_fenced = all_wiped - self._purge_fence
+                    # Surviving source_anchors written for retained approved_ltm or protected
+                    # commitments remain valid lineage roots for post-Day-90 re-consolidation and
+                    # explicit forgetting; their raw STM rows are tombstoned in SQLite and evicted
+                    # from RAM, while _purge_fence blocks truly erased IDs and GC'd orphan anchors.
+                    surviving_anchor_ids = set(anchors_needed.keys())
+                    newly_fenced = (all_wiped - surviving_anchor_ids) - self._purge_fence
                     self._purge_fence.update(newly_fenced)
                     added_to_fence |= newly_fenced
 
@@ -1850,12 +2544,47 @@ class PrivacyManager:
                         UPDATE action_records
                         SET arguments_json = '{{}}', target_resource = NULL, receipt_summary = NULL,
                             reconciliation_hint = NULL, consumed_grant_id = NULL,
+                            state = CASE
+                                WHEN state IN ('proposed', 'authorized') THEN 'cancelled'
+                                ELSE state
+                            END,
                             tombstoned_at = ?, updated_at = ?
                         WHERE action_id IN ({ph}) AND tombstoned_at IS NULL
                         """,
                         wipe_action_ids,
                         [now_iso, now_iso],
                     )
+                    if redact_action_ids:
+                        actions_redacted_stubs = await self._wipe(
+                            conn,
+                            """
+                            UPDATE action_records
+                            SET arguments_json = '{{}}', target_resource = NULL,
+                                receipt_summary = NULL, reconciliation_hint = NULL,
+                                redacted_reason = 'retention_expired_untrusted_args',
+                                updated_at = ?
+                            WHERE action_id IN ({ph})
+                              AND tombstoned_at IS NULL
+                              AND redacted_reason IS NULL
+                            """,
+                            redact_action_ids,
+                            [now_iso],
+                        )
+                        if expired_anchor_set:
+                            half_chunk = _SQL_CHUNK_SIZE // 2
+                            for p_batch in _chunked(expired_anchor_set, size=half_chunk):
+                                ph_p = ",".join("?" for _ in p_batch)
+                                for c_batch in _chunked(redact_action_ids, size=half_chunk):
+                                    ph_c = ",".join("?" for _ in c_batch)
+                                    async with conn.execute(
+                                        f"""
+                                        DELETE FROM derivation_edges
+                                        WHERE parent_id IN ({ph_p})
+                                          AND child_id IN ({ph_c})
+                                        """,
+                                        [*p_batch, *c_batch],
+                                    ) as cur_re:
+                                        edges_deleted += cur_re.rowcount
                     confs_del = await self._wipe(
                         conn,
                         "DELETE FROM pending_confirmations WHERE confirmation_id IN ({ph})",
@@ -1888,6 +2617,9 @@ class PrivacyManager:
                         """
                         UPDATE belief_assertions
                         SET subject_key = '', predicate = '', object_value = '',
+                            visibility_scope = 'private:__none__',
+                            visibility_constraints_json = '["private:__none__"]',
+                            superseded_by_id = NULL,
                             assertion_status = 'retracted',
                             invalidated_at = ?, tombstoned_at = ?
                         WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL
@@ -1895,15 +2627,44 @@ class PrivacyManager:
                         wipe_belief_ids,
                         [now_iso, now_iso],
                     )
+                    if wipe_belief_ids:
+                        await self._wipe(
+                            conn,
+                            "UPDATE belief_assertions SET superseded_by_id = NULL "
+                            "WHERE superseded_by_id IN ({ph})",
+                            wipe_belief_ids,
+                            [],
+                        )
+                    belief_vecs_deleted = await self._wipe(
+                        conn,
+                        "DELETE FROM belief_assertions_vec WHERE assertion_id IN ({ph})",
+                        wipe_belief_ids,
+                        [],
+                    )
                     episodes_purged = await self._wipe(
                         conn,
                         """
                         UPDATE ltm_episodes
-                        SET summary_text = '', participant_ids_json = '[]', tombstoned_at = ?
+                        SET stream_id = '', summary_text = '', participant_ids_json = '[]',
+                            visibility_scope = 'private:__none__',
+                            visibility_constraints_json = '["private:__none__"]',
+                            tombstoned_at = ?
                         WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL
                         """,
                         wipe_episode_ids,
                         [now_iso],
+                    )
+                    ltm_fts_deleted = await self._wipe(
+                        conn,
+                        "DELETE FROM ltm_episodes_fts WHERE episode_summary_id IN ({ph})",
+                        wipe_episode_ids,
+                        [],
+                    )
+                    episode_vecs_deleted = await self._wipe(
+                        conn,
+                        "DELETE FROM ltm_episodes_vec WHERE episode_summary_id IN ({ph})",
+                        wipe_episode_ids,
+                        [],
                     )
                     if wipe_trace_ids:
                         traces_purged += await self._wipe(
@@ -1922,11 +2683,11 @@ class PrivacyManager:
                             wipe_trace_ids,
                             [],
                         )
-                    if wipe_stm_ids:
+                    if wiped_context_ids:
                         await self._wipe(
                             conn,
                             "DELETE FROM trace_context_events WHERE context_event_id IN ({ph})",
-                            wipe_stm_ids,
+                            wiped_context_ids,
                             [],
                         )
                     # Delete obsolete edges while preserving `parent_kind = 'source_anchor'` edges
@@ -1947,17 +2708,31 @@ class PrivacyManager:
                         )
 
                     # GC any source_anchors left without live descendants (e.g., Day 366 LTM expiry)
-                    gc_anchors, gc_edges = await self._store._gc_orphan_source_anchors_in_tx(conn)
+                    gc_removed_anchors.clear()
+                    gc_anchors, gc_edges = await self._store._gc_orphan_source_anchors_in_tx(
+                        conn, removed_ids_out=gc_removed_anchors
+                    )
                     anchors_removed += gc_anchors
                     edges_deleted += gc_edges
+                    if gc_removed_anchors:
+                        surviving_anchor_ids -= gc_removed_anchors
+                        newly_gc_fenced = gc_removed_anchors - self._purge_fence
+                        self._purge_fence.update(newly_gc_fenced)
+                        added_to_fence |= newly_gc_fenced
         except BaseException:
             self._purge_fence.difference_update(added_to_fence)
             raise
 
         # Evict ONLY the actually-wiped IDs from RAM after commit succeeds.
         evictor = self._on_retention_ram_evict or self._on_ram_evict
-        if evictor is not None and all_wiped:
-            evictor(all_wiped)
+        evict_ids = all_wiped | gc_removed_anchors
+        if evictor is not None and evict_ids:
+            prev_suppress = self._retention_anchor_fence_suppress
+            self._retention_anchor_fence_suppress = surviving_anchor_ids - self._purge_fence
+            try:
+                evictor(evict_ids)
+            finally:
+                self._retention_anchor_fence_suppress = prev_suppress
 
         wal_truncated = await self._store.checkpoint_wal_truncate()
 
@@ -1974,8 +2749,11 @@ class PrivacyManager:
             traces_purged=traces_purged,
             reminders_purged=reminders_purged,
             wal_truncated=wal_truncated,
-            actions_redacted_stubs=0,
+            actions_redacted_stubs=actions_redacted_stubs,
             anchors_removed=anchors_removed,
             edges_deleted=edges_deleted,
             incomplete_checkpoint=not wal_truncated,
+            ltm_fts_deleted=ltm_fts_deleted,
+            episode_vecs_deleted=episode_vecs_deleted,
+            belief_vecs_deleted=belief_vecs_deleted,
         )

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -250,6 +251,7 @@ class MCPRegistry:
         context_tainted: bool,
         allowed_scopes: tuple[str, ...] | None = None,
         source_event_id: str | None = None,
+        extra_source_ids: Sequence[str] = (),
         ephemeral: bool = False,
         effective_label: InformationLabel | None = None,
         expected_audience_revision: int | None = None,
@@ -276,11 +278,15 @@ class MCPRegistry:
 
         call_source_ids: tuple[str, ...] = (source_event_id,) if source_event_id is not None else ()
         label_source_ids = effective_label.source_ids if effective_label is not None else ()
+        norm_extra_source_ids: tuple[str, ...] = tuple(
+            dict.fromkeys(str(sid) for sid in extra_source_ids if sid)
+        )
         fence_source_ids: tuple[str, ...] = tuple(
             dict.fromkeys(
                 [
                     *call_source_ids,
                     *label_source_ids,
+                    *norm_extra_source_ids,
                     *self._goals.source_events_for_goal(goal.goal_id),
                 ]
             )
@@ -492,6 +498,43 @@ class MCPRegistry:
                 source_event_ids=call_source_ids,
             )
 
+        # M2-P2 (C10.4): Record accurate classified derivation_edges from contributing
+        # label/worker sources onto un-granted actions and pending confirmations so Decision 1
+        # untrusted retention sweeps erase unexecuted proposals & GC expired anchors cleanly
+        # while preserving executed pre-approved grant actions.
+        edge_sources: tuple[str, ...] = (
+            tuple(
+                dict.fromkeys(
+                    sid
+                    for sid in (*label_source_ids, *norm_extra_source_ids)
+                    if sid and sid != source_event_id and sid != str(fresh_goal.goal_id)
+                )
+            )
+            if not is_eph
+            else ()
+        )
+        edge_node_kinds: dict[str, str] | None = None
+        action_edges_linked = False
+
+        async def _link_edge_sources(child_id: str, child_kind: str) -> None:
+            nonlocal edge_node_kinds
+            if is_eph or not edge_sources:
+                return
+            if edge_node_kinds is None:
+                edge_node_kinds = await self._store.classify_node_kinds(edge_sources)
+            for pid in edge_sources:
+                await self._store.add_derivation_edge(
+                    parent_id=pid,
+                    parent_kind=edge_node_kinds.get(pid, "short_term_event"),
+                    child_id=child_id,
+                    child_kind=child_kind,
+                    now=ts,
+                )
+
+        if not is_eph and eval_res.matched_grant_id is None and edge_sources:
+            await _link_edge_sources(str(action.action_id), "action_record")
+            action_edges_linked = True
+
         if eval_res.decision == PolicyDecision.DENY:
             denied = await self._actions.transition(
                 action, ActionState.DENIED, receipt_summary=eval_res.reason, now=ts
@@ -542,6 +585,7 @@ class MCPRegistry:
                     reason="goal_cancelled_or_fenced",
                     source_event_ids=call_source_ids,
                 )
+            await _link_edge_sources(str(conf.confirmation_id), "pending_confirmation")
             return ToolExecutionOutcome(
                 action=action,
                 decision=PolicyDecision.CONFIRM_REQUIRED,
@@ -554,6 +598,9 @@ class MCPRegistry:
         check_ts = now or utc_now()
         sit_now = self._world_state.get_situation(fresh_goal.stream_id)
         if is_write and sit_now.capture_policy == CapturePolicy.NO_STORE:
+            if not action_edges_linked:
+                await _link_edge_sources(str(action.action_id), "action_record")
+                action_edges_linked = True
             denied = await self._actions.transition(
                 action,
                 ActionState.DENIED,
@@ -576,6 +623,9 @@ class MCPRegistry:
             now=check_ts,
         )
         if step5_block_reason is not None:
+            if not action_edges_linked:
+                await _link_edge_sources(str(action.action_id), "action_record")
+                action_edges_linked = True
             denied = await self._actions.transition(
                 action,
                 ActionState.DENIED,
@@ -604,6 +654,9 @@ class MCPRegistry:
                 now=ts,
             )
             if re_eval.decision != PolicyDecision.ALLOW:
+                if not action_edges_linked:
+                    await _link_edge_sources(str(action.action_id), "action_record")
+                    action_edges_linked = True
                 denied = await self._actions.transition(
                     action, ActionState.DENIED, receipt_summary=re_eval.reason, now=ts
                 )
@@ -682,6 +735,12 @@ class MCPRegistry:
                         now=ts,
                     )
                     if self._goals.get_confirmation(conf.confirmation_id) is not None:
+                        if not action_edges_linked:
+                            await _link_edge_sources(str(action.action_id), "action_record")
+                            action_edges_linked = True
+                        await _link_edge_sources(
+                            str(conf.confirmation_id), "pending_confirmation"
+                        )
                         return ToolExecutionOutcome(
                             action=action,
                             decision=PolicyDecision.CONFIRM_REQUIRED,
@@ -690,6 +749,9 @@ class MCPRegistry:
                             source_event_ids=call_source_ids,
                         )
 
+            if not action_edges_linked:
+                await _link_edge_sources(str(action.action_id), "action_record")
+                action_edges_linked = True
             cancelled = await self._actions.transition(
                 action, ActionState.CANCELLED, receipt_summary=claim_reason, now=ts
             )

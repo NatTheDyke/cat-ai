@@ -848,6 +848,8 @@ erDiagram
         text provenance
         text visibility_scope
         text visibility_constraints_json
+        text capture_policy
+        integer context_tainted
         text retention_class
         text content_expires_at
         real confidence
@@ -866,9 +868,11 @@ erDiagram
         text stream_id
         text visibility_scope
         text visibility_constraints_json
+        text capture_policy
         text participant_ids_json
         text summary_text
         text provenance
+        integer context_tainted
         text retention_class
         text content_expires_at
         real importance_score
@@ -1023,6 +1027,8 @@ erDiagram
     }
 ```
 
+**Virtual Index Tables (`SCHEMA_VERSION = 3`):** Alongside `short_term_events_fts`, Phase 2 maintains three transactional virtual tables inside the same SQLite WAL database: `ltm_episodes_fts` (`FTS5`, `tokenize='porter unicode61'`, `secure-delete=1`), `ltm_episodes_vec` (`vec0`, `episode_summary_id TEXT PRIMARY KEY`, `embedding float[384] distance_metric=cosine`), and `belief_assertions_vec` (`vec0`, `assertion_id TEXT PRIMARY KEY`, `embedding float[384] distance_metric=cosine`). All three update atomically with their parent rows and delete atomically inside `PrivacyManager.purge_events` and `sweep_expired_retention`.
+
 ### 7.3 Separated Lineage, Retention Lifecycle & Explicit Erasure (`PrivacyManager`)
 
 1. **Pre-Capture Enforcement & Ephemeral Forget Commands:** `CapturePolicy.NO_STORE` streams never write to SQLite (not even `COGNITIVE_TRACES` or safety stubs). Incoming `FORGET_REQUEST` utterances stay strictly in RAM until intent/capture checks pass (never persisting raw forget-command text or candidate secrets on matched, unmatched, low-confidence, or denied branches) and are RAM-evicted on every branch; legacy persisted copies are purged defensively.
@@ -1128,6 +1134,7 @@ stateDiagram-v2
 - **Isolated Async Workers (`id_slot=2` via `InferenceQueue`):**
   - `research`: Readability-stripped fetch (`<=2k` tokens/page, `<=12k` token **ingestion budget** trimmed to the active profile's admitted slot budget, e.g., `<=10k` prompt tokens in Profile A), output forced to `provenance = "external_untrusted"` and `context_tainted = True`.
   - `coding`: Isolated `dev_tools` MCPs, returns `verbatim_block` preserved untouched.
+  - `InternalEvent(cause="worker_completed", goal_id, goal_version)` payload carries `job_id`, `worker`, `status`, `provenance`, `context_tainted`, `summary`, `structured_data`, `verbatim_block`, `latency_ms`, `error`, serialized `InformationLabel` (`label`), `audience_revision`, `owner_person_id`, and `trace_id`.
 - **Deterministic `OutputCoordinator` & Reminder Delivery Lifecycle (Zero LLM Calls):**
   - Binds active streams to `ContextBundle.audience_revision` and rechecks audience/policy/fences at output admission and chunk boundaries; aborts immediately on invalidation.
   - Separates playback state (`SpeechStop`) from reminder commitment/delivery state (`pending -> due -> delivered | failed | outcome_unknown`, `delivery_id`): `SpeechStop` defers stopped playback or routes to an eligible authorized text/private channel, marking `delivered` only after adapter acknowledgement, and recovers `due` reminders across restarts with full fence & visibility revalidation.

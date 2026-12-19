@@ -84,6 +84,7 @@ profiles:
         enable_thinking: true
         thinking_budget: 384
         max_tokens: 1024
+        max_input_tokens: 6000
         temperature: 0.2
         timeout_sec: 60.0
 
@@ -120,3 +121,18 @@ profiles:
         max_tokens: 1536
         temperature: 0.3
         timeout_sec: 60.0
+
+embeddings:
+  model_name: "BAAI/bge-small-en-v1.5"
+  dimensions: 384
+  provider: "fastembed"
+  cache_dir: null
+  threads: 2
+
+consolidation:
+  enabled: true
+  idle_timeout_sec: 30.0
+  min_batch_size: 5
+  max_batch_size: 10
+  poll_interval_sec: 5.0
+  max_retries_per_batch: 3

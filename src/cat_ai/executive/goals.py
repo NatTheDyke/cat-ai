@@ -13,7 +13,7 @@ Versioned CAS GoalManager & Persisted PendingConfirmation Registry
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -21,7 +21,14 @@ from uuid import UUID
 from cat_ai.bus.event_bus import EventBus
 from cat_ai.executive.actions import ActionLedger
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
-from cat_ai.schemas.common import ActionState, InformationLabel, PermissionTier, utc_now
+from cat_ai.schemas.common import (
+    ActionState,
+    CapturePolicy,
+    InformationLabel,
+    PermissionTier,
+    to_utc_iso,
+    utc_now,
+)
 from cat_ai.schemas.executive import (
     ActionRecord,
     DirectToolCallSpec,
@@ -30,7 +37,11 @@ from cat_ai.schemas.executive import (
     PreApprovedAction,
 )
 from cat_ai.schemas.perception import InternalEvent
-from cat_ai.security.context_assembler import FAIL_CLOSED_SCOPE
+from cat_ai.security.context_assembler import (
+    FAIL_CLOSED_SCOPE,
+    combine_labels,
+    label_permits_persistence,
+)
 from cat_ai.security.policy import (
     SecurityPolicyEngine,
     canonicalize_tool_arguments,
@@ -40,6 +51,27 @@ from cat_ai.security.policy import (
 ACTIVE_GOAL_STATUSES: tuple[str, ...] = ("active", "awaiting_worker", "awaiting_confirmation")
 ACTIVE_STATUSES: tuple[str, ...] = ACTIVE_GOAL_STATUSES
 TERMINAL_GOAL_STATUSES: frozenset[str] = frozenset({"completed", "cancelled", "superseded"})
+
+
+def _strictest_goal_visibility_scope(
+    fallback_scope: str,
+    constraints: Sequence[str],
+) -> str:
+    """Select the narrowest single scope string consistent with `constraints` for SQLite `goals`."""
+    clean = [s for s in constraints if s]
+    if not clean or FAIL_CLOSED_SCOPE in clean:
+        return FAIL_CLOSED_SCOPE
+    private_scopes = [s for s in clean if s.startswith("private:")]
+    if private_scopes:
+        if fallback_scope in private_scopes:
+            return fallback_scope
+        return private_scopes[0]
+    if fallback_scope in clean:
+        return fallback_scope
+    stream_scopes = [s for s in clean if s.startswith("stream:")]
+    if stream_scopes:
+        return stream_scopes[0]
+    return clean[0]
 
 
 def _goal_permitted_for_scopes(goal: GoalRecord, allowed_set: set[str]) -> bool:
@@ -83,9 +115,13 @@ class GoalManager:
         self._conf_source_events: dict[UUID, str] = {}
         self._goal_audience_revisions: dict[UUID, int] = {}
         self._goal_labels: dict[UUID, InformationLabel] = {}
+        self._goal_active_worker_job_ids: dict[UUID, tuple[UUID, ...]] = {}
 
     def _restore_ram_goal_metadata(self, db_goal: GoalRecord) -> GoalRecord:
-        """Preserve RAM-bound `audience_revision` and `label` across SQLite reloads."""
+        """
+        Preserve RAM-bound `audience_revision`, `label`, and `active_worker_job_ids`
+        across SQLite reloads (Contract C9.5 / H1).
+        """
         updates: dict[str, object] = {}
         if db_goal.audience_revision is None:
             rev = self._goal_audience_revisions.get(db_goal.goal_id)
@@ -95,7 +131,72 @@ class GoalManager:
             lbl = self._goal_labels.get(db_goal.goal_id)
             if lbl is not None:
                 updates["label"] = lbl
+        if not db_goal.active_worker_job_ids and db_goal.status not in TERMINAL_GOAL_STATUSES:
+            jids = self._goal_active_worker_job_ids.get(db_goal.goal_id)
+            if jids:
+                updates["active_worker_job_ids"] = jids
         return db_goal.model_copy(update=updates) if updates else db_goal
+
+    async def add_active_worker_jobs(
+        self,
+        goal_id: UUID,
+        job_ids: Sequence[UUID],
+        *,
+        expected_version: int | None = None,
+    ) -> GoalRecord | None:
+        """Attach active Slot 2 worker job IDs to a live goal in RAM (preserved across reloads)."""
+        clean_jids = tuple(dict.fromkeys(job_ids))
+        if not clean_jids:
+            return self._goals.get(goal_id)
+        async with self._state_lock:
+            cur_g = self._goals.get(goal_id)
+            if (
+                cur_g is None
+                or cur_g.status not in ACTIVE_GOAL_STATUSES
+                or (expected_version is not None and cur_g.goal_version != expected_version)
+            ):
+                return None
+            merged_jids = tuple(
+                dict.fromkeys(
+                    [
+                        *self._goal_active_worker_job_ids.get(goal_id, ()),
+                        *cur_g.active_worker_job_ids,
+                        *clean_jids,
+                    ]
+                )
+            )
+            self._goal_active_worker_job_ids[goal_id] = merged_jids
+            updated = cur_g.model_copy(update={"active_worker_job_ids": merged_jids})
+            self._goals[goal_id] = updated
+            return updated
+
+    async def remove_active_worker_job(
+        self,
+        goal_id: UUID,
+        job_id: UUID,
+    ) -> GoalRecord | None:
+        """Remove one completed/cancelled Slot 2 worker job ID from a goal's active tracking."""
+        async with self._state_lock:
+            existing = self._goal_active_worker_job_ids.get(goal_id, ())
+            cur_g = self._goals.get(goal_id)
+            combined = tuple(
+                dict.fromkeys(
+                    [
+                        *existing,
+                        *(cur_g.active_worker_job_ids if cur_g is not None else ()),
+                    ]
+                )
+            )
+            rem_jids = tuple(jid for jid in combined if jid != job_id)
+            if rem_jids and cur_g is not None and cur_g.status not in TERMINAL_GOAL_STATUSES:
+                self._goal_active_worker_job_ids[goal_id] = rem_jids
+            else:
+                self._goal_active_worker_job_ids.pop(goal_id, None)
+            if cur_g is not None:
+                updated = cur_g.model_copy(update={"active_worker_job_ids": rem_jids})
+                self._goals[goal_id] = updated
+                return updated
+            return None
 
     def is_ephemeral(self, goal_id: UUID) -> bool:
         return goal_id in self._ephemeral_goal_ids
@@ -141,9 +242,10 @@ class GoalManager:
             is_eph = ephemeral or goal_id in self._ephemeral_goal_ids
         if is_eph:
             return
+        node_kinds = await self._store.classify_node_kinds([source_event_id])
         await self._store.add_derivation_edge(
             parent_id=source_event_id,
-            parent_kind="short_term_event",
+            parent_kind=node_kinds.get(source_event_id, "short_term_event"),
             child_id=str(goal_id),
             child_kind="goal",
             now=now or utc_now(),
@@ -193,6 +295,7 @@ class GoalManager:
             self._conf_source_events.clear()
             self._goal_audience_revisions.clear()
             self._goal_labels.clear()
+            self._goal_active_worker_job_ids.clear()
             for g in active_goals:
                 self._goals[g.goal_id] = g
                 if g.goal_id in goal_sources:
@@ -221,6 +324,7 @@ class GoalManager:
                 self._goal_source_events.pop(goal_id, None)
                 self._goal_audience_revisions.pop(goal_id, None)
                 self._goal_labels.pop(goal_id, None)
+                self._goal_active_worker_job_ids.pop(goal_id, None)
             return None
 
         db_goal = await self._store.get_goal(goal_id)
@@ -232,6 +336,7 @@ class GoalManager:
                 self._goal_source_events.pop(goal_id, None)
                 self._goal_audience_revisions.pop(goal_id, None)
                 self._goal_labels.pop(goal_id, None)
+                self._goal_active_worker_job_ids.pop(goal_id, None)
                 return None
             db_goal = self._restore_ram_goal_metadata(db_goal)
             if db_goal.status in TERMINAL_GOAL_STATUSES:
@@ -239,6 +344,7 @@ class GoalManager:
                 self._ephemeral_goal_ids.discard(goal_id)
                 self._goal_audience_revisions.pop(goal_id, None)
                 self._goal_labels.pop(goal_id, None)
+                self._goal_active_worker_job_ids.pop(goal_id, None)
                 return db_goal
             self._goals[goal_id] = db_goal
             return db_goal
@@ -269,11 +375,30 @@ class GoalManager:
             )
             for g in preapproved_actions
         )
+        effective_constraints = visibility_constraints
+        if label is not None and label.visibility_constraints:
+            if effective_constraints:
+                merged_vis = sorted(
+                    {c for c in (*effective_constraints, *label.visibility_constraints) if c}
+                )
+                if len(merged_vis) > 1 and "public" in merged_vis:
+                    merged_vis = [c for c in merged_vis if c != "public"]
+                effective_constraints = tuple(merged_vis)
+            else:
+                effective_constraints = label.visibility_constraints
+        effective_vis_scope = (
+            _strictest_goal_visibility_scope(visibility_scope, effective_constraints)
+            if effective_constraints
+            else visibility_scope
+        )
+        is_ephemeral_goal = ephemeral or (
+            label is not None and not label_permits_persistence(label)
+        )
         goal = GoalRecord(
             stream_id=stream_id,
             owner_person_id=owner_person_id,
-            visibility_scope=visibility_scope,
-            visibility_constraints=visibility_constraints,
+            visibility_scope=effective_vis_scope,
+            visibility_constraints=effective_constraints,
             summary=summary,
             preapproved_actions=normalized_grants,
             status="active",
@@ -290,7 +415,7 @@ class GoalManager:
         if self._store.is_fenced([str(goal.goal_id), *parent_ids]):
             return goal
 
-        if ephemeral:
+        if is_ephemeral_goal:
             async with self._state_lock:
                 if self._store.is_fenced([str(goal.goal_id), *parent_ids]):
                     return goal
@@ -304,8 +429,14 @@ class GoalManager:
                 self._ephemeral_goal_ids.add(goal.goal_id)
             return goal
 
+        node_kinds = (
+            await self._store.classify_node_kinds(parent_ids) if parent_ids else {}
+        )
+        stm_check_parents = [
+            pid for pid in parent_ids if node_kinds.get(pid) != "source_anchor"
+        ]
         persisted = await self._store.upsert_goal_cas(
-            goal, expected_version=None, source_event_ids=parent_ids
+            goal, expected_version=None, source_event_ids=stm_check_parents
         )
         if not persisted:
             return goal
@@ -313,7 +444,7 @@ class GoalManager:
         for pid in parent_ids:
             await self._store.add_derivation_edge(
                 parent_id=pid,
-                parent_kind="short_term_event",
+                parent_kind=node_kinds.get(pid, "short_term_event"),
                 child_id=str(goal.goal_id),
                 child_kind="goal",
                 now=ts,
@@ -325,6 +456,7 @@ class GoalManager:
                 self._goal_source_events.pop(goal.goal_id, None)
                 self._goal_audience_revisions.pop(goal.goal_id, None)
                 self._goal_labels.pop(goal.goal_id, None)
+                self._goal_active_worker_job_ids.pop(goal.goal_id, None)
                 return goal
             self._goals[goal.goal_id] = goal
             if audience_revision is not None:
@@ -334,6 +466,298 @@ class GoalManager:
             if parent_ids:
                 self._goal_source_events[goal.goal_id] = parent_ids
         return goal
+
+    async def narrow_goal_label(
+        self,
+        goal_id: UUID,
+        new_label: InformationLabel,
+        *,
+        ephemeral: bool = False,
+        now: datetime | None = None,
+    ) -> GoalRecord | None:
+        """
+        Monotonically narrow an active GoalRecord's InformationLabel, visibility_scope,
+        visibility_constraints, capture_policy, provenance, taint, expiry, and source lineage
+        in BOTH RAM and SQLite (Contract C9.5 / H4).
+
+        - Preserves `goal_version` via CAS (`expected_version = snap_version`,
+          `allowed_statuses = ACTIVE_GOAL_STATUSES`) so active grants stay consistent while
+          cancelled/completed/superseded goals can NEVER be resurrected.
+        - If `ephemeral` is True OR `not label_permits_persistence(combined)` (`NO_STORE`),
+          converts the goal to RAM-only ephemeral state and removes/wipes its persisted SQLite
+          row (plus grants/confirmations/edges) so zero `NO_STORE` goals remain in SQLite.
+        """
+        async with self._state_lock:
+            existing = self._goals.get(goal_id)
+            was_ephemeral = goal_id in self._ephemeral_goal_ids
+            src_ids = tuple(self._goal_source_events.get(goal_id, ()))
+
+        if existing is None and not was_ephemeral:
+            db_goal = await self._store.get_goal(goal_id)
+            if db_goal is None or db_goal.status not in ACTIVE_GOAL_STATUSES:
+                return None
+            async with self._state_lock:
+                existing = self._restore_ram_goal_metadata(db_goal)
+
+        if existing is None or existing.status not in ACTIVE_GOAL_STATUSES:
+            return None
+
+        snap_version = existing.goal_version
+        existing_constraints = existing.visibility_constraints or (
+            (existing.visibility_scope,) if existing.visibility_scope else (FAIL_CLOSED_SCOPE,)
+        )
+        if existing.label is not None:
+            if set(existing_constraints).issubset(set(existing.label.visibility_constraints)):
+                existing_label = existing.label
+            else:
+                merged_existing_vis = sorted(
+                    {c for c in (*existing.label.visibility_constraints, *existing_constraints) if c}
+                )
+                if len(merged_existing_vis) > 1 and "public" in merged_existing_vis:
+                    merged_existing_vis = [c for c in merged_existing_vis if c != "public"]
+                existing_label = existing.label.model_copy(
+                    update={
+                        "visibility_constraints": (
+                            tuple(merged_existing_vis)
+                            if merged_existing_vis
+                            else (FAIL_CLOSED_SCOPE,)
+                        )
+                    }
+                )
+            if was_ephemeral and existing_label.capture_policy != CapturePolicy.NO_STORE:
+                existing_label = existing_label.model_copy(
+                    update={"capture_policy": CapturePolicy.NO_STORE}
+                )
+        else:
+            existing_label = InformationLabel(
+                visibility_constraints=existing_constraints,
+                capture_policy=(
+                    CapturePolicy.NO_STORE
+                    if was_ephemeral
+                    else (
+                        CapturePolicy.PRIVATE_ONLY
+                        if any(c.startswith("private:") for c in existing_constraints)
+                        else CapturePolicy.NORMAL
+                    )
+                ),
+                provenance="user_stated",
+                context_tainted=False,
+                retention_class="derived",
+                content_expires_at=None,
+                source_ids=src_ids,
+            )
+
+        combined = combine_labels([existing_label, new_label], retention_class="derived")
+        becomes_ephemeral = (
+            ephemeral or was_ephemeral or not label_permits_persistence(combined)
+        )
+        if becomes_ephemeral and combined.capture_policy != CapturePolicy.NO_STORE:
+            combined = combined.model_copy(update={"capture_policy": CapturePolicy.NO_STORE})
+
+        strictest_vis = _strictest_goal_visibility_scope(
+            existing.visibility_scope, combined.visibility_constraints
+        )
+        all_source_ids = tuple(
+            dict.fromkeys([*src_ids, *(s for s in combined.source_ids if s)])
+        )
+        check_ids = [str(goal_id), *all_source_ids]
+        if self._store.is_fenced(check_ids):
+            async with self._state_lock:
+                self._goals.pop(goal_id, None)
+                self._ephemeral_goal_ids.discard(goal_id)
+                self._goal_source_events.pop(goal_id, None)
+                self._goal_audience_revisions.pop(goal_id, None)
+                self._goal_labels.pop(goal_id, None)
+                self._goal_active_worker_job_ids.pop(goal_id, None)
+            return None
+
+        ts = now or utc_now()
+        updated = existing.model_copy(
+            update={
+                "visibility_scope": strictest_vis,
+                "visibility_constraints": combined.visibility_constraints,
+                "label": combined,
+                "preapproved_actions": () if becomes_ephemeral else existing.preapproved_actions,
+                "updated_at": ts,
+            }
+        )
+
+        if becomes_ephemeral:
+            if not was_ephemeral:
+                gid_str = str(goal_id)
+                ts_iso = to_utc_iso(ts)
+                cas_failed = False
+                fenced_in_tx = False
+                async with self._store.transaction() as conn:
+                    if self._store.is_fenced(check_ids):
+                        fenced_in_tx = True
+                    else:
+                        async with conn.execute(
+                            "SELECT status, goal_version, tombstoned_at FROM goals WHERE goal_id = ?",
+                            (gid_str,),
+                        ) as cur:
+                            row = await cur.fetchone()
+                        if (
+                            row is None
+                            or row[2] is not None
+                            or str(row[0]) not in ACTIVE_GOAL_STATUSES
+                            or int(row[1]) != snap_version
+                        ):
+                            cas_failed = True
+                        else:
+                            async with conn.execute(
+                                """
+                                SELECT COUNT(*) FROM action_records
+                                WHERE goal_id = ?
+                                  AND state IN ('executing', 'succeeded', 'outcome_unknown')
+                                """,
+                                (gid_str,),
+                            ) as cur:
+                                exec_cnt_row = await cur.fetchone()
+                            has_executed_actions = bool(exec_cnt_row and int(exec_cnt_row[0]) > 0)
+
+                            await conn.execute(
+                                "DELETE FROM preapproved_grants WHERE goal_id = ?",
+                                (gid_str,),
+                            )
+                            await conn.execute(
+                                "DELETE FROM action_grant_claims WHERE goal_id = ?",
+                                (gid_str,),
+                            )
+                            await conn.execute(
+                                "DELETE FROM pending_confirmations WHERE goal_id = ?",
+                                (gid_str,),
+                            )
+                            await conn.execute(
+                                """
+                                DELETE FROM derivation_edges
+                                WHERE (child_id = ? AND child_kind = 'goal')
+                                   OR (parent_id = ? AND parent_kind = 'goal')
+                                """,
+                                (gid_str, gid_str),
+                            )
+                            if has_executed_actions:
+                                await conn.execute(
+                                    """
+                                    UPDATE goals
+                                    SET summary = '',
+                                        preapproved_actions_json = '[]',
+                                        visibility_scope = ?,
+                                        visibility_constraints_json = ?,
+                                        status = 'cancelled',
+                                        tombstoned_at = ?,
+                                        updated_at = ?
+                                    WHERE goal_id = ?
+                                    """,
+                                    (
+                                        FAIL_CLOSED_SCOPE,
+                                        f'["{FAIL_CLOSED_SCOPE}"]',
+                                        ts_iso,
+                                        ts_iso,
+                                        gid_str,
+                                    ),
+                                )
+                            else:
+                                await conn.execute(
+                                    "DELETE FROM goals WHERE goal_id = ?",
+                                    (gid_str,),
+                                )
+                if fenced_in_tx:
+                    async with self._state_lock:
+                        self._goals.pop(goal_id, None)
+                        self._ephemeral_goal_ids.discard(goal_id)
+                        self._goal_source_events.pop(goal_id, None)
+                        self._goal_audience_revisions.pop(goal_id, None)
+                        self._goal_labels.pop(goal_id, None)
+                        self._goal_active_worker_job_ids.pop(goal_id, None)
+                    return None
+                if cas_failed:
+                    await self.refresh_goal_from_store(goal_id)
+                    return None
+
+            async with self._state_lock:
+                cur = self._goals.get(goal_id)
+                if self._store.is_fenced(check_ids) or (
+                    cur is not None
+                    and (
+                        cur.status not in ACTIVE_GOAL_STATUSES
+                        or cur.goal_version != snap_version
+                    )
+                ):
+                    return None
+                merged_jids = tuple(
+                    dict.fromkeys(
+                        [
+                            *self._goal_active_worker_job_ids.get(goal_id, ()),
+                            *(cur.active_worker_job_ids if cur is not None else ()),
+                            *updated.active_worker_job_ids,
+                        ]
+                    )
+                )
+                if merged_jids:
+                    self._goal_active_worker_job_ids[goal_id] = merged_jids
+                    updated = updated.model_copy(update={"active_worker_job_ids": merged_jids})
+                self._ephemeral_goal_ids.add(goal_id)
+                for cid, conf in self._confirmations.items():
+                    if conf.goal_id == goal_id:
+                        self._ephemeral_conf_ids.add(cid)
+                self._goal_labels[goal_id] = combined
+                if all_source_ids:
+                    self._goal_source_events[goal_id] = list(all_source_ids)
+                self._goals[goal_id] = updated
+                return updated
+
+        node_kinds = (
+            await self._store.classify_node_kinds(all_source_ids) if all_source_ids else {}
+        )
+        stm_check_sources = [
+            sid for sid in all_source_ids if node_kinds.get(sid) != "source_anchor"
+        ]
+        persisted = await self._store.upsert_goal_cas(
+            updated,
+            expected_version=snap_version,
+            allowed_statuses=ACTIVE_GOAL_STATUSES,
+            source_event_ids=stm_check_sources,
+        )
+        if not persisted:
+            await self.refresh_goal_from_store(goal_id)
+            return None
+
+        db_goal = await self._store.get_goal(goal_id)
+        async with self._state_lock:
+            if db_goal is None or self._store.is_fenced(check_ids):
+                if db_goal is None:
+                    self._goals.pop(goal_id, None)
+                    self._ephemeral_goal_ids.discard(goal_id)
+                    self._goal_audience_revisions.pop(goal_id, None)
+                    self._goal_labels.pop(goal_id, None)
+                    self._goal_active_worker_job_ids.pop(goal_id, None)
+                return None
+            cur_ram = self._goals.get(goal_id)
+            if (
+                db_goal.status not in ACTIVE_GOAL_STATUSES
+                or db_goal.goal_version != snap_version
+                or (
+                    cur_ram is not None
+                    and (
+                        cur_ram.status not in ACTIVE_GOAL_STATUSES
+                        or cur_ram.goal_version != snap_version
+                    )
+                )
+            ):
+                if db_goal.status in TERMINAL_GOAL_STATUSES:
+                    self._goals.pop(goal_id, None)
+                    self._ephemeral_goal_ids.discard(goal_id)
+                    self._goal_audience_revisions.pop(goal_id, None)
+                    self._goal_labels.pop(goal_id, None)
+                    self._goal_active_worker_job_ids.pop(goal_id, None)
+                return None
+            self._goal_labels[goal_id] = combined
+            if all_source_ids:
+                self._goal_source_events[goal_id] = list(all_source_ids)
+            db_goal = self._restore_ram_goal_metadata(db_goal)
+            self._goals[goal_id] = db_goal
+            return db_goal
 
     async def freeze_preapproved_actions(
         self,
@@ -373,6 +797,7 @@ class GoalManager:
                 self._goal_source_events.pop(goal_id, None)
                 self._goal_audience_revisions.pop(goal_id, None)
                 self._goal_labels.pop(goal_id, None)
+                self._goal_active_worker_job_ids.pop(goal_id, None)
             return None
 
         ts = now or utc_now()
@@ -453,6 +878,7 @@ class GoalManager:
                     self._ephemeral_goal_ids.discard(goal_id)
                     self._goal_audience_revisions.pop(goal_id, None)
                     self._goal_labels.pop(goal_id, None)
+                    self._goal_active_worker_job_ids.pop(goal_id, None)
                 return None
             self._goals[goal_id] = db_goal
             return db_goal
@@ -493,13 +919,14 @@ class GoalManager:
             return None
 
         ts = now or utc_now()
-        updated = goal.model_copy(
-            update={
-                "status": status,
-                "goal_version": prev_version + (1 if bump_version else 0),
-                "updated_at": ts,
-            }
-        )
+        update_fields: dict[str, object] = {
+            "status": status,
+            "goal_version": prev_version + (1 if bump_version else 0),
+            "updated_at": ts,
+        }
+        if status in TERMINAL_GOAL_STATUSES:
+            update_fields["active_worker_job_ids"] = ()
+        updated = goal.model_copy(update=update_fields)
 
         if ephemeral:
             async with self._state_lock:
@@ -515,6 +942,7 @@ class GoalManager:
                     self._ephemeral_goal_ids.discard(goal_id)
                     self._goal_audience_revisions.pop(goal_id, None)
                     self._goal_labels.pop(goal_id, None)
+                    self._goal_active_worker_job_ids.pop(goal_id, None)
                 else:
                     self._goals[goal_id] = updated
                 return updated
@@ -535,6 +963,7 @@ class GoalManager:
                 self._ephemeral_goal_ids.discard(goal_id)
                 self._goal_audience_revisions.pop(goal_id, None)
                 self._goal_labels.pop(goal_id, None)
+                self._goal_active_worker_job_ids.pop(goal_id, None)
                 return updated
             cur = self._goals.get(goal_id)
             if (
@@ -1107,6 +1536,7 @@ class GoalManager:
             self._goal_source_events.pop(gid, None)
             self._goal_audience_revisions.pop(gid, None)
             self._goal_labels.pop(gid, None)
+            self._goal_active_worker_job_ids.pop(gid, None)
             evicted_goals.add(str(gid))
         expanded = purged_ids | evicted_goals
         for gid in list(self._goal_source_events):

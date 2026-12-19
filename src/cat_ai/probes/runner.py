@@ -1,23 +1,28 @@
 """
-Phase 0 llama-server Probe Suite (ARCHITECTURE.md v2.2 §4.3 & §13).
+Phase 0 & Phase 2 llama-server Probe Suite (ARCHITECTURE.md v2.3 §4.2, §4.3 & §13).
 
 Run against a live local llama-server to measure real RTX 4090 behavior:
-  1. vram        — nvidia-smi GiB telemetry, /slots inspection, --kv-unified check
-  2. logprobs    — /tokenize S/N/E single-token check + real Stage 1 pre-sampling logprobs & mass
-  3. prefix      — Slot 0 Stage 1 -> Stage 2 suffix-extension KV cache hit rate
-  4. thinking    — enable_thinking=false, <think>+schema collision, unified capped & uncapped cap
-  5. contention  — 50-sample Slot 0 real Stage 1 p50/p95 under Slot 1/2 contention + SSE abort ms
-  6. kv_pool     — Concurrent Slot 0/1/2 KV pool usage + over-budget saturation behavior
+  1. vram             — nvidia-smi GiB telemetry, /slots inspection, --kv-unified check
+  2. logprobs         — /tokenize S/N/E single-token check + real Stage 1 pre-sampling logprobs & mass
+  3. prefix           — Slot 0 Stage 1 -> Stage 2 suffix-extension KV cache hit rate
+  4. thinking         — enable_thinking=false, <think>+schema collision, unified capped & uncapped cap
+  5. contention       — 50-sample Slot 0 real Stage 1 p50/p95 under Slot 1/2 contention + SSE abort ms
+  6. kv_pool          — Concurrent Slot 0/1/2 KV pool usage + over-budget saturation behavior
+  7. slot2_contention — Phase 2 P2-10: real InferenceQueue 3-slot KV admission, Slot 2 consolidation
+                        preemption + /slots server-confirmed release, CPU FastEmbedProvider VRAM check
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import math
 import shlex
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +36,20 @@ from rich.table import Table
 from cat_ai.config import AppConfig, load_config
 from cat_ai.eval.harness import percentile
 from cat_ai.perception.micro_gate import build_stage1_messages
+from cat_ai.runtime.embeddings import (
+    DEFAULT_EMBEDDING_DIMENSIONS,
+    DEFAULT_EMBEDDING_MODEL,
+    EmbeddingProvider,
+    FastEmbedProvider,
+)
+from cat_ai.runtime.inference_queue import (
+    PRIORITY_CONSOLIDATION,
+    PRIORITY_EXECUTIVE,
+    PRIORITY_PERCEPTION,
+    PRIORITY_WORKER,
+    InferenceQueue,
+    ReleaseMetrics,
+)
 from cat_ai.runtime.llama_client import (
     LlamaServerClient,
     normalize_candidate_logprobs_with_mass,
@@ -669,6 +688,549 @@ async def probe_kv_pool_pressure(
     }
 
 
+def _estimate_probe_tokens(text: str, *, chars_per_token: float = 2.8) -> int:
+    if not text:
+        return 1
+    return max(math.ceil(len(text) / chars_per_token), 1)
+
+
+async def probe_slot2_contention(
+    client: LlamaServerClient,
+    model: str,
+    *,
+    config: AppConfig | None = None,
+    embedder: EmbeddingProvider | None = None,
+    samples: int = 20,
+    queue: InferenceQueue | None = None,
+    gpu_sampler: Callable[[], GpuMemorySnapshot | None] | None = None,
+) -> dict[str, Any]:
+    """
+    Phase 2 P2-10 live Slot 2 contention, KV admission, preemption, and CPU embedder probe:
+      1. Measures baseline GPU VRAM, loads CPU-only `FastEmbedProvider` (or injected embedder),
+         and verifies embedding dimensions + embed latency with 0.00 GiB GPU overhead.
+      2. Exercises real `InferenceQueue` (`ctx_size=24576`, `per_slot_limit=16384`) admitting
+         concurrent Slot 0 (Perception) + Slot 1 (Executive) + Slot 2 (Worker) inside `24,576`.
+      3. Runs live Slot 2 consolidation SSE decode while Slot 1 decodes and Slot 0 measures
+         real Stage 1 perception p50/p95/max latencies, then preempts Slot 2 consolidation via
+         higher-priority `PRIORITY_WORKER` verifying SSE abort + `/slots` server-confirmed release.
+    """
+    sampler = gpu_sampler if gpu_sampler is not None else read_gpu_memory_gib
+    gpu_samples: list[float] = []
+
+    def _sample_gpu() -> float | None:
+        snap = sampler()
+        if snap is None:
+            return None
+        gpu_samples.append(snap.used_gib)
+        return snap.used_gib
+
+    gpu_gib_before = _sample_gpu()
+
+    owns_embedder = embedder is None
+    if embedder is not None:
+        active_embedder: EmbeddingProvider = embedder
+    elif config is not None:
+        emb_cfg = config.embeddings
+        active_embedder = FastEmbedProvider(
+            model_name=emb_cfg.model_name,
+            dimensions=emb_cfg.dimensions,
+            cache_dir=emb_cfg.cache_dir,
+            threads=emb_cfg.threads,
+        )
+    else:
+        active_embedder = FastEmbedProvider(
+            model_name=DEFAULT_EMBEDDING_MODEL,
+            dimensions=DEFAULT_EMBEDDING_DIMENSIONS,
+            threads=2,
+        )
+
+    server_cfg = config.models.current_profile.server if config else None
+    worker_role = (
+        config.models.current_profile.roles.get("worker_research") if config else None
+    )
+    exec_role = config.models.current_profile.roles.get("executive") if config else None
+    consolidator_role = (
+        config.models.current_profile.roles.get("consolidator") if config else None
+    )
+    worker_thinking_tokens = (
+        worker_role.reserved_thinking_tokens() if worker_role is not None else 0
+    )
+    worker_enable_thinking = (
+        bool(worker_role.enable_thinking) if worker_role is not None else False
+    )
+    exec_thinking_tokens = exec_role.reserved_thinking_tokens() if exec_role is not None else 0
+    exec_enable_thinking = bool(exec_role.enable_thinking) if exec_role is not None else False
+    consolidator_thinking_tokens = (
+        consolidator_role.reserved_thinking_tokens() if consolidator_role is not None else 0
+    )
+    consolidator_enable_thinking = (
+        bool(consolidator_role.enable_thinking) if consolidator_role is not None else False
+    )
+    agenda = _sample_agenda()
+
+    if queue is not None:
+        iq = queue
+    elif server_cfg is not None:
+        iq = InferenceQueue.from_server_config(
+            server_cfg,
+            poll_interval_sec=0.01,
+            client=client,
+        )
+    else:
+        iq = InferenceQueue(
+            endpoint=client.base_url,
+            parallel_slots=3,
+            ctx_size=24576,
+            per_slot_limit=16384,
+            poll_interval_sec=0.01,
+            client=client,
+        )
+
+    try:
+        # 1. CPU Embedder coexistence & latency check (0.00 GiB VRAM)
+        t_emb = time.perf_counter()
+        sample_vecs = await active_embedder.embed_texts(
+            [
+                "Alice prefers the living room thermostat at 70F when temperatures drop below freezing.",
+                "Remind Alice at 6 PM to drip the outdoor faucets tonight.",
+            ]
+        )
+        query_vec = await active_embedder.embed_query("living room freeze thermostat preference")
+        fastembed_embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 2)
+        fastembed_dimensions = len(query_vec)
+        fastembed_loaded = (
+            len(sample_vecs) == 2
+            and all(len(v) == active_embedder.dimensions for v in sample_vecs)
+            and fastembed_dimensions == active_embedder.dimensions
+        )
+        _sample_gpu()
+
+        # 2. Concurrent Slot 0 + Slot 1 + Slot 2 KV admission inside Profile A 24,576 pool
+        slot2_body = _make_filler_tokens(3400, "slot2_worker")
+        if worker_role is not None:
+            slot2_body = worker_role.truncate_to_input_budget(slot2_body, server=server_cfg)
+        else:
+            slot2_body = slot2_body[: int(9500 * 2.8)]
+
+        slot1_body = _make_filler_tokens(1200, "slot1_exec")
+        if exec_role is not None:
+            slot1_body = exec_role.truncate_to_input_budget(slot1_body, server=server_cfg)
+
+        slot0_msgs = build_stage1_messages(
+            agenda=agenda,
+            recent_history=("Alice: Should we drip the pipes tonight?",),
+            latest_line="Bob: Yeah, forecast says 27F.",
+            floor_holder="alice",
+            in_active_latch=False,
+        )
+        slot0_est = _estimate_probe_tokens(json.dumps(slot0_msgs))
+        slot1_est = min(_estimate_probe_tokens(slot1_body) + 64, 6500)
+        slot2_est = min(_estimate_probe_tokens(slot2_body) + 64, 10000)
+
+        peak_reserved_tokens = 0
+
+        async def _concurrent_slot2() -> dict[str, Any]:
+            nonlocal peak_reserved_tokens
+            try:
+                async with iq.slot_session(
+                    id_slot=2,
+                    priority=PRIORITY_WORKER,
+                    prompt_tokens=slot2_est,
+                    output_tokens=80,
+                    thinking_tokens=worker_thinking_tokens,
+                    template_overhead=128,
+                    prefix_key="probe:concurrent:slot2",
+                ):
+                    peak_reserved_tokens = max(peak_reserved_tokens, iq.total_reserved_tokens())
+                    res = await client.chat_complete(
+                        messages=[
+                            {"role": "system", "content": "Summarize the weather report in 20 words."},
+                            {"role": "user", "content": slot2_body},
+                        ],
+                        model=model,
+                        id_slot=2,
+                        max_tokens=80,
+                        temperature=0.2,
+                        enable_thinking=worker_enable_thinking,
+                        timeout_sec=90.0,
+                    )
+                    reported = (
+                        (res.timings.prompt_n or 0) + (res.timings.cache_n or 0)
+                        if (res.timings.prompt_n is not None or res.timings.cache_n is not None)
+                        else slot2_est
+                    )
+                    return {
+                        "ok": True,
+                        "prompt_tokens": int(reported),
+                        "enable_thinking": worker_enable_thinking,
+                        "reserved_thinking_tokens": worker_thinking_tokens,
+                        "wall_ms": round(res.timings.wall_ms, 2),
+                    }
+            except httpx.HTTPStatusError as exc:
+                return {
+                    "ok": False,
+                    "status_code": exc.response.status_code,
+                    "error": exc.response.text[:240],
+                }
+            except httpx.HTTPError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        async def _concurrent_slot1() -> dict[str, Any]:
+            nonlocal peak_reserved_tokens
+            try:
+                async with iq.slot_session(
+                    id_slot=1,
+                    priority=PRIORITY_EXECUTIVE,
+                    prompt_tokens=slot1_est,
+                    output_tokens=80,
+                    thinking_tokens=exec_thinking_tokens,
+                    template_overhead=128,
+                    prefix_key="probe:concurrent:slot1",
+                ):
+                    peak_reserved_tokens = max(peak_reserved_tokens, iq.total_reserved_tokens())
+                    res = await client.chat_complete(
+                        messages=[
+                            {"role": "system", "content": "Reply with one concise sentence."},
+                            {"role": "user", "content": slot1_body},
+                        ],
+                        model=model,
+                        id_slot=1,
+                        max_tokens=80,
+                        temperature=0.2,
+                        enable_thinking=exec_enable_thinking,
+                        timeout_sec=90.0,
+                    )
+                    _sample_gpu()
+                    reported = (
+                        (res.timings.prompt_n or 0) + (res.timings.cache_n or 0)
+                        if (res.timings.prompt_n is not None or res.timings.cache_n is not None)
+                        else slot1_est
+                    )
+                    return {
+                        "ok": True,
+                        "prompt_tokens": int(reported),
+                        "enable_thinking": exec_enable_thinking,
+                        "reserved_thinking_tokens": exec_thinking_tokens,
+                        "wall_ms": round(res.timings.wall_ms, 2),
+                    }
+            except httpx.HTTPStatusError as exc:
+                return {
+                    "ok": False,
+                    "status_code": exc.response.status_code,
+                    "error": exc.response.text[:240],
+                }
+            except httpx.HTTPError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        async def _concurrent_slot0() -> dict[str, Any]:
+            nonlocal peak_reserved_tokens
+            try:
+                async with iq.slot_session(
+                    id_slot=0,
+                    priority=PRIORITY_PERCEPTION,
+                    prompt_tokens=slot0_est,
+                    output_tokens=1,
+                    thinking_tokens=0,
+                    template_overhead=128,
+                    prefix_key="probe:concurrent:slot0",
+                ):
+                    peak_reserved_tokens = max(peak_reserved_tokens, iq.total_reserved_tokens())
+                    res = await client.chat_complete(
+                        messages=slot0_msgs,
+                        model=model,
+                        id_slot=0,
+                        max_tokens=1,
+                        temperature=1.0,
+                        enable_thinking=False,
+                        logprobs=True,
+                        top_logprobs=5,
+                        timeout_sec=60.0,
+                    )
+                    reported = (
+                        (res.timings.prompt_n or 0) + (res.timings.cache_n or 0)
+                        if (res.timings.prompt_n is not None or res.timings.cache_n is not None)
+                        else slot0_est
+                    )
+                    return {
+                        "ok": True,
+                        "raw": res.content.strip(),
+                        "prompt_tokens": int(reported),
+                        "wall_ms": round(res.timings.wall_ms, 2),
+                    }
+            except httpx.HTTPStatusError as exc:
+                return {
+                    "ok": False,
+                    "status_code": exc.response.status_code,
+                    "error": exc.response.text[:240],
+                }
+            except httpx.HTTPError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        r2, r1, r0 = await asyncio.gather(
+            _concurrent_slot2(), _concurrent_slot1(), _concurrent_slot0()
+        )
+        concurrent_slots_ok = all(bool(r.get("ok")) for r in (r0, r1, r2))
+        total_prompt_tokens = sum(
+            int(r.get("prompt_tokens", 0)) for r in (r0, r1, r2) if r.get("ok")
+        )
+        within_24576_pool = (
+            concurrent_slots_ok
+            and total_prompt_tokens <= 24576
+            and peak_reserved_tokens <= 24576
+        )
+
+        # 3. Live Slot 2 consolidation SSE decode + Slot 0/1 contention + PRIORITY_WORKER preemption
+        consolidation_abort = asyncio.Event()
+        slot2_streaming_started = asyncio.Event()
+        stop_slot1 = asyncio.Event()
+        preempt_trigger_mono: list[float] = [0.0]
+        preemption_metrics_holder: list[ReleaseMetrics] = []
+        slot2_preempted_by_priority = False
+        slot1_completed = 0
+
+        async def _run_slot2_consolidation() -> None:
+            nonlocal peak_reserved_tokens, slot2_preempted_by_priority
+            res = await iq.acquire_slot(
+                id_slot=2,
+                priority=PRIORITY_CONSOLIDATION,
+                prompt_tokens=1024,
+                output_tokens=600,
+                thinking_tokens=consolidator_thinking_tokens,
+                template_overhead=128,
+                prefix_key="probe:slot2:consolidation",
+                abort_event=consolidation_abort,
+                preempt_lower_priority=False,
+            )
+            peak_reserved_tokens = max(peak_reserved_tokens, iq.total_reserved_tokens())
+            close_ms = 0.0
+            try:
+                while not res.abort_event.is_set():
+                    stream = client.chat_stream(
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Write a detailed 700-word chronological summary of household "
+                                    "energy conservation habits across all four seasons."
+                                ),
+                            }
+                        ],
+                        model=model,
+                        id_slot=2,
+                        max_tokens=600,
+                        temperature=0.6,
+                        enable_thinking=consolidator_enable_thinking,
+                        abort_event=res.abort_event,
+                        timeout_sec=90.0,
+                    )
+                    async with contextlib.aclosing(stream) as astream:
+                        async for _delta in astream:
+                            if not slot2_streaming_started.is_set():
+                                slot2_streaming_started.set()
+                            if res.abort_event.is_set():
+                                break
+                    if res.abort_event.is_set():
+                        if preempt_trigger_mono[0] > 0.0:
+                            close_ms = (time.perf_counter() - preempt_trigger_mono[0]) * 1000.0
+                        slot2_preempted_by_priority = True
+                        break
+            finally:
+                if not slot2_streaming_started.is_set():
+                    slot2_streaming_started.set()
+                was_aborted = res.abort_event.is_set()
+                if was_aborted and close_ms == 0.0 and preempt_trigger_mono[0] > 0.0:
+                    close_ms = (time.perf_counter() - preempt_trigger_mono[0]) * 1000.0
+                metrics = await iq.release_slot(
+                    res,
+                    aborted=was_aborted,
+                    resident_tokens=0,
+                    client_close_ms=close_ms,
+                )
+                preemption_metrics_holder.append(metrics)
+
+        async def _run_slot1_live_loop() -> None:
+            nonlocal slot1_completed, peak_reserved_tokens
+            while not stop_slot1.is_set():
+                async with iq.slot_session(
+                    id_slot=1,
+                    priority=PRIORITY_EXECUTIVE,
+                    prompt_tokens=512,
+                    output_tokens=96,
+                    thinking_tokens=exec_thinking_tokens,
+                    template_overhead=128,
+                    prefix_key="probe:slot1:exec_loop",
+                ):
+                    peak_reserved_tokens = max(peak_reserved_tokens, iq.total_reserved_tokens())
+                    await client.chat_complete(
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Give a concise 60-word summary of asyncio task #{slot1_completed}."
+                                ),
+                            }
+                        ],
+                        model=model,
+                        id_slot=1,
+                        max_tokens=96,
+                        temperature=0.3,
+                        enable_thinking=exec_enable_thinking,
+                        timeout_sec=60.0,
+                    )
+                    slot1_completed += 1
+                await asyncio.sleep(0)
+
+        cons_task = asyncio.create_task(_run_slot2_consolidation())
+        slot1_task: asyncio.Task[None] | None = None
+        slot0_latencies: list[float] = []
+        worker_post_preempt_ok = False
+        sample_target = max(int(samples), 1)
+        try:
+            await slot2_streaming_started.wait()
+            slot1_task = asyncio.create_task(_run_slot1_live_loop())
+
+            rolling_history = [
+                "Alice: Did you check if it will freeze tonight?",
+                "Bob: Checking the thermostat schedule now.",
+            ]
+            for i in range(sample_target):
+                latest = f"Bob: Contention sample {i}, passing the kettle."
+                msgs = build_stage1_messages(
+                    agenda=agenda,
+                    recent_history=tuple(rolling_history[-6:]),
+                    latest_line=latest,
+                    floor_holder="alice" if i % 2 else "bob",
+                    in_active_latch=False,
+                )
+                slot0_prompt_tokens = _estimate_probe_tokens(json.dumps(msgs))
+                async with iq.slot_session(
+                    id_slot=0,
+                    priority=PRIORITY_PERCEPTION,
+                    prompt_tokens=slot0_prompt_tokens,
+                    output_tokens=1,
+                    thinking_tokens=0,
+                    template_overhead=128,
+                    prefix_key="probe:slot0:micro_contention",
+                ):
+                    peak_reserved_tokens = max(peak_reserved_tokens, iq.total_reserved_tokens())
+                    res0 = await client.chat_complete(
+                        messages=msgs,
+                        model=model,
+                        id_slot=0,
+                        max_tokens=1,
+                        temperature=1.0,
+                        enable_thinking=False,
+                        logprobs=True,
+                        top_logprobs=5,
+                        timeout_sec=30.0,
+                    )
+                slot0_latencies.append(round(res0.timings.wall_ms, 2))
+                rolling_history.append(latest)
+                if i == 0 or i == sample_target - 1:
+                    _sample_gpu()
+
+            # Preempt active Slot 2 consolidation via PRIORITY_WORKER inside InferenceQueue!
+            preempt_trigger_mono[0] = time.perf_counter()
+            async with iq.slot_session(
+                id_slot=2,
+                priority=PRIORITY_WORKER,
+                prompt_tokens=512,
+                output_tokens=64,
+                thinking_tokens=worker_thinking_tokens,
+                template_overhead=128,
+                prefix_key="probe:slot2:worker_preempt",
+                preempt_lower_priority=True,
+                timeout_sec=30.0,
+            ):
+                peak_reserved_tokens = max(peak_reserved_tokens, iq.total_reserved_tokens())
+                worker_res = await client.chat_complete(
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": "Respond with one short sentence confirming Slot 2 worker ready.",
+                        }
+                    ],
+                    model=model,
+                    id_slot=2,
+                    max_tokens=32,
+                    temperature=0.1,
+                    enable_thinking=worker_enable_thinking,
+                    timeout_sec=30.0,
+                )
+                worker_post_preempt_ok = worker_res.content is not None
+                _sample_gpu()
+
+            stop_slot1.set()
+            if slot1_task is not None:
+                await slot1_task
+            await cons_task
+        except BaseException:
+            stop_slot1.set()
+            consolidation_abort.set()
+            for task in (slot1_task, cons_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+            raise
+
+        preempt_metrics = (
+            preemption_metrics_holder[0]
+            if preemption_metrics_holder
+            else iq.last_release_metrics.get(2)
+        )
+        gpu_gib_peak = round(max(gpu_samples), 2) if gpu_samples else None
+        slot0_p50 = percentile(slot0_latencies, 50)
+        slot0_p95 = percentile(slot0_latencies, 95)
+        slot0_max = round(max(slot0_latencies), 2) if slot0_latencies else 0.0
+
+        return {
+            "gpu_gib_before": gpu_gib_before,
+            "gpu_gib_peak": gpu_gib_peak,
+            "passes_23_gib_gate": (gpu_gib_peak < 23.0) if gpu_gib_peak is not None else None,
+            "fastembed_loaded": fastembed_loaded,
+            "fastembed_model": active_embedder.model_name,
+            "fastembed_dimensions": fastembed_dimensions,
+            "fastembed_embed_ms": fastembed_embed_ms,
+            "concurrent_slots_ok": concurrent_slots_ok,
+            "total_prompt_tokens": total_prompt_tokens,
+            "within_24576_pool": within_24576_pool,
+            "preemption_client_close_ms": (
+                round(preempt_metrics.client_close_ms, 2) if preempt_metrics is not None else None
+            ),
+            "preemption_server_release_ms": (
+                round(preempt_metrics.server_release_ms, 2) if preempt_metrics is not None else None
+            ),
+            "preemption_server_confirmed": (
+                bool(preempt_metrics.server_confirmed) if preempt_metrics is not None else False
+            ),
+            "preemption_quarantined": (
+                bool(preempt_metrics.quarantined) if preempt_metrics is not None else True
+            ),
+            "slot2_preempted_by_priority": slot2_preempted_by_priority,
+            "worker_post_preempt_ok": worker_post_preempt_ok,
+            "slot0_sample_count": len(slot0_latencies),
+            "slot0_p50_ms": slot0_p50,
+            "slot0_p95_ms": slot0_p95,
+            "slot0_max_ms": slot0_max,
+            "passes_500ms_p95_gate": slot0_p95 < 500.0,
+            "slot1_exec_requests_completed": slot1_completed,
+            "configured_pool_ctx": iq.ctx_size,
+            "configured_per_slot_cap": iq.per_slot_limit,
+            "queue_peak_reserved_tokens": peak_reserved_tokens,
+            "slot_details": {
+                "slot0_micro": r0,
+                "slot1_executive": r1,
+                "slot2_worker": r2,
+            },
+        }
+    finally:
+        if owns_embedder:
+            close_fn = getattr(active_embedder, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+
 async def run_probes(
     *,
     base_url: str,
@@ -676,8 +1238,11 @@ async def run_probes(
     selected: list[str],
     config: AppConfig | None = None,
     contention_samples: int = 50,
+    embedder: EmbeddingProvider | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    gpu_sampler: Callable[[], GpuMemorySnapshot | None] | None = None,
 ) -> dict[str, Any]:
-    async with LlamaServerClient(base_url=base_url) as client:
+    async with LlamaServerClient(base_url=base_url, transport=transport) as client:
         report: dict[str, Any] = {"base_url": base_url, "model": model, "probes": {}}
         all_probes = {
             "vram": lambda: probe_vram_and_slots(client, config=config),
@@ -688,6 +1253,14 @@ async def run_probes(
                 client, model, samples=contention_samples
             ),
             "kv_pool": lambda: probe_kv_pool_pressure(client, model, config=config),
+            "slot2_contention": lambda: probe_slot2_contention(
+                client,
+                model,
+                config=config,
+                embedder=embedder,
+                samples=contention_samples,
+                gpu_sampler=gpu_sampler,
+            ),
         }
         targets = list(all_probes.keys()) if "all" in selected else selected
         for name in targets:
@@ -698,7 +1271,7 @@ async def run_probes(
 
 
 def cli_main() -> None:
-    parser = argparse.ArgumentParser(description="Run cat-ai Phase 0 llama-server probes.")
+    parser = argparse.ArgumentParser(description="Run cat-ai Phase 0 & Phase 2 llama-server probes.")
     parser.add_argument("--config-dir", type=Path, default=Path("config"))
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--model", default=None)
@@ -706,7 +1279,16 @@ def cli_main() -> None:
         "--probe",
         nargs="+",
         default=["all"],
-        choices=["all", "vram", "logprobs", "prefix", "thinking", "contention", "kv_pool"],
+        choices=[
+            "all",
+            "vram",
+            "logprobs",
+            "prefix",
+            "thinking",
+            "contention",
+            "kv_pool",
+            "slot2_contention",
+        ],
     )
     parser.add_argument("--contention-samples", type=int, default=50)
     parser.add_argument("--json-out", type=Path, default=None)
@@ -738,7 +1320,7 @@ def cli_main() -> None:
             console.print(f"Make sure llama-server is running, e.g.:\n  {cmd}")
         raise SystemExit(1) from exc
 
-    table = Table(title="cat-ai Phase 0 llama-server Probe Summary")
+    table = Table(title="cat-ai llama-server Probe Summary")
     table.add_column("Probe", style="cyan")
     table.add_column("Result")
     for name, res in report["probes"].items():
