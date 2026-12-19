@@ -97,10 +97,12 @@ async def capture_effects(
 GOLDEN_PATH = Path(__file__).with_name("golden") / "c0_turn_prompts.json"
 _ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)?")
 _REL_AGE_RE = re.compile(r"-?\d+s ago")  # wall-clock-dependent entity ages in snapshots
+_REMINDER_ID_RE = re.compile(r"\brem_[0-9a-f]{6}\b")  # personal.py: rem_{uuid4().hex[:6]}
 
 
 def _normalize_prompt_text(text: str, norm: Callable[[str], str]) -> str:
-    return _REL_AGE_RE.sub("<age> ago", _ISO_TS_RE.sub("<ts>", norm(text)))
+    text = _ISO_TS_RE.sub("<ts>", norm(text))
+    return _REMINDER_ID_RE.sub("rem_<id>", _REL_AGE_RE.sub("<age> ago", text))
 
 
 def normalized_prompts(

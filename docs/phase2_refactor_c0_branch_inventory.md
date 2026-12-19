@@ -12,7 +12,7 @@
 | Interpreter / platform | CPython 3.14.10, Linux x86_64, SQLite 3.55.0 |
 | Key dependencies | pydantic 2.14.4, httpx 0.29.0, httpcore 1.0.9, aiosqlite 0.22.1, sqlite-vec 0.1.9, fastembed 0.10.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.8 |
 | Baseline suite | `462 passed` under `.venv/bin/pytest -W error -q`; `ruff check src tests` clean |
-| With C0 tests | `509 passed, 13 xfailed` (all xfails strict); `ruff check src tests` clean |
+| With C0 tests | `518 passed, 13 xfailed` (all xfails strict); `ruff check src tests` clean |
 | Line coverage (statements) | `engine.py` 1625/2012 (81%) at baseline → 1642/2012 with C0 tests; `privacy.py` 899/1015 (89%) |
 | Branch coverage (arms, `sys.monitoring` BRANCH_LEFT/RIGHT + `co_branches()`) | `engine.py` 1827/2984 (61%; ~64% excluding compiler-generated `__annotate__`); `privacy.py` 752/1118 (67%) |
 
@@ -107,6 +107,7 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 | `tests/test_c0_turn_characterization.py` | 15 stance / second-pass scenarios with pinned ordered effects and golden prompts; 6 fail-closed guard exits (purge during Pass 1, during the deep pass, during and after `escalate_recall`; roster change during the deep pass and during `escalate_recall`). |
 | `tests/test_c0_worker_reentry_characterization.py` | Foreground `ack_and_work` → `CodingWorker` (jailed fixture repo) → `worker_completed` re-entry, for 8 re-entry outcomes (respond, clarify, ask_confirm, observe_only, execute_tools + receipt, escalate with and without `verbatim_block`, ack_and_work), with pinned effects, `verbatim_block` delivery and golden prompts; 6 guard exits (cancel, purge and roster change, each during the worker job and during the re-entry call). |
 | `tests/test_c0_foreground_guard_characterization.py` | `ExecuteToolsOutput` batch: unguarded, and cancel or purge between calls (the second call does not run and no receipt is requested); `AckAndWorkOutput` cancel or roster change between ack and submit; `_apply_goal_ops` `continue` by owner (target completed, summary kept), by non-owner (new goal owned by the speaker) and with an unknown handle (new goal). |
+| `tests/test_c0_audience_matrix.py` | One clean owner turn under `private_dm`, `complete_member_list`, `partial_unknown`, NO_STORE, PRIVATE_ONLY in a shared room (redirect to `dm:alice`) and successful restricted-commitment isolation. `execute_tools` (reminder + receipt) runs under all six; `respond` runs under three. Pins effects, delivery target and output label, persisted reminder, STM rows, trace-row count and golden prompts. |
 | `tests/c0_effects.py` | Comparison harness: ID-normalized ordered effects (traces + stance, goals, RAM goals, actions, confirmations, watches, emitted text, executive call count) and normalized prompt capture. |
 | `tests/golden/c0_turn_prompts.json` | Normalized slot 0 / slot 1 prompts per scenario (system prompts stored once by digest). Regenerate only with `C0_UPDATE_GOLDEN=1` and review the diff. |
 
@@ -118,10 +119,16 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 - R-ISO1: A1, A2 and A3 isolation call sites.
 - R-WK1 (C3): pre-submit re-check (`3329`), worker-completion audience checks (`4944`, `4946–4950`), re-entry liveness abort (`_goal_still_active_for_reentry`), and goal load on restart. **The list of goal-preserving exits in `_handle_worker_completed` is not complete.** Its other fail-closed returns after the claim (owner mismatch `4917–4922`, admission and visibility `4979–4990`, bundle checks `5056–5062`, fence `5164`) may also strand the goal. C3 must classify each of them as goal-ending, goal-releasing or unreachable.
 
+### 5.1 Audience matrix observations (baseline, not endorsed)
+
+- **NO_STORE `execute_tools`:** the durable write is blocked and no row of any kind persists, yet the receipt-reply executive call still runs and its text is discarded. The emitted text is the deterministic `Blocked: durable_side_effect_blocked_under_no_store`, a raw reason code. Record both under the budget and UX reviews (§5.2 contract, D-C); neither is an information-flow defect.
+- **Isolated commitment label:** in a `partial_unknown` room, ordinary output is labelled `household`, but output after a successful restricted pass is labelled `stream:<room>`. Both are admitted for the audience. Classify it in C2, which owns commitment label provenance, before sharing label computation.
+- **Isolated commitment traces:** only the bystander's gate trace and the receipt trace persist; the broad turn's `stage2_full_parse` and `executive_plan` traces are dropped with its NO_STORE label. The executed write needs confirmation because the window is tainted.
+- **PRIVATE_ONLY redirect:** the percept's STM row stays on the room stream under `private:alice`, and every derived row, goal, reminder and emission moves to `dm:alice`.
+
 ## 6. Residual C0 gaps (next C0 increment)
 
 - Worker re-entry: claim rejection (duplicate or mismatched `worker_completed` events), research-worker untrusted wrapping, and guard exits inside the re-entry tool batch. Cancel, purge and roster change before and during re-entry are covered.
 - `_apply_goal_ops` label narrowing on `continue` (`narrow_goal_label` returning `None`). A goal-version change between batch calls has no producer other than cancellation, so it is covered by the cancel case.
-- Audience matrix for one representative stance: `private_dm`, `complete_member_list`, `partial_unknown`, `NO_STORE`, PRIVATE_ONLY redirect to `dm:<speaker>`, and isolation success (`execute_tools` restricted pass).
 - `sweep_expired_retention` characterization ahead of C12a (goal/commitment filtering phase).
 - Branch-coverage tooling is a scratch `sys.monitoring` plugin, not yet in the repository.
