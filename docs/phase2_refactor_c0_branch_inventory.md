@@ -138,3 +138,24 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 
 - Worker re-entry: research-worker untrusted wrapping (`engine.py:5015`, needs a `web_research` fixture) and the per-call liveness check inside the re-entry tool batch (`_goal_still_active_for_reentry`) are **not covered**. Both are worker-only code that no step changes before C8. Add them in C8, before any commitment/dispatch helper is shared with worker re-entry (recorded in the plan's C8).
 - `narrow_goal_label` returning `None` on `continue` (`engine.py:5966`) is reachable only through a fence on the commitment label's sources or a CAS failure that lands between the caller's own checks and the narrowing. Both are races already guarded by the turn-abort and fence re-checks; no deterministic producer exists without patching internals. A goal-version change between batch calls likewise has no producer other than cancellation, which is covered.
+
+## 7. C1 output-site inventory (delivery authorization)
+
+Every engine release path goes through `OutputCoordinator`; no adapter is called directly (`main.py` and `sensory/text_sim.py` only register sinks). Since C1, `emit()` builds a `DeliveryAuthorization` (destination, purpose, audience revision, effective label, source IDs, optional abort handle) and re-validates it before **each** sink. `emit_stream_delta()` re-validates its stream registration before each stream sink, not only once per chunk. A failed check stops later sinks and skips the Efference Copy; sinks that already accepted the content are not retracted.
+
+| Line (C1) | Method | Kind | Lifecycle handle passed | Why |
+| :--- | :--- | :--- | :--- | :--- |
+| `1716`, `1772` | `handle_percept` (cancel / confirmation control replies) | chat | none | Control acknowledgements must not inherit the turn they cancel. |
+| `3037` | foreground fallback clarify | chat | `turn_abort` | Turn-owned reply. |
+| `3247` | foreground receipt reply (§2 region C1) | chat | `turn_abort` | L1-P3: also an explicit abort/fence check after the receipt trace and the outcome-based goal transition (a CAS that cannot leave a cancelled or purged status), before the reply. |
+| `3318` | foreground `ack_and_work` ack | chat | `turn_abort` | Turn-owned; the existing pre-submit re-check still guards job submission. |
+| `3411` | foreground tool-free reply (§2 region C2) | chat | `turn_abort` | Turn-owned. |
+| `3741`, `3973` | private watch nudges | nudge | none | Own lifecycle; routed to `dm:<owner>`. |
+| `4160` | `_deliberate_with_optional_stream` stream deltas | stream | stream `abort_ev` | `turn_abort` is already bridged into the stream abort event. |
+| `4394`, `4527`, `4584` | `_handle_forget_request` replies | chat | none | Forget acknowledgements; their own fences apply. |
+| `4748` | reminder delivery | reminder | none | Reminder lifecycle (DUE until delivered); SpeechStop text fallback unchanged. |
+| `5497`, `5566` | worker re-entry receipt / reply (§2 regions C3 / C4) | chat | `turn_abort` | Goal-registered re-entry abort. |
+| `5661`, `5759`, `5800`, `5830`, `5885` | confirmation prompts and shortcut replies | chat | none | Control replies; must not inherit an aborted turn. |
+
+Tests: `tests/test_c1_delivery_authorization.py` (authorized delivery; roster, capture-policy, purge and abort between sinks; pre-dispatch roster, purge, abort and expiry; expiry between sinks; observed-revision binding without an expected revision; per-stream-sink revalidation; SpeechStop between sinks), the L1-P3 and R-OUT1 regressions in `tests/test_c0_known_defects.py`, and the existing cancel-acknowledgement test `tests/test_phase1_v23_pass5_fixes.py::test_pass5_high1_singular_cancel_aborts_live_executive_decode_alice_and_bob` (cancel during a live decode still acknowledges).
+

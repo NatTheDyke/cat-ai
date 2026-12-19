@@ -1,10 +1,10 @@
 """
 C0 known-defect regressions (docs/phase2_runtime_refactor_plan.md §4, C0).
 
-Each test asserts the CORRECT behavior and is marked `xfail(strict=True)` against the
-baseline. The fix commit named in each marker must remove the marker; an unexpected pass
-fails the suite so a fix can never land silently. These tests characterize defective
-baseline behavior; they are not an endorsement of it.
+Each test asserts the CORRECT behavior. Open defects are marked `xfail(strict=True)`; the
+fix commit named in each marker must remove it, and an unexpected pass fails the suite so a
+fix can never land silently. Tests whose defect is fixed stay here as plain regressions
+(L1-P3 and R-OUT1, fixed in C1).
 """
 
 from __future__ import annotations
@@ -210,17 +210,10 @@ async def test_r_iso1_restricted_pass_escalate_defers_goal_creation(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# L1-P3: cancellation during the receipt trace still emits a late receipt reply
+# L1-P3 (fixed in C1): cancellation during the receipt trace must not emit a late reply
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "L1-P3: no turn_abort / fence re-check between record_trace(executive_receipt_reply) "
-        "and output.emit (engine.py:3174-3252). Remove in C1."
-    ),
-)
 async def test_l1_p3_cancel_during_receipt_trace_emits_no_late_reply(tmp_path: Path) -> None:
     t0 = utc_now() - timedelta(minutes=5)
     harness = _SlotRoutedMockHarness(
@@ -296,18 +289,10 @@ async def test_l1_p3_cancel_during_receipt_trace_emits_no_late_reply(tmp_path: P
 
 
 # ---------------------------------------------------------------------------
-# R-OUT1: audience change between adapter sinks does not stop the second sink
+# R-OUT1 (fixed in C1): an audience change between adapter sinks stops the second sink
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "R-OUT1: OutputCoordinator.emit validates audience revision / fences / expiry once, "
-        "then loops over sinks checking only _stopped_streams (output/coordinator.py:524-545). "
-        "Remove in C1."
-    ),
-)
 async def test_r_out1_roster_change_between_sinks_blocks_second_sink(tmp_path: Path) -> None:
     t0 = utc_now() - timedelta(minutes=5)
     harness = _SlotRoutedMockHarness(

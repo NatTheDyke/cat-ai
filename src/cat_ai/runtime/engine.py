@@ -3047,6 +3047,7 @@ class CognitiveEngine:
                 retention_expires_at=broad_bundle.effective_label.content_expires_at,
                 allowed_scopes=output_allowed_scopes,
                 now=percept.timestamp,
+                abort_event=turn_abort,
             )
 
         if active_goal is None or turn_abort.is_set():
@@ -3220,6 +3221,14 @@ class CognitiveEngine:
             ):
                 await self._update_goal_status(active_goal.goal_id, "cancelled")
 
+            # L1-P3: cancellation, purge or an audience change may land during the receipt trace
+            # write. The outcome-based transition above is a CAS from an active status, so it
+            # cannot resurrect a cancelled or purged goal; the reply must not go out at all.
+            if turn_abort.is_set() or self.privacy.any_parent_fenced(
+                [*receipt_trace_ctx_ids, str(active_goal.goal_id)]
+            ):
+                return None
+
             eff_receipt_label = (
                 receipt_label
                 if commitment_isolated
@@ -3249,6 +3258,7 @@ class CognitiveEngine:
                 retention_expires_at=eff_receipt_label.content_expires_at,
                 allowed_scopes=output_allowed_scopes,
                 now=percept.timestamp,
+                abort_event=turn_abort,
             )
 
         # Async Slot 2 Worker Dispatch (`AckAndWorkOutput`): CAS awaiting_worker, emit safe ack,
@@ -3318,6 +3328,7 @@ class CognitiveEngine:
                     retention_expires_at=eff_label.content_expires_at,
                     allowed_scopes=output_allowed_scopes,
                     now=percept.timestamp,
+                    abort_event=turn_abort,
                 )
 
             # M3: Re-verify live goal status/version & abort_ev right before spawning Slot 2 workers!
@@ -3410,6 +3421,7 @@ class CognitiveEngine:
                 retention_expires_at=eff_label.content_expires_at,
                 allowed_scopes=output_allowed_scopes,
                 now=percept.timestamp,
+                abort_event=turn_abort,
             )
         return None
 
@@ -5497,6 +5509,7 @@ class CognitiveEngine:
                             retention_expires_at=out_label.content_expires_at,
                             allowed_scopes=allowed_scopes,
                             now=now,
+                            abort_event=turn_abort,
                         )
                         return
 
@@ -5564,6 +5577,7 @@ class CognitiveEngine:
                             retention_expires_at=out_label.content_expires_at,
                             allowed_scopes=allowed_scopes,
                             now=now,
+                            abort_event=turn_abort,
                         )
                 finally:
                     self._unregister_goal_abort(goal_id, turn_abort)

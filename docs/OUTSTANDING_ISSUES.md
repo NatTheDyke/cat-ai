@@ -81,6 +81,8 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 
 ### 3.1 `[LOW]` `L1-P3` — Narrow Post-Receipt Cancellation Window on Main-Turn `ExecuteToolsOutput`
 
+- **Status:** **Fixed in Phase 2 refactor C1** ([phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)). An abort/fence re-check follows the receipt trace write and the outcome-based goal transition (a CAS from an active status, so a cancelled or purged goal is never resurrected), before the reply, and the reply's `emit()` carries the turn abort handle, re-checked before every sink. Regression: `tests/test_c0_known_defects.py::test_l1_p3_cancel_during_receipt_trace_emits_no_late_reply`.
+
 - **Location:** `src/cat_ai/runtime/engine.py:3174-3252`
 - **Detail:** If a `CancelGoalSignal` arrives during the narrow `await self.store.record_trace(stage="executive_receipt_reply", ...)` window *after* tool execution and receipt deliberation have already finished, `_update_goal_status` at line `3210` preserves `goals.status = 'cancelled'` in SQLite without resurrection, **but** line `3238` invokes `self.output.emit(...)` without re-checking `turn_abort.is_set()`, emitting one late receipt summary string. (Both `RespondOutput` at line `3383` and worker re-entry at line `5468` already re-check `turn_abort.is_set()`.)
 - **Fix (2 lines):** Add `if turn_abort.is_set() or self.privacy.any_parent_fenced([*receipt_source_ids, str(active_goal.goal_id)]): return None` immediately before `self.output.emit(...)` at `engine.py:3238` (and verify `_update_goal_status` succeeded when transitioning active goals).

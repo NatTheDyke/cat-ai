@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -51,6 +52,27 @@ logger = logging.getLogger(__name__)
 OutputSink = Callable[[OutgoingAction], Awaitable[None]]
 StreamDeltaSink = Callable[[str, str], Awaitable[None]]  # (target_stream_id, delta_text)
 StreamEndSink = Callable[[str, bool], Awaitable[None]]  # (target_stream_id, was_aborted)
+
+
+@dataclass(frozen=True)
+class DeliveryAuthorization:
+    """
+    Snapshot of what authorized one `emit()` (Phase 2 refactor plan §5.3).
+
+    A claim to re-validate before every adapter send, not a capability that stays valid: the
+    coordinator re-checks it against current fences, audience revision, expiry and the caller's
+    abort handle before each sink. Content an adapter has already accepted is not recalled.
+    """
+
+    target_stream_id: str
+    purpose: Literal["chat", "reminder", "nudge"]
+    audience_revision: int
+    label: InformationLabel
+    allowed_scopes: tuple[str, ...] | None
+    source_ids: tuple[str, ...]
+    abort_event: asyncio.Event | None
+    issued_at: datetime
+    issued_monotonic: float
 
 
 @dataclass
@@ -176,6 +198,46 @@ class OutputCoordinator:
     def _has_aborted_stream(self, stream_id: str) -> bool:
         streams = self._active_streams.get(stream_id)
         return bool(streams) and any(s.aborted_by_speech_stop for s in streams.values())
+
+    def _authorization_violation(self, auth: DeliveryAuthorization) -> str | None:
+        """Return why `auth` no longer holds, or None if delivery may proceed (plan §5.3)."""
+        if auth.abort_event is not None and auth.abort_event.is_set():
+            return "aborted"
+        if auth.source_ids and self._privacy.any_parent_fenced(list(auth.source_ids)):
+            return "purge_fenced"
+        if self._world_state.get_audience_revision(auth.target_stream_id) != auth.audience_revision:
+            return "audience_revision_changed"
+        if auth.allowed_scopes is not None and not label_permitted_for_audience(
+            auth.label, auth.allowed_scopes
+        ):
+            return "audience_scope"
+        elapsed = timedelta(seconds=time.monotonic() - auth.issued_monotonic)
+        if not label_not_expired(auth.label, now=auth.issued_at + elapsed):
+            return "expired"
+        return None
+
+    def _entry_violation(self, stream_id: str, entry: _ActiveStream) -> str | None:
+        """Chunk/sink-boundary re-validation of an active stream registration."""
+        if entry.abort_event.is_set():
+            return "aborted"
+        if (
+            entry.audience_revision is not None
+            and self._world_state.get_audience_revision(stream_id) != entry.audience_revision
+        ):
+            return "audience_revision_changed"
+        if self._entry_is_fenced(entry):
+            return "purge_fenced"
+        if (
+            entry.label is not None
+            and entry.allowed_scopes is not None
+            and not label_permitted_for_audience(entry.label, entry.allowed_scopes)
+        ):
+            return "audience_scope"
+        if entry.label is not None and not label_not_expired(
+            entry.label, now=utc_now() + entry.clock_offset
+        ):
+            return "expired"
+        return None
 
     def _entry_is_fenced(self, entry: _ActiveStream) -> bool:
         check_ids = list(entry.source_event_ids)
@@ -353,26 +415,7 @@ class OutputCoordinator:
         if entry is not None:
             if entry.abort_event.is_set():
                 return False
-            if (
-                entry.audience_revision is not None
-                and self._world_state.get_audience_revision(stream_id) != entry.audience_revision
-            ):
-                await self._abort_active_entry(stream_id, entry)
-                return False
-            if self._entry_is_fenced(entry):
-                await self._abort_active_entry(stream_id, entry)
-                return False
-            if (
-                entry.label is not None
-                and entry.allowed_scopes is not None
-                and not label_permitted_for_audience(entry.label, entry.allowed_scopes)
-            ):
-                await self._abort_active_entry(stream_id, entry)
-                return False
-            if (
-                entry.label is not None
-                and not label_not_expired(entry.label, now=utc_now() + entry.clock_offset)
-            ):
+            if self._entry_violation(stream_id, entry) is not None:
                 await self._abort_active_entry(stream_id, entry)
                 return False
         elif turn_token is not None or stream_id in self._stopped_streams:
@@ -382,8 +425,13 @@ class OutputCoordinator:
             return True
 
         for sink in self._stream_sinks:
-            if entry is not None and entry.abort_event.is_set():
-                return False
+            # Re-validate before every sink, not once per chunk (plan §5.3, R-OUT1).
+            if entry is not None:
+                if entry.abort_event.is_set():
+                    return False
+                if self._entry_violation(stream_id, entry) is not None:
+                    await self._abort_active_entry(stream_id, entry)
+                    return False
             await sink(stream_id, delta)
         return True
 
@@ -420,11 +468,17 @@ class OutputCoordinator:
         retention_expires_at: datetime | None = None,
         allowed_scopes: tuple[str, ...] | None = None,
         now: datetime | None = None,
+        abort_event: asyncio.Event | None = None,
     ) -> OutgoingAction | None:
         """
         Emit an OutgoingAction with audience/label/expiry/fence revalidation, playback vs. reminder
         delivery separation (HIGH-6 / P8), sink failure detection, verbatim_block preservation,
         and labelled Efference Copy persistence (CRITICAL-1 / ADD-3 / C7.2).
+
+        The checks are captured as a `DeliveryAuthorization` and re-validated before every
+        sink, together with `abort_event` (the caller's turn or goal lifecycle handle, if any).
+        Once any check fails, no further sink receives the action and no Efference Copy is
+        recorded; sinks that already received it are not retracted (plan §5.3).
         """
         effective_now = now or utc_now()
 
@@ -467,6 +521,24 @@ class OutputCoordinator:
         if not label_not_expired(eff_label, now=effective_now):
             return None
 
+        auth = DeliveryAuthorization(
+            target_stream_id=target_stream_id,
+            purpose=delivery_kind,
+            audience_revision=(
+                expected_audience_revision
+                if expected_audience_revision is not None
+                else sit.audience_revision
+            ),
+            label=eff_label,
+            allowed_scopes=allowed_scopes,
+            source_ids=tuple(src_ids),
+            abort_event=abort_event,
+            issued_at=effective_now,
+            issued_monotonic=time.monotonic(),
+        )
+        if self._authorization_violation(auth) is not None:
+            return None
+
         # HIGH-6 / P8: Separate SpeechStop playback suppression from reminder delivery lifecycle
         using_text_fallback = False
         if target_stream_id in self._stopped_streams:
@@ -500,6 +572,9 @@ class OutputCoordinator:
             if not self._text_sinks:
                 delivered_ok = False
             for text_sink in self._text_sinks:
+                if self._authorization_violation(auth) is not None:
+                    delivered_ok = False
+                    break
                 try:
                     await text_sink(out_action)
                 except Exception as exc:  # noqa: BLE001 - fail closed on adapter sink failure (P8)
@@ -525,6 +600,13 @@ class OutputCoordinator:
                 for sink in target_sinks:
                     if target_stream_id in self._stopped_streams:
                         stopped_mid_emit = True
+                        delivered_ok = False
+                        break
+                    violation = self._authorization_violation(auth)
+                    if violation is not None:
+                        logger.debug(
+                            "Stopped emit to %s before sink: %s", target_stream_id, violation
+                        )
                         delivered_ok = False
                         break
                     try:
