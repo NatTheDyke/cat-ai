@@ -1,18 +1,37 @@
 """
-SQLite-persisted AttentionAgendaManager (ARCHITECTURE.md v2.2 §5.1 & §8.2).
+SQLite-persisted AttentionAgendaManager (ARCHITECTURE.md v2.3 §5.1 & §8.2, M9).
 
-Maintains a bounded list (<=12) of WatchItems with cooldown (`fired_at`) and expiration
-(`expires_at`), recovered cleanly across restarts and evictable by PrivacyManager.
+Maintains a bounded list (<=12) of WatchItems with serialized lock-protected cap enforcement,
+priority-preserving deterministic eviction, cooldown (`fired_at`), and expiration (`expires_at`),
+recovered cleanly across restarts and evictable by PrivacyManager.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+import asyncio
+from datetime import UTC, datetime
 from uuid import UUID
 
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import utc_now
 from cat_ai.schemas.state import AttentionAgenda, SituationalState, WatchItem
+from cat_ai.security.context_assembler import label_permitted_for_audience
+
+_PRIORITY_RANK: dict[str, int] = {"low": 0, "normal": 1, "high": 2}
+_MAX_UTC_DT = datetime.max.replace(tzinfo=UTC)
+
+
+def _eviction_key(item: WatchItem) -> tuple[int, datetime, datetime, str]:
+    """
+    Deterministic eviction key (smallest item is evicted first):
+    lowest priority first -> soonest `expires_at` (None last) -> oldest `created_at` -> watch_id.
+    """
+    return (
+        _PRIORITY_RANK[item.priority],
+        item.expires_at if item.expires_at is not None else _MAX_UTC_DT,
+        item.created_at if item.created_at is not None else _MAX_UTC_DT,
+        str(item.watch_id),
+    )
 
 
 class AttentionAgendaManager:
@@ -22,60 +41,137 @@ class AttentionAgendaManager:
         self._store = store
         self._max_items = max_items
         self._items: dict[UUID, WatchItem] = {}
+        self._lock = asyncio.Lock()
+        self._pending_evictions: set[str] = set()
 
     async def load_from_store(self, now: datetime | None = None) -> None:
-        """Restore persisted non-tombstoned, non-expired WatchItems on startup/restart (M4)."""
-        ts = now or utc_now()
-        self._items.clear()
-        priority_rank = {"high": 0, "normal": 1, "low": 2}
-        loaded: list[WatchItem] = []
-        for item in await self._store.list_watch_items():
-            if item.expires_at is not None and item.expires_at <= ts:
-                continue
-            loaded.append(item)
-        loaded.sort(key=lambda w: (priority_rank[w.priority], str(w.watch_id)))
-        for item in loaded[: self._max_items]:
-            self._items[item.watch_id] = item
+        """Restore persisted non-tombstoned, non-expired WatchItems on startup/restart (M4, M9)."""
+        async with self._lock:
+            try:
+                ts = now or utc_now()
+                self._items.clear()
+                loaded: list[WatchItem] = []
+                for item in await self._store.list_watch_items():
+                    if item.expires_at is not None and item.expires_at <= ts:
+                        continue
+                    if (
+                        str(item.watch_id) in self._pending_evictions
+                        or (
+                            item.source_event_id is not None
+                            and str(item.source_event_id) in self._pending_evictions
+                        )
+                        or (
+                            item.source_goal_id is not None
+                            and str(item.source_goal_id) in self._pending_evictions
+                        )
+                    ):
+                        continue
+                    loaded.append(item)
+                if self._max_items <= 0:
+                    return
+                if len(loaded) > self._max_items:
+                    loaded.sort(key=_eviction_key)
+                    loaded = loaded[len(loaded) - self._max_items :]
+                for item in loaded:
+                    self._items[item.watch_id] = item
+            finally:
+                self._pending_evictions.clear()
 
-    async def add_watch_item(self, item: WatchItem) -> WatchItem:
-        """Persist a new WatchItem, enforcing the hard cap of max_items (M4)."""
-        fenced_ids = [
-            str(item.watch_id),
-            str(item.source_goal_id) if item.source_goal_id else None,
-            str(item.source_event_id) if item.source_event_id else None,
-        ]
-        persisted = await self._store.upsert_watch_item(item)
-        if not persisted:
-            self._items.pop(item.watch_id, None)
-            return item
+    async def add_watch_item(
+        self,
+        item: WatchItem,
+        *,
+        now: datetime | None = None,
+    ) -> WatchItem | None:
+        """
+        Persist a WatchItem under `self._lock`, enforcing the hard cap of `max_items` (M4, M9):
+        - Stamps `created_at` when unset.
+        - Never evicts a strictly higher-priority existing item for a lower-priority incoming item
+          (rejects incoming item and returns `None` without writing to SQLite).
+        - Among lowest-priority eviction candidates, tie-breaks deterministically by
+          `(priority_rank, expires_at or max_dt, created_at or max_dt, str(watch_id))`.
+        """
+        async with self._lock:
+            try:
+                existing = self._items.get(item.watch_id)
+                if item.created_at is None:
+                    stamped_created = (
+                        existing.created_at
+                        if (existing is not None and existing.created_at is not None)
+                        else (now or utc_now())
+                    )
+                    item = item.model_copy(update={"created_at": stamped_created})
 
-        if len(self._items) >= self._max_items and item.watch_id not in self._items:
-            # Drop lowest-priority oldest item from RAM AND tombstone in SQLite so it never resurrects (M4)
-            priority_rank = {"high": 0, "normal": 1, "low": 2}
-            victim = max(
-                self._items.values(),
-                key=lambda w: (priority_rank[w.priority], str(w.watch_id)),
-            )
-            self._items.pop(victim.watch_id, None)
-            await self._store.tombstone_watch_item(victim.watch_id)
+                fenced_ids = [
+                    str(item.watch_id),
+                    str(item.source_goal_id) if item.source_goal_id else None,
+                    str(item.source_event_id) if item.source_event_id else None,
+                ]
+                if self._store.is_fenced(fenced_ids):
+                    self._items.pop(item.watch_id, None)
+                    return None
 
-        if item.source_event_id is not None:
-            await self._store.add_derivation_edge(
-                parent_id=str(item.source_event_id),
-                parent_kind="short_term_event",
-                child_id=str(item.watch_id),
-                child_kind="watch_item",
-            )
-        if item.source_goal_id is not None:
-            await self._store.add_derivation_edge(
-                parent_id=str(item.source_goal_id),
-                parent_kind="goal",
-                child_id=str(item.watch_id),
-                child_kind="watch_item",
-            )
-        if not self._store.is_fenced(fenced_ids):
-            self._items[item.watch_id] = item
-        return item
+                victim: WatchItem | None = None
+                if item.watch_id not in self._items:
+                    if self._max_items <= 0:
+                        return None
+                    if len(self._items) >= self._max_items:
+                        victim = min(self._items.values(), key=_eviction_key)
+                        if _PRIORITY_RANK[victim.priority] > _PRIORITY_RANK[item.priority]:
+                            return None
+
+                persisted = await self._store.upsert_watch_item(item)
+                if not persisted:
+                    self._items.pop(item.watch_id, None)
+                    return None
+
+                if victim is not None:
+                    # Drop lowest-priority oldest/soonest-expiring victim from RAM AND SQLite (M4, M9)
+                    self._items.pop(victim.watch_id, None)
+                    await self._store.tombstone_watch_item(victim.watch_id)
+
+                if item.source_event_id is not None:
+                    await self._store.add_derivation_edge(
+                        parent_id=str(item.source_event_id),
+                        parent_kind="short_term_event",
+                        child_id=str(item.watch_id),
+                        child_kind="watch_item",
+                    )
+                if item.source_goal_id is not None:
+                    await self._store.add_derivation_edge(
+                        parent_id=str(item.source_goal_id),
+                        parent_kind="goal",
+                        child_id=str(item.watch_id),
+                        child_kind="watch_item",
+                    )
+
+                evicted_concurrently = any(
+                    fid in self._pending_evictions for fid in fenced_ids if fid
+                )
+                if self._store.is_fenced(fenced_ids) or evicted_concurrently:
+                    self._items.pop(item.watch_id, None)
+                    return None
+
+                self._items[item.watch_id] = item
+                return item
+            finally:
+                self._pending_evictions.clear()
+
+    async def remove_watch_item(
+        self,
+        watch_id: UUID,
+        *,
+        tombstone: bool = True,
+    ) -> WatchItem | None:
+        """Remove a WatchItem from RAM (and optionally tombstone in SQLite) under `self._lock`."""
+        async with self._lock:
+            try:
+                removed = self._items.pop(watch_id, None)
+                if tombstone:
+                    await self._store.tombstone_watch_item(watch_id)
+                return removed
+            finally:
+                self._pending_evictions.clear()
 
     async def mark_fired(
         self,
@@ -85,20 +181,28 @@ class AttentionAgendaManager:
         persist: bool = True,
     ) -> WatchItem | None:
         """Stamp fired_at in RAM (and SQLite unless persist=False for NO_STORE turns)."""
-        item = self._items.get(watch_id)
-        if item is None:
-            return None
-        ts = now or utc_now()
-        updated = item.model_copy(update={"fired_at": ts})
-        self._items[watch_id] = updated
-        if persist:
-            await self._store.mark_watch_item_fired(watch_id, fired_at=ts)
-        return updated
+        async with self._lock:
+            try:
+                item = self._items.get(watch_id)
+                if item is None:
+                    return None
+                ts = now or utc_now()
+                updated = item.model_copy(update={"fired_at": ts})
+                if persist:
+                    await self._store.mark_watch_item_fired(watch_id, fired_at=ts)
+                if str(watch_id) in self._pending_evictions or self._store.is_fenced(
+                    [str(watch_id)]
+                ):
+                    self._items.pop(watch_id, None)
+                    return None
+                self._items[watch_id] = updated
+                return updated
+            finally:
+                self._pending_evictions.clear()
 
     def active_agenda(self, *, now: datetime | None = None) -> AttentionAgenda:
         """Return non-expired, non-cooldown WatchItems (including private items for Stage 1)."""
         ts = now or utc_now()
-        priority_rank = {"high": 0, "normal": 1, "low": 2}
         eligible: list[WatchItem] = []
         for item in self._items.values():
             if item.expires_at is not None and item.expires_at <= ts:
@@ -108,7 +212,13 @@ class AttentionAgendaManager:
                 if elapsed < item.cooldown_sec:
                     continue
             eligible.append(item)
-        eligible.sort(key=lambda w: (priority_rank[w.priority], str(w.watch_id)))
+        eligible.sort(
+            key=lambda w: (
+                -_PRIORITY_RANK[w.priority],
+                w.created_at if w.created_at is not None else _MAX_UTC_DT,
+                str(w.watch_id),
+            )
+        )
         return AttentionAgenda(items=tuple(eligible[: self._max_items]), updated_at=ts)
 
     def eligible_agenda(
@@ -161,11 +271,20 @@ class AttentionAgendaManager:
                     continue
             elif allowed_set is not None and scope not in allowed_set:
                 continue
+            if (
+                item.label is not None
+                and allowed_scopes is not None
+                and not scope.startswith("private:")
+                and not label_permitted_for_audience(item.label, allowed_scopes)
+            ):
+                continue
             filtered.append(item)
         return AttentionAgenda(items=tuple(filtered), updated_at=active.updated_at)
 
     def evict_ids(self, purged_ids: set[str], *, cascade: bool = True) -> int:
-        """Drop any tombstoned watch items from RAM immediately."""
+        """Drop any tombstoned watch items from RAM immediately (sync-safe for purge hooks)."""
+        if self._lock.locked():
+            self._pending_evictions.update(purged_ids)
         to_remove = [
             wid
             for wid, w in self._items.items()
@@ -181,3 +300,8 @@ class AttentionAgendaManager:
         for wid in to_remove:
             self._items.pop(wid, None)
         return len(to_remove)
+
+    async def evict_ids_async(self, purged_ids: set[str], *, cascade: bool = True) -> int:
+        """Lock-serialized async variant of `evict_ids` (M9)."""
+        async with self._lock:
+            return self.evict_ids(purged_ids, cascade=cascade)

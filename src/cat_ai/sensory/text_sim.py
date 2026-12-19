@@ -1,6 +1,12 @@
 """
 Interactive Multi-Speaker Ambient Room & Private DM CLI Simulator (cat-ai-sim).
 
+Concurrent v2.3 input loop (ADD-4 / P10):
+- Percepts are dispatched via `engine.submit_percept(percept)` instead of blocking
+  the CLI prompt behind slow Executive decode or MCP calls, so typing `@cat quiet`,
+  `@cat cancel`, `@cat yes`, or `/forget` while the Executive is decoding immediately
+  invokes the fast Stage 0 control / interrupt lane.
+
 Commands:
   alice: <message>          Speak as Alice in the current room
   bob: <message>            Speak as Bob in the current room
@@ -10,6 +16,7 @@ Commands:
   /capture <mode>           Set stream CapturePolicy (normal | private_only | no_store)
   /watch <owner> <h1,h2> | <desc>  Register a WatchItem in AttentionAgenda
   /forget [N]               Atomically purge last N events + derived state in current stream
+  /resume                   Clear SpeechStop playback suppression & deliver due reminders
   /state                    Show WorldState present snapshot & active WatchItems
   /goals                    Show active goals & pending confirmations
   /quit                     Shut down cleanly
@@ -19,27 +26,40 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from rich.console import Console
 
 from cat_ai.runtime.engine import CognitiveEngine
+from cat_ai.runtime.llama_client import LlamaServerClient
 from cat_ai.schemas.common import CapturePolicy, Modality, utc_now
 from cat_ai.schemas.executive import OutgoingAction
 from cat_ai.schemas.perception import AttentionSignals, Percept, SourceHint
 from cat_ai.schemas.state import WatchItem
+
+LineReader = Callable[[str], Awaitable[str]]
+
+
+async def _default_read_line(prompt: str) -> str:
+    return await asyncio.to_thread(input, prompt)
 
 
 async def run_cli_simulator(
     *,
     db_path: Path,
     config_dir: Path,
+    read_line: LineReader | None = None,
+    llama_client: LlamaServerClient | None = None,
+    console: Console | None = None,
 ) -> None:
-    console = Console()
+    console = console or Console()
+    line_reader = read_line or _default_read_line
     current_stream = "room:living_room"
 
     stream_open: dict[str, bool] = {}
     stream_buf: dict[str, list[str]] = {}
+    dispatched_tasks: set[asyncio.Task[OutgoingAction | None]] = set()
 
     async def _print_delta(stream_id: str, delta: str) -> None:
         if not stream_open.get(stream_id):
@@ -58,8 +78,6 @@ async def run_cli_simulator(
         if stream_open.pop(action.target_stream_id, False):
             streamed_text = "".join(stream_buf.pop(action.target_stream_id, []))
             console.print("")  # Finish streamed line
-            # Review HIGH-3: if post-stream verification replaced the text (e.g. ungrounded claim),
-            # print the correction visibly instead of swallowing it!
             if action.text and action.text != streamed_text:
                 console.print(
                     f"[bold yellow]cat-ai correction -> {action.target_stream_id}[/bold yellow]: "
@@ -73,7 +91,18 @@ async def run_cli_simulator(
         if action.verbatim_block:
             console.print(action.verbatim_block)
 
-    async with CognitiveEngine(db_path=db_path, config_dir=config_dir) as engine:
+    def _on_task_done(task: asyncio.Task[OutgoingAction | None]) -> None:
+        dispatched_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            console.print(f"[bold red]cat-ai turn error:[/bold red] {exc}")
+
+    exited_via_eof = False
+    async with CognitiveEngine(
+        db_path=db_path, config_dir=config_dir, llama_client=llama_client
+    ) as engine:
         engine.register_stream_sink(_print_delta, on_end=_on_stream_end)
         engine.register_output_sink(_print_output)
         engine.configure_stream(current_stream, audience_mode="partial_unknown")
@@ -81,16 +110,17 @@ async def run_cli_simulator(
             "dm:alice", audience_mode="private_dm", known_audience_ids=("alice",)
         )
 
-        console.print("[bold cyan]cat-ai Phase 1 Multi-Speaker Room Simulator[/bold cyan]")
+        console.print("[bold cyan]cat-ai Phase 1 Multi-Speaker Room Simulator (v2.3)[/bold cyan]")
         console.print(
             "Format: `alice: hello` | `/dm alice: secret` | `/watch alice wed,drinks | Paper due Wed` "
-            "| `/forget` | `/state` | `/goals` | `/quit`"
+            "| `/forget` | `/resume` | `/state` | `/goals` | `/quit`"
         )
 
         while True:
             try:
-                raw = await asyncio.to_thread(input, f"[{current_stream}] > ")
+                raw = await line_reader(f"[{current_stream}] > ")
             except (EOFError, KeyboardInterrupt):
+                exited_via_eof = True
                 break
             line = raw.strip()
             if not line:
@@ -100,13 +130,17 @@ async def run_cli_simulator(
             if line.startswith("/room "):
                 name = line.split(maxsplit=1)[1].strip()
                 current_stream = name if ":" in name else f"room:{name}"
-                engine.configure_stream(current_stream, audience_mode="partial_unknown")
+                await engine.update_stream_config(current_stream, audience_mode="partial_unknown")
                 console.print(f"Switched to {current_stream}")
                 continue
             if line.startswith("/capture "):
                 mode = CapturePolicy(line.split(maxsplit=1)[1].strip())
-                engine.configure_stream(current_stream, capture_policy=mode)
+                await engine.update_stream_config(current_stream, capture_policy=mode)
                 console.print(f"Set {current_stream} capture_policy={mode.value}")
+                continue
+            if line == "/resume":
+                delivered = await engine.resume_stream_playback(current_stream)
+                console.print(f"Resumed playback on {current_stream} (delivered {delivered} due reminder(s))")
                 continue
             if line == "/state":
                 console.print(engine.world_state.format_present_snapshot(current_stream))
@@ -135,7 +169,11 @@ async def run_cli_simulator(
                 head, desc = line[7:].split("|", maxsplit=1)
                 head_parts = head.strip().split()
                 owner = head_parts[0].lower()
-                hints = tuple(h.strip() for h in head_parts[1].split(",") if h.strip()) if len(head_parts) > 1 else ()
+                hints = (
+                    tuple(h.strip() for h in head_parts[1].split(",") if h.strip())
+                    if len(head_parts) > 1
+                    else ()
+                )
                 item = WatchItem(
                     owner_person_id=owner,
                     visibility_scope=f"private:{owner}",
@@ -163,7 +201,7 @@ async def run_cli_simulator(
             text = text.strip()
             if is_dm:
                 stream_id = f"dm:{speaker}"
-                engine.configure_stream(
+                await engine.update_stream_config(
                     stream_id, audience_mode="private_dm", known_audience_ids=(speaker,)
                 )
 
@@ -171,11 +209,25 @@ async def run_cli_simulator(
                 timestamp=utc_now(),
                 stream_id=stream_id,
                 modality=Modality.TEXT,
-                source=SourceHint(channel="cli_sim", external_id=speaker, display_name=speaker.title()),
+                source=SourceHint(
+                    channel="cli_sim", external_id=speaker, display_name=speaker.title()
+                ),
                 content=text,
                 signals=AttentionSignals(is_private_channel=is_dm),
             )
-            await engine.handle_percept(percept)
+            # Non-blocking dispatch: immediately return to prompt so interrupts execute mid-decode!
+            task = await engine.submit_percept(percept)
+            dispatched_tasks.add(task)
+            task.add_done_callback(_on_task_done)
+
+        if exited_via_eof:
+            await engine.wait_idle()
+        else:
+            for task in list(dispatched_tasks):
+                if not task.done():
+                    task.cancel()
+            if dispatched_tasks:
+                await asyncio.gather(*dispatched_tasks, return_exceptions=True)
 
 
 def cli_main() -> None:

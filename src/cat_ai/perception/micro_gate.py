@@ -4,6 +4,7 @@ Stage 1 1-Token Pre-Sampling Logprob Micro-Gate on Pinned Slot 0 (ARCHITECTURE.m
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -134,6 +135,7 @@ class MicroGate:
         recent_history: tuple[str, ...],
         agenda: AttentionAgenda,
         in_active_latch: bool,
+        abort_event: asyncio.Event | None = None,
     ) -> MicroGateOutput:
         t0 = time.perf_counter()
         messages = build_stage1_messages(
@@ -153,11 +155,28 @@ class MicroGate:
                 enable_thinking=False,
                 logprobs=True,
                 top_logprobs=self._role.top_logprobs or 5,
+                abort_event=abort_event,
                 timeout_sec=self._role.timeout_sec,
             )
         except (httpx.HTTPError, TimeoutError) as exc:
             latency_ms = int((time.perf_counter() - t0) * 1000.0)
             logger.warning("Stage 1 MicroGate inference failed; degrading to silent: %s", exc)
+            return MicroGateOutput(
+                result=MicroGateResult(
+                    decision="S",
+                    prob_silent=1.0,
+                    prob_note=0.0,
+                    prob_engage=0.0,
+                    candidate_mass=0.0,
+                    low_confidence_fallback=False,
+                    triggered_by="logprob_gate",
+                    latency_ms=latency_ms,
+                ),
+                stage1_messages=messages,
+                matched_watch_items=(),
+            )
+        if res.aborted:
+            latency_ms = int((time.perf_counter() - t0) * 1000.0)
             return MicroGateOutput(
                 result=MicroGateResult(
                     decision="S",

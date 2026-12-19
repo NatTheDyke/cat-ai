@@ -1262,7 +1262,7 @@ async def test_high5_nostore_reconcile_and_watch_no_sqlite_writes_plus_situation
 ) -> None:
     db_path = tmp_path / "h5.db"
     script1 = [
-        # Turn 1: NO_STORE room triggers timeout on home.set_thermostat -> read-back reconciliation!
+        # Turn 1a: NO_STORE room attempts home.set_thermostat write -> declined by Durable Side-Effect Gate!
         {"json": _stage2_json(topic_summary="Set thermostat")},
         {
             "json": {
@@ -1276,7 +1276,28 @@ async def test_high5_nostore_reconcile_and_watch_no_sqlite_writes_plus_situation
                 ],
             }
         },
-        {"json": {"stance": "respond", "streamable_reply": "Timed out, checked state."}},
+        {
+            "assert_prompt_contains": "durable_side_effect_blocked_under_no_store",
+            "json": {
+                "stance": "respond",
+                "streamable_reply": "I can't change the thermostat while NO_STORE privacy mode is active.",
+            },
+        },
+        # Turn 1b: NO_STORE room runs READ_ONLY home.get_thermostat -> updates RAM observed_entities, 0 SQLite rows!
+        {"json": _stage2_json(topic_summary="Check thermostat")},
+        {
+            "json": {
+                "stance": "execute_tools",
+                "direct_tool_calls": [
+                    {
+                        "toolset": "home",
+                        "tool_name": "home.get_thermostat",
+                        "arguments": {"room": "living_room"},
+                    }
+                ],
+            }
+        },
+        {"json": {"stance": "respond", "streamable_reply": "Living room thermostat is currently 68F."}},
         # Turn 2: NO_STORE room matches a persisted public WatchItem -> fired_at MUST NOT write to SQLite!
         _gate_e(),
         {"json": _stage2_json(target_kind="person", intent="casual_chat", topic_summary="Trash")},
@@ -1305,13 +1326,27 @@ async def test_high5_nostore_reconcile_and_watch_no_sqlite_writes_plus_situation
         )
         watch_id = watch.watch_id
 
-        # Inject timeout on home.set_thermostat
-        eng1.home_mcp.timeout_after_apply_tools.add("home.set_thermostat")
+        initial_target = eng1.home_mcp.thermostats["living_room"]["target_f"]
+        # v2.3 Durable Side-Effect Gate: NO_STORE blocks thermostat mutation cleanly (0 SQLite writes!)
         out1 = await eng1.handle_percept(
             _percept("alice", "@cat set thermostat to 72", stream_id="room:secret", mention=True)
         )
         assert out1 is not None
-        # Reconciled into RAM, ZERO rows in SQLite observed_entities!
+        assert eng1.home_mcp.thermostats["living_room"]["target_f"] == initial_target
+        cur = await eng1.store.conn.execute("SELECT COUNT(*) FROM observed_entities")
+        assert (await cur.fetchone())[0] == 0
+
+        # READ_ONLY tool still succeeds in NO_STORE, updating RAM only with ZERO SQLite rows!
+        out1b = await eng1.handle_percept(
+            _percept(
+                "alice",
+                "@cat what is the living room thermostat?",
+                stream_id="room:secret",
+                mention=True,
+                offset_sec=2,
+            )
+        )
+        assert out1b is not None
         assert "home.thermostat:living_room" in eng1.world_state.get_situation("room:secret").observed_entities
         cur = await eng1.store.conn.execute("SELECT COUNT(*) FROM observed_entities")
         assert (await cur.fetchone())[0] == 0
@@ -1406,14 +1441,37 @@ async def test_m1_and_m2_multi_confirmation_goal_and_action_cancellation_cleanup
         goal_id = confs[0].goal_id
         assert engine.goals.get_goal(goal_id).status == "awaiting_confirmation"
 
-        # Approve #1 -> goal MUST stay awaiting_confirmation so #2 can succeed!
-        out1 = await engine.handle_percept(_percept("alice", "@cat yes", mention=True, offset_sec=2))
+        # v2.3 P7: Bare "@cat yes" with 2 simultaneous confirmations MUST NOT arbitrarily confirm either!
+        ambig_out = await engine.handle_percept(
+            _percept("alice", "@cat yes", mention=True, offset_sec=1)
+        )
+        assert ambig_out is not None and "Multiple confirmations" in (ambig_out.text or "")
+        assert engine.home_mcp.locks["front"]["locked"] is True
+        assert engine.home_mcp.locks["back"]["locked"] is True
+        assert len(engine.goals.pending_confirmations_for_stream("room:living_room")) == 2
+
+        # Approve #1 via explicit reply_to_message_id -> goal MUST stay awaiting_confirmation so #2 can succeed!
+        p_yes_1 = Percept(
+            timestamp=utc_now() + timedelta(seconds=2),
+            stream_id="room:living_room",
+            modality=Modality.TEXT,
+            source=SourceHint(
+                channel="cli_sim", external_id="alice", display_name="Alice", confidence=1.0
+            ),
+            content="@cat yes",
+            signals=AttentionSignals(
+                direct_mention=True,
+                reply_to_self=True,
+                reply_to_message_id=str(confs[0].confirmation_id),
+            ),
+        )
+        out1 = await engine.handle_percept(p_yes_1)
         assert out1 is not None and "Confirmed and completed" in (out1.text or "")
         assert engine.goals.get_goal(goal_id) is not None
         assert engine.goals.get_goal(goal_id).status == "awaiting_confirmation"
         assert len(engine.goals.pending_confirmations_for_stream("room:living_room")) == 1
 
-        # Approve #2 -> unlocks second door & marks goal completed!
+        # Approve #2 (now unique!) -> unlocks second door & marks goal completed!
         out2 = await engine.handle_percept(_percept("alice", "@cat yes", mention=True, offset_sec=4))
         assert out2 is not None and "Confirmed and completed" in (out2.text or "")
         assert engine.goals.get_goal(goal_id) is None

@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 
 class FrozenModel(BaseModel):
@@ -78,3 +78,48 @@ ProvenanceLevel = Literal[
     "inferred",
     "self_output",
 ]
+
+RetentionClass = Literal["raw", "derived", "approved_ltm"]
+
+
+class ReminderDeliveryState(str, Enum):
+    """Explicit reminder delivery lifecycle separate from playback SpeechStop (v2.3 A3 / P8)."""
+
+    PENDING = "pending"
+    DUE = "due"
+    DELIVERED = "delivered"
+    FAILED = "failed"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+    CANCELLED = "cancelled"
+    PURGED = "purged"
+
+
+class InformationLabel(FrozenModel):
+    """Code-assigned privacy, trust, and retention label for every content fragment (v2.3 A1)."""
+
+    visibility_constraints: tuple[str, ...] = ("public",)
+    capture_policy: CapturePolicy = CapturePolicy.NORMAL
+    provenance: ProvenanceLevel = "user_stated"
+    context_tainted: bool = False
+    retention_class: RetentionClass = "raw"
+    content_expires_at: AwareDatetime | None = None
+    source_ids: tuple[str, ...] = ()
+
+
+class ContextFragment(FrozenModel):
+    """Single content-bearing fragment admitted into a prompt, RAM buffer, or handoff."""
+
+    fragment_id: str
+    kind: str
+    content: str
+    label: InformationLabel
+
+
+class ContextBundle(FrozenModel):
+    """Policy-filtered prompt context bound to an audience_revision snapshot (v2.3 A1)."""
+
+    purpose: str
+    target_stream_id: str
+    audience_revision: int = Field(default=1, ge=1)
+    fragments: tuple[ContextFragment, ...] = ()
+    effective_label: InformationLabel

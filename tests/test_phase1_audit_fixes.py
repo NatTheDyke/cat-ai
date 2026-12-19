@@ -340,8 +340,28 @@ async def test_critical1_low_confidence_spoof_blocked_on_confirm_cancel_forget_a
         )
         assert len(hits) >= 1
 
-        # 8. Genuine verified Alice (1.0) saying "yes" approves and unlocks!
-        ok = await engine.handle_percept(_percept("alice", "yes", confidence=1.0, offset_sec=10))
+        # 8. While untrusted/low-confidence speakers remain in the room window, v2.3 P6-CRIT-1
+        # refuses to approve & announce a "household"-scoped confirmation in front of them;
+        # once the room window has no untrusted speakers present, genuine verified Alice (1.0)
+        # saying "yes" approves and unlocks cleanly!
+        blocked_with_untrusted = await engine.handle_percept(
+            _percept("alice", "yes", confidence=1.0, offset_sec=10)
+        )
+        assert blocked_with_untrusted is not None
+        assert engine.home_mcp.locks["front"]["locked"] is True
+
+        # Clear the untrusted spoof turns from the room's rolling window (stranger left the room)
+        untrusted_ram_ids = {
+            t.event_id
+            for t in engine.world_state.get_recent_turns("room:living_room", limit=20)
+            if not t.is_efference_copy
+            and (
+                t.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
+                or t.identity_confidence < 0.80
+            )
+        }
+        engine.world_state.evict_ids(untrusted_ram_ids, cascade=False)
+        ok = await engine.handle_percept(_percept("alice", "yes", confidence=1.0, offset_sec=12))
         assert ok is not None
         assert engine.home_mcp.locks["front"]["locked"] is False
 
@@ -588,9 +608,10 @@ async def test_critical3_no_store_writes_zero_sqlite_rows_and_forget_evicts_ram(
             assert row is not None and row[0] == 0, f"NO_STORE leaked row(s) into SQLite table {table}!"
 
         assert len(engine.world_state.get_recent_turns("room:secret")) >= 1
-        assert len(engine.personal_mcp._reminders) == 1
+        # v2.3 Durable Side-Effect Gate: NO_STORE cleanly declines durable writes (0 reminders created)
+        assert engine.personal_mcp._reminders == {}
 
-        # Forgetting evicts the ephemeral turn, goal, and reminder from RAM too!
+        # Forgetting evicts the ephemeral turn & goal from RAM too!
         forget_out = await engine.handle_percept(
             _percept("alice", "@cat forget secret code 9911", stream_id="room:secret", mention=True, offset_sec=5)
         )

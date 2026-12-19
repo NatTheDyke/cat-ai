@@ -30,6 +30,7 @@ from cat_ai.runtime.llama_client import LlamaServerClient
 from cat_ai.schemas.common import ActionState, ToolRiskTier
 from cat_ai.schemas.executive import (
     AckAndWorkOutput,
+    ActionRecord,
     AskConfirmOutput,
     ClarifyOutput,
     ExecutiveLLMOutput,
@@ -60,9 +61,15 @@ _NON_ASSERTIVE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Domain-scoped affirmative past-tense completion detectors for multi-tool batches (Pass 3 M6)
+# Domain-scoped affirmative completion detectors covering first-person, coordinated,
+# passive, sentence-start, and clipped-passive claims across BOTH tool-free and tool-using
+# turns (Pass 3 M6, v2.3 M3 / P11).
 _MID_WORDS = (
-    r"(?:(?!about\b|for\b|to\b|with\b|from\b|if\b|not\b|never\b|and\b|or\b|but\b|then\b)"
+    r"(?:(?!about\b|for\b|to\b|with\b|from\b|if\b|not\b|never\b|no\b|none\b|"
+    r"and\b|or\b|but\b|then\b|the\b|your\b|my\b|our\b|a\b|an\b|that\b|this\b|"
+    r"is\b|are\b|was\b|were\b|has\b|have\b|had\b|be\b|been\b|do\b|does\b|did\b|"
+    r"can\b|could\b|may\b|might\b|shall\b|should\b|will\b|would\b|keep\b|leave\b|"
+    r"want\b|need\b|please\b|confirm\b|check\b|checking\b)"
     r"[a-z0-9_'-]+\s+){0,3}"
 )
 _CLAIM_DETERMINER = r"(?:(?:(?:all|both)\s+)?(?:the|your|my|our|a|an|that|this)\s+|(?:both|all)\s+)?"
@@ -71,12 +78,14 @@ _CLAIM_ADVERB = r"(?:(?:just|also|already|then|successfully|now)\s+){0,2}"
 
 _CLAUSE_SPLIT_RE = re.compile(r"(?:[.!?;\n]|\b(?:but|however|though)\b)", re.IGNORECASE)
 _PASSIVE_CLAUSE_SPLIT_RE = re.compile(r"(?:[.!?;\n,]|\b(?:but|however|though)\b)", re.IGNORECASE)
-_SENTENCE_END_RE = re.compile(r"[.!?\n]")
+_SENTENCE_PREFIX_SPLIT_RE = re.compile(r"[.!?\n]")
+_CLAUSE_END_RE = re.compile(r"[.!?,\n;—]")
 _CLAUSE_NON_ASSERTIVE_RE = re.compile(
-    r"\b(?:not|never|cannot|can't|couldn't|didn't|don't|doesn't|haven't|hasn't|"
-    r"won't|wouldn't|shouldn't|unable|failed|denied|refused|blocked|without|"
+    r"\b(?:not|never|no|none|neither|nothing|cannot|can't|couldn't|didn't|don't|doesn't|"
+    r"haven't|hasn't|won't|wouldn't|shouldn't|unable|failed|denied|refused|blocked|without|"
     r"can|could|may|might|shall|should|will|would|if|before|until|unless|whether|"
-    r"please|confirm|want\s+me\s+to|like\s+me\s+to|need\s+to|need\s+confirmation)\b",
+    r"please|confirm|confirmation|pending|want\s+me\s+to|like\s+me\s+to|need\s+to|"
+    r"need\s+confirmation)\b",
     re.IGNORECASE,
 )
 _COLLECTIVE_TARGET_RE = re.compile(r"\b(?:both|all)\b", re.IGNORECASE)
@@ -93,6 +102,7 @@ class _CompiledDomainMatcher:
     coordinated_re: re.Pattern[str]
     passive_re: re.Pattern[str]
     sentence_start_re: re.Pattern[str]
+    clipped_passive_re: re.Pattern[str]
 
 
 def _compile_domain_matcher(
@@ -101,9 +111,19 @@ def _compile_domain_matcher(
     active_verbs: str,
     sentence_start_verbs: str,
     passive_verbs: str,
+    passive_now_verbs: str,
+    passive_state_verbs: str | None,
+    clipped_passive_verbs: str,
     nouns: str,
 ) -> _CompiledDomainMatcher:
     obj = rf"{_CLAIM_PARTICLE}{_CLAIM_DETERMINER}{_MID_WORDS}(?:{nouns})\b"
+    passive_clauses = [
+        rf"(?:has|have)\s+(?:(?:just|already|now)\s+)?been\s+(?:(?:just|already|now)\s+)?(?:{passive_verbs})",
+        rf"(?:was|were)\s+(?:(?:just|already|successfully)\s+)?(?:{passive_verbs})",
+        rf"(?:is|are)\s+(?:now|already|just)\s+(?:{passive_now_verbs})",
+    ]
+    if passive_state_verbs:
+        passive_clauses.append(rf"(?:is|are)\s+(?:{passive_state_verbs})")
     return _CompiledDomainMatcher(
         domain_id=domain_id,
         first_person_re=re.compile(
@@ -115,13 +135,16 @@ def _compile_domain_matcher(
             re.IGNORECASE,
         ),
         passive_re=re.compile(
-            rf"\b{_CLAIM_DETERMINER}{_MID_WORDS}(?:{nouns})\s+"
-            rf"(?:(?:has|have)\s+(?:(?:just|already|now)\s+)?been|(?:is|are)\s+now)\s+"
-            rf"(?:{passive_verbs})\b",
+            rf"\b{_CLAIM_DETERMINER}{_MID_WORDS}(?:{nouns})\s+(?:{'|'.join(passive_clauses)})\b",
             re.IGNORECASE,
         ),
         sentence_start_re=re.compile(
             rf"(?:^|[.!?;:\n—]\s*){_CLAIM_ADVERB}(?:{sentence_start_verbs})\s+{obj}",
+            re.IGNORECASE,
+        ),
+        clipped_passive_re=re.compile(
+            rf"(?:^|[.!?;:\n—]\s*){_CLAIM_DETERMINER}{_MID_WORDS}(?:{nouns})\s+"
+            rf"{_CLAIM_ADVERB}(?:{clipped_passive_verbs})\b",
             re.IGNORECASE,
         ),
     )
@@ -132,21 +155,35 @@ _TOOL_DOMAIN_MATCHERS: dict[str, _CompiledDomainMatcher] = {
         domain_id="door",
         active_verbs=r"unlocked|locked",
         sentence_start_verbs=r"unlocked|locked",
-        passive_verbs=r"unlocked",
+        passive_verbs=r"unlocked|locked",
+        passive_now_verbs=r"unlocked|locked",
+        passive_state_verbs=r"unlocked",
+        clipped_passive_verbs=r"unlocked|locked",
         nouns=r"doors?|locks?",
     ),
     "home.disarm_alarm": _compile_domain_matcher(
         domain_id="alarm",
         active_verbs=r"disarmed|disabled|deactivated|turned|switched|shut",
-        sentence_start_verbs=r"disarmed|disabled|deactivated|turned|switched",
+        sentence_start_verbs=r"disarmed|disabled|deactivated|turned\s+off|switched\s+off|shut\s+off",
         passive_verbs=r"disarmed|disabled|deactivated|turned\s+off|switched\s+off|shut\s+off",
+        passive_now_verbs=r"disarmed|disabled|deactivated|turned\s+off|switched\s+off|shut\s+off|off",
+        passive_state_verbs=r"disarmed|disabled|deactivated|turned\s+off|switched\s+off|shut\s+off|off\s+now",
+        clipped_passive_verbs=r"disarmed|disabled|deactivated|turned\s+off|switched\s+off|shut\s+off",
         nouns=r"alarms?|security\s+system",
     ),
     "home.set_thermostat": _compile_domain_matcher(
         domain_id="thermostat",
         active_verbs=r"set|changed|bumped|adjusted|turned|raised|lowered|updated",
-        sentence_start_verbs=r"changed|bumped|adjusted|turned|raised|lowered|updated",
+        sentence_start_verbs=r"set|changed|bumped|adjusted|turned|raised|lowered|updated",
         passive_verbs=r"set|changed|bumped|adjusted|turned\s+(?:up|down)|raised|lowered|updated",
+        passive_now_verbs=r"set|changed|bumped|adjusted|turned\s+(?:up|down)|raised|lowered|updated",
+        passive_state_verbs=(
+            r"changed|bumped|adjusted|turned\s+(?:up|down)|raised|lowered|updated|"
+            r"set\b[^.!?\n]{0,24}\bnow"
+        ),
+        clipped_passive_verbs=(
+            r"set\s+to\b|changed|bumped|adjusted|turned\s+(?:up|down)|raised|lowered|updated"
+        ),
         nouns=r"thermostats?|heat(?:ing)?|temperature|temp",
     ),
     "home.toggle_light": _compile_domain_matcher(
@@ -154,13 +191,22 @@ _TOOL_DOMAIN_MATCHERS: dict[str, _CompiledDomainMatcher] = {
         active_verbs=r"toggled|turned|switched|dimmed|brightened|adjusted|changed|set",
         sentence_start_verbs=r"toggled|turned|switched|dimmed|brightened|adjusted|changed",
         passive_verbs=r"toggled|turned\s+(?:on|off)|switched\s+(?:on|off)|dimmed|brightened",
+        passive_now_verbs=r"toggled|turned\s+(?:on|off)|switched\s+(?:on|off)|dimmed|brightened|on|off",
+        passive_state_verbs=(
+            r"toggled|turned\s+(?:on|off)|switched\s+(?:on|off)|dimmed|brightened|"
+            r"(?:on|off)\s+now"
+        ),
+        clipped_passive_verbs=r"toggled|turned\s+(?:on|off)|switched\s+(?:on|off)|dimmed|brightened",
         nouns=r"lights?|lamps?|lighting",
     ),
     "personal.create_reminder": _compile_domain_matcher(
         domain_id="reminder_create",
         active_verbs=r"created|added|set|scheduled|saved",
-        sentence_start_verbs=r"created|added|scheduled|saved",
+        sentence_start_verbs=r"created|added|set|scheduled|saved",
         passive_verbs=r"created|added|set|scheduled|saved",
+        passive_now_verbs=r"created|added|set|scheduled|saved",
+        passive_state_verbs=r"created|added|set|scheduled|saved",
+        clipped_passive_verbs=r"created|added|set|scheduled|saved",
         nouns=r"reminders?|timers?",
     ),
     "personal.delete_reminder": _compile_domain_matcher(
@@ -168,6 +214,9 @@ _TOOL_DOMAIN_MATCHERS: dict[str, _CompiledDomainMatcher] = {
         active_verbs=r"deleted|removed|cancelled|canceled|cleared",
         sentence_start_verbs=r"deleted|removed|cancelled|canceled|cleared",
         passive_verbs=r"deleted|removed|cancelled|canceled|cleared",
+        passive_now_verbs=r"deleted|removed|cancelled|canceled|cleared",
+        passive_state_verbs=r"deleted|removed|cancelled|canceled|cleared",
+        clipped_passive_verbs=r"deleted|removed|cancelled|canceled|cleared",
         nouns=r"reminders?|timers?",
     ),
 }
@@ -181,53 +230,183 @@ def _clause_prefix_before(text: str, pos: int, *, split_re: re.Pattern[str]) -> 
     return prefix[last_end:]
 
 
+def _clause_ends_with_question(text: str, pos: int) -> bool:
+    """Return True if the immediate clause containing `pos` terminates in `?`."""
+    tail = text[pos:]
+    end_match = _CLAUSE_END_RE.search(tail)
+    return end_match is not None and end_match.group(0) == "?"
+
+
 def _iter_domain_action_claims(text: str, matcher: _CompiledDomainMatcher) -> list[str]:
-    """Return affirmative past-tense completion claims matching `matcher` (negation/conditional safe)."""
+    """Return affirmative completion claims matching `matcher` (question/negation/conditional safe)."""
     claims: list[str] = []
     for m in matcher.first_person_re.finditer(text):
         if _NON_ASSERTIVE_PREFIX_RE.search(text[: m.start()]):
+            continue
+        clause_prefix = _clause_prefix_before(text, m.start(), split_re=_PASSIVE_CLAUSE_SPLIT_RE)
+        if _CLAUSE_NON_ASSERTIVE_RE.search(clause_prefix):
             continue
         claims.append(m.group(0))
     for m in matcher.coordinated_re.finditer(text):
         clause_prefix = _clause_prefix_before(text, m.start(), split_re=_CLAUSE_SPLIT_RE)
         if _CLAUSE_NON_ASSERTIVE_RE.search(clause_prefix):
             continue
+        if _clause_ends_with_question(text, m.end()):
+            continue
         claims.append(m.group(0))
     for m in matcher.passive_re.finditer(text):
         clause_prefix = _clause_prefix_before(text, m.start(), split_re=_PASSIVE_CLAUSE_SPLIT_RE)
         if _CLAUSE_NON_ASSERTIVE_RE.search(clause_prefix):
             continue
+        if _clause_ends_with_question(text, m.end()):
+            continue
         claims.append(m.group(0))
     for m in matcher.sentence_start_re.finditer(text):
-        tail = text[m.end() :]
-        end_match = _SENTENCE_END_RE.search(tail)
-        if end_match is not None and end_match.group(0) == "?":
+        sentence_prefix = _clause_prefix_before(
+            text, m.start(), split_re=_SENTENCE_PREFIX_SPLIT_RE
+        )
+        if _CLAUSE_NON_ASSERTIVE_RE.search(sentence_prefix):
+            continue
+        if _clause_ends_with_question(text, m.end()):
+            continue
+        claims.append(m.group(0).lstrip(".!?;:\n— \t"))
+    for m in matcher.clipped_passive_re.finditer(text):
+        sentence_prefix = _clause_prefix_before(
+            text, m.start(), split_re=_SENTENCE_PREFIX_SPLIT_RE
+        )
+        if _CLAUSE_NON_ASSERTIVE_RE.search(sentence_prefix):
+            continue
+        if _clause_ends_with_question(text, m.end()):
             continue
         claims.append(m.group(0).lstrip(".!?;:\n— \t"))
     return claims
 
 
-def _extract_resource_qualifier(receipt: ToolExecutionOutcome) -> str | None:
+def _extract_resource_qualifier(receipt: ToolExecutionOutcome | ActionRecord) -> str | None:
     """Extract normalized resource target name (e.g. 'front', 'living room') for same-domain splits."""
-    res = receipt.action.target_resource or ""
+    action = receipt.action if isinstance(receipt, ToolExecutionOutcome) else receipt
+    res = action.target_resource or ""
     if ":" in res:
         suffix = res.split(":", 1)[1].strip().lower()
         if suffix and suffix not in ("*", "unknown", "main"):
             return suffix.replace("_", " ")
     for key in ("room", "door"):
-        val = receipt.action.arguments.get(key)
+        val = action.arguments.get(key)
         if val is not None and str(val).strip():
             return str(val).strip().lower().replace("_", " ")
     return None
 
 
-def detect_ungrounded_action_claim(text: str) -> str | None:
-    """Return the matched phrase if a reply claims an unexecuted state change."""
-    for match in _UNGROUNDED_CLAIM_RE.finditer(text):
-        if _NON_ASSERTIVE_PREFIX_RE.search(text[: match.start()]):
+def _grounded_domains_from(
+    *,
+    succeeded_tool_names: Sequence[str] = (),
+    succeeded_actions: Sequence[ToolExecutionOutcome | ActionRecord] = (),
+) -> set[str]:
+    """
+    Compute the set of mutating action domains grounded by actual SUCCEEDED mutating tools.
+    Read-only tools (e.g. `home.get_thermostat`, `home.get_lights`, `personal.list_reminders`)
+    and non-SUCCEEDED actions NEVER ground any mutating domain.
+    """
+    domains: set[str] = set()
+    for tool_name in succeeded_tool_names:
+        matcher = _TOOL_DOMAIN_MATCHERS.get(tool_name)
+        if matcher is not None:
+            domains.add(matcher.domain_id)
+    for item in succeeded_actions:
+        action = item.action if isinstance(item, ToolExecutionOutcome) else item
+        if action.state != ActionState.SUCCEEDED:
             continue
-        return match.group(0)
+        matcher = _TOOL_DOMAIN_MATCHERS.get(action.tool_name)
+        if matcher is not None:
+            domains.add(matcher.domain_id)
+    return domains
+
+
+def detect_ungrounded_action_claim(
+    text: str,
+    *,
+    succeeded_tool_names: Sequence[str] = (),
+    succeeded_actions: Sequence[ToolExecutionOutcome | ActionRecord] = (),
+) -> str | None:
+    """
+    Return the matched phrase if `text` claims an unexecuted mutating state change
+    (active, coordinated, passive, sentence-start, or clipped-passive) without a matching
+    SUCCEEDED mutating tool in `succeeded_tool_names` / `succeeded_actions` (M3 / P11).
+    """
+    grounded_domains = _grounded_domains_from(
+        succeeded_tool_names=succeeded_tool_names,
+        succeeded_actions=succeeded_actions,
+    )
+
+    for matcher in _TOOL_DOMAIN_MATCHERS.values():
+        if matcher.domain_id in grounded_domains:
+            continue
+        claims = _iter_domain_action_claims(text, matcher)
+        if claims:
+            return claims[0]
+
+    if not grounded_domains:
+        for match in _UNGROUNDED_CLAIM_RE.finditer(text):
+            if _NON_ASSERTIVE_PREFIX_RE.search(text[: match.start()]):
+                continue
+            clause_prefix = _clause_prefix_before(
+                text, match.start(), split_re=_PASSIVE_CLAUSE_SPLIT_RE
+            )
+            if _CLAUSE_NON_ASSERTIVE_RE.search(clause_prefix):
+                continue
+            return match.group(0)
     return None
+
+
+def build_receipt_grounded_fallback(
+    outcomes: Sequence[ToolExecutionOutcome | ActionRecord] = (),
+) -> str:
+    """
+    Deterministic receipt-grounded replacement reply for tool-free, denied, failed,
+    cancelled, pending, and OUTCOME_UNKNOWN turns when an ungrounded claim is intercepted.
+    """
+    if not outcomes:
+        return "I haven't executed any device or reminder action yet—would you like me to run it?"
+
+    parts: list[str] = []
+    for item in outcomes:
+        if isinstance(item, ToolExecutionOutcome):
+            action = item.action
+            pending_conf = item.pending_confirmation
+            reason = item.reason
+            reconciled = item.reconciled_entity
+        else:
+            action = item
+            pending_conf = None
+            reason = action.receipt_summary or action.state.value
+            reconciled = None
+
+        if pending_conf is not None:
+            approvers = ", ".join(pending_conf.required_approver_ids)
+            parts.append(
+                f"Confirmation required from {approvers} before running {pending_conf.action_summary}."
+            )
+        elif action.state == ActionState.DENIED:
+            parts.append(f"Blocked: {reason}")
+        elif action.state == ActionState.CANCELLED:
+            parts.append(f"Cancelled: {action.tool_name} was cancelled and not completed.")
+        elif action.state == ActionState.OUTCOME_UNKNOWN:
+            rec = f" Current state: {reconciled.state}." if reconciled is not None else ""
+            parts.append(f"{action.tool_name} timed out (outcome unknown).{rec}")
+        elif action.state == ActionState.SUCCEEDED:
+            summary = action.receipt_summary or "completed"
+            parts.append(f"Done: {action.tool_name} -> {summary}")
+        elif action.state in (
+            ActionState.PROPOSED,
+            ActionState.AUTHORIZED,
+            ActionState.EXECUTING,
+        ):
+            parts.append(
+                f"Pending: {action.tool_name} has not completed yet (state={action.state.value})."
+            )
+        else:
+            parts.append(f"Failed: {action.tool_name} ({reason})")
+    return " ".join(parts)
 
 
 def detect_ungrounded_receipt_claim(
@@ -609,8 +788,11 @@ class ExecutiveFunction:
         mutating_receipts = [
             r
             for r in receipts
-            if policy is not None
-            and policy.risk_tier_for(r.action.tool_name) != ToolRiskTier.READ_ONLY
+            if (
+                policy.risk_tier_for(r.action.tool_name) != ToolRiskTier.READ_ONLY
+                if policy is not None
+                else r.action.tool_name in _TOOL_DOMAIN_MATCHERS
+            )
         ]
         succeeded_mutating = [
             r for r in mutating_receipts if r.action.state == ActionState.SUCCEEDED
@@ -626,15 +808,11 @@ class ExecutiveFunction:
 
         ungrounded: str | None = None
         if reply_text:
-            if not succeeded_mutating:
-                ungrounded = detect_ungrounded_action_claim(reply_text)
-                if ungrounded is None and unfulfilled_mutating:
-                    ungrounded = detect_ungrounded_receipt_claim(
-                        reply_text,
-                        succeeded_mutating=(),
-                        unfulfilled_mutating=unfulfilled_mutating,
-                    )
-            elif unfulfilled_mutating:
+            ungrounded = detect_ungrounded_action_claim(
+                reply_text,
+                succeeded_actions=succeeded_mutating,
+            )
+            if ungrounded is None and unfulfilled_mutating:
                 ungrounded = detect_ungrounded_receipt_claim(
                     reply_text,
                     succeeded_mutating=succeeded_mutating,

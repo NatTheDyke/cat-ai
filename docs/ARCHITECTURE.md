@@ -1,9 +1,9 @@
 # `cat-ai` — Cognitive Architecture Design Specification
 
-> **Status:** v2.2 (**Frozen Pre-Implementation Blueprint — Ready for Phase 0**)
-> **Confirmed Hardware:** NVIDIA RTX 4090 (**24.00 GiB** VRAM) — Default **Profile A** runs a single sparse MoE (`Qwen3-30B-A3B`) across 3 pinned KV slots; **Profile B** adds a dedicated Perception/Sensory GPU (e.g., RTX 2080 Super 8 GiB or RTX 3060 12 GiB; requires Stage 1 threshold recalibration)
-> **Inference Server:** `llama.cpp` (`llama-server`, explicit `id_slot` pinning, `--flash-attn on`, `q8_0` KV cache, streaming SSE abort, pre-sampling token `logprobs`; Phase 0 probes `--kv-unified` and thinking-cap mechanics)
-> **Tooling & Security:** Model Context Protocol (**MCP**) with fixed prefix-cached fast toolsets, isolated worker toolsets, untainted `PreApprovedAction` grants, full taint propagation, audience-mode memory visibility, and write-ahead durable `ActionRecord` accounting
+> **Status:** v2.3 (**Phase 1 Close-Out Normative Specification — Amended for Information Flow, Lineage, Atomic Dispatch & Slot Admission**)
+> **Confirmed Hardware:** NVIDIA RTX 4090 (**24.00 GiB** VRAM) — Default **Profile A** runs a single sparse MoE (`Qwen3-30B-A3B`) across 3 pinned KV slots mediated by a runtime `InferenceQueue` admission scheduler; **Profile B** adds a dedicated Perception/Sensory GPU (e.g., RTX 2080 Super 8 GiB or RTX 3060 12 GiB; requires Stage 1 threshold recalibration)
+> **Inference Server:** `llama.cpp` (`llama-server`, explicit `id_slot` pinning, `--flash-attn on`, `q8_0` KV cache, streaming SSE abort with server-confirmed slot release, pre-sampling token `logprobs`)
+> **Tooling & Security:** Model Context Protocol (**MCP**) with fixed prefix-cached fast toolsets, isolated worker toolsets, runtime `InformationLabel` enforcement (including RAM), separated exposure/dependency/authority lineage, atomic dispatch claims with bounded `PreApprovedAction` grants, verified stream admission, and write-ahead durable `ActionRecord` accounting
 > **Primary Mode:** Always-On Ambient Companion (Text-First, Modality-Agnostic Core)
 > **Stack:** Python 3.12+, `asyncio`, `Pydantic v2` (`frozen=True`, `AwareDatetime`), SQLite (`WAL` + `secure_delete=ON` + `FTS5` + `sqlite-vec`, Postgres-ready)
 
@@ -15,15 +15,15 @@
 
 ### 1.1 Seven Non-Negotiable Principles
 
-1. **Represent the Present Separately from the Past:** Current circumstances (`WorldState`: audience presence, observed device states, active goals, open actions, pending confirmations) are maintained deterministically by the runtime and checkpointed to SQLite rather than reconstructed from episodic memory on every turn.
-2. **Passive-First, Commitment-Guided Attention:** The system defaults to silence, but active goals and user watch-requests populate a compact persistent `AttentionAgenda` so perception can catch background events relevant to existing commitments (delivering private matches as private DM nudges rather than leaking them aloud).
+1. **Represent the Present Separately from the Past — With Runtime Labels:** Current circumstances (`WorldState`: audience presence, monotonic `audience_revision`, observed device states, active goals, open actions, pending confirmations, and labelled RAM turns) are maintained deterministically by the runtime and checkpointed to SQLite rather than reconstructed from episodic memory on every turn. Private and ephemeral (`NO_STORE` / `PRIVATE_ONLY`) information remains explicitly labelled in RAM (`InformationLabel`) so privacy and trust guarantees survive prompt composition and output streaming.
+2. **Passive-First, Commitment-Guided Attention:** The system defaults to silence, but active goals and user watch-requests populate a compact persistent `AttentionAgenda` so perception can catch background events relevant to existing commitments (matching private watches in an isolated private lane and delivering private DM nudges without leaking into shared-room context or replies).
 3. **Modality-Agnostic Core (Text-First, Voice/Vision-Ready):** Swappable `SensoryAdapter`s emit canonical `Percept`s; internal state changes emit typed `InternalEvent`s. Text adapters are permanent first-class interfaces alongside future audio/vision adapters.
 4. **Separate Capabilities (MCP) from Cognitive Modes (Models):** Standard integrations (smart home, reminders, calendar, search APIs) live in plug-and-play **MCP servers**. The Executive handles conversation, planning, and **fast low-noise MCP tools directly**, delegating to isolated async **cognitive workers** (`research`, `coding`) only for context quarantine, distinct model/LoRA profiles, or long-running work.
-5. **Enforce Identity, Permission, Pre-Approved Intent, Audience Privacy, and Truthful Outcomes in Code:** Authorization checks Identity, static RBAC/resource ACLs, *and* untainted Goal-Scoped `PreApprovedAction` grants; private memories check `audience_mode` (never assuming "who spoke" equals "who can see"); actions use a write-ahead lifecycle (`OutcomeUnknown` reconciled via `ObservedEntityState`); and streamed replies never claim tool success before validated receipts exist.
-6. **Real Hardware Physics First:** Consistent GiB VRAM math, explicit `id_slot` pinning, Slot 0 prompt-prefix extension, pre-generation thinking budgets, and `llama-server` probes (`--kv-unified`, thinking caps, SSE abort) are verified before cognitive implementation.
+5. **Enforce Information Flow, Verified Admission, Linearized Dispatch, Lineage Separation, and Truthful Outcomes in Code:** Every content-bearing fragment carries code-assigned `InformationLabel` metadata; stream admission is verified independently of roster composition before shortcuts or context assembly; every write atomically claims authorization and consumes bounded grants at a serialized dispatch linearization point (`BEGIN IMMEDIATE` CAS) with a durable side-effect gate (never dispatching unaccounted `NO_STORE` writes); prompt exposure (`TRACE_CONTEXT_EVENTS`), content dependency (`DERIVATION_EDGES`), control ownership, and retention expiry are strictly separated; playback (`SpeechStop`) is separated from delivery state; and streamed replies never claim unverified tool success.
+6. **Real Hardware Physics & Runtime Admission Discipline:** Consistent GiB VRAM math, explicit `id_slot` pinning, Slot 0 prompt-prefix extension, pre-generation thinking budgets, `InferenceQueue` total-endpoint KV admission (`<= 24,576` unified / `<= 16,384` per slot), and server-confirmed slot release after SSE abort are enforced in code rather than left to arithmetic assumptions.
 7. **Evaluation-First & Scope-Disciplined:** Measure contention and build a multi-conversation replay harness + single-MoE baseline *first* (treating initial thresholds as provisional with confidence intervals), while explicitly documenting deferred capabilities (Section 14) to prevent scope creep.
 
-### 1.2 Lineage from Whiteboard v0 to Frozen v2.2
+### 1.2 Lineage from Whiteboard v0 to Normative v2.3
 
 | Whiteboard v0 Concept | Concrete `cat-ai` Subsystem | Key v2.2 Evolution |
 | :--- | :--- | :--- |
@@ -53,179 +53,117 @@
 
 ```mermaid
 flowchart TD
-    subgraph Sensory["1. Sensory Edge & Internal Events"]
-        S_TXT["Text Adapters: CLI Sim / Chat Bridges (v1)"]
-        S_AUD["Audio Adapter: VAD + STT + Diarization (v2)"]
-        S_VIS["Vision Adapter: Diff + VLM Caption (v3)"]
-        S_INT["InternalEvents (Timers / WorkerCompleted / Overdue / State / ConfirmExpiry)"]
-    end
-
-    S_TXT --> BUS
-    S_AUD --> BUS
-    S_VIS --> BUS
-    S_INT -->|"Direct Internal Route (Rate-Limited)"| GOALS
-
-    BUS["Async Event Bus"] --> AGG["Percept Aggregator"]
-
-    subgraph Present["2. Explicit Present State (Deterministic, Persisted in SQLite)"]
-        WS["WorldState: SituationalState (AudienceMode / Floor / Entities) + OperationalState"]
-        AGENDA["AttentionAgenda (Persisted WATCH_ITEMS, <=12 Active)"]
-        GOALS["GoalManager (Versioned Goals + PreApprovedActions + ActionLedger)"]
-    end
-
-    subgraph Perception["3. 3-Stage Perception & Pre-Capture Privacy (Pinned Slot 0)"]
-        AGG --> PRE{"Stage 0: Addressed-to-AI Pre-Gate (<1ms)"}
-        PRE -->|"Addressed Speech-Stop"| OUT
-        PRE -->|"Addressed Cancel Goal"| GOALS
-        PRE -->|"Addressed Exact Confirm / Mention / DM / Reply"| FULL
-        PRE -->|"Ambient Turn"| MICRO["Stage 1: 1-Token Logprob Gate (Slot 0: S / N / E)"]
-        WS -.->|"8-Turn Window + Floor"| MICRO
-        AGENDA -.->|"All Active WatchItems (Incl. Private)"| MICRO
-        MICRO -->|"P(S) High -> SILENT"| CAP{"Capture Policy Check"}
-        MICRO -->|"NOTE or ENGAGE"| FULL["Stage 2: Suffix-Extended Full Parse (Slot 0 Prefix Reuse)"]
-        ID["Identity Resolver + Static RBAC"] <--> PDB[("Person DB + Static Permissions")]
-        ID --> FULL
-        FULL -->|"NOTE only"| CAP
-        FULL -->|"ENGAGE"| MERGE
-    end
-
-    subgraph Memory["4. 3-Time Bi-Temporal Memory, Lineage & Privacy (Single SQLite DB)"]
-        CAP -->|"normal / private_only"| STM[("Raw STM + FTS5 + COGNITIVE_TRACES (secure_delete=ON)")]
-        CAP -->|"no_store"| WS
-        LTM[("Long-Term: BELIEF_ASSERTIONS + LTM_EPISODES + vec")]
-        LINEAGE[("DERIVATION_EDGES (Events -> Efference / Goals / Actions / Watch / LTM)")]
-        PRIV["PrivacyManager (Cascading Transactional Purge + WAL Truncate)"]
-        SLEEP["Consolidation Daemon (Slot 2 Idle Micro-Batches)"]
-        MERGE["Memory Merger (AudienceMode-Filtered Adaptive Recall)"]
-
-        WS -->|"Bounded Present Snapshot"| EXEC
-        STM --> MERGE
-        PDB --> MERGE
-        LTM --> MERGE
-        STM -->|"Idle Micro-Batches"| SLEEP
-        SLEEP --> LTM
-        SLEEP --> LINEAGE
-        PRIV -.->|"Cascading Forget / Expire"| WS
-        PRIV -.->|"Single SQLite Tx"| STM
-        PRIV -.->|"Single SQLite Tx"| LTM
-        PRIV -.->|"Follows Full Lineage"| LINEAGE
-    end
-
-    subgraph Executive["5. Executive / General Cognition (Pinned Slot 1)"]
-        MERGE --> EXEC["Executive Function (Fixed Prefix + Pre-Gen Thinking Cap + Goal Handles)"]
-        GOALS <--> EXEC
-        EXEC -->|"Tool-Free: respond / clarify / ack_and_work"| OUT
-        EXEC -->|"execute_tools: DirectToolCallSpec"| POLICY{"MCPRegistry Policy Engine (Identity + RBAC + PreApproved + Taint)"}
-        EXEC -->|"Async WorkerJobSpec"| W_RUN["Worker Runner (Pinned Slot 2 + Abortable SSE)"]
-    end
-
-    subgraph ToolsAndWorkers["6. Scoped MCP Layer & Isolated Workers"]
-        POLICY -->|"ALLOW -> Write-Ahead ActionRecord"| MCP_FAST["Fast Fixed MCPs (home / personal)"]
-        POLICY -->|"CONFIRM_REQUIRED"| CONF["Persisted PendingConfirmation (Bound Args + Version + Approvers)"]
-        POLICY -->|"DENY"| EXEC
-        MCP_FAST -->|"Receipt / OutcomeUnknown -> Read-Back"| GOALS
-        GOALS -->|"Receipt Re-Entry"| EXEC
-        CONF -->|"Ask Approver"| OUT
-
-        W_RUN --> W_RES["Research Worker (<=12k Readability Budget, external_untrusted)"]
-        W_RUN --> W_CODE["Coding Worker (Verbatim Code + Future LoRA)"]
-        W_RES <--> MCP_RES["Isolated Noisy MCPs (Search / Readability Fetch)"]
-        W_CODE <--> MCP_CODE["Isolated Dev MCPs (Docs / Read-Only Files)"]
-        W_RES -->|"InternalEvent: WorkerCompleted"| S_INT
-        W_CODE -->|"InternalEvent: WorkerCompleted"| S_INT
-    end
-
-    subgraph Motor["7. Deterministic Output Coordinator (Zero Extra LLM Calls)"]
-        OUT["Output Coordinator (Safe Stream + Private DM Nudge Routing + Efference Copy)"]
-        OUT --> ADAP_OUT["Output Adapters (CLI / Chat / Future TTS)"]
-        OUT -->|"Efference Copy + Lineage Edge"| WS
-        OUT -->|"Efference Copy + Lineage Edge"| CAP
-    end
+    P["External Percept (Text / Audio / Vision)"] --> AUTH["Verified Stream Admission + Identity + InformationLabel"]
+    I["Typed InternalEvent (Timers / Workers / Overdue / Expiry)"] --> CONTROL["Control Lane / Versioned State Arbiter"]
+    AUTH --> PRE["Stage 0: Verified Control & Addressed Shortcuts (<1ms)"]
+    PRE -->|"Verified SpeechStop / Cancel / Exact Confirm / Ephemeral Forget"| CONTROL
+    PRE -->|"Admitted Turn"| CTX["Policy-Filtered Labelled Context Assembler (ContextBundle)"]
+    RAM[("Labelled Present State + Window (audience_revision)")] --> CTX
+    STM[("STM / FTS5 / LTM (Labelled + Retention Class)")] --> CTX
+    WATCH["Isolated Private Watch Matching Lane"] -->|"Opaque Handle / Owner-Only Route"| CTX
+    CTX --> SCHED["InferenceQueue (Slot 0/1/2 + Total Endpoint KV Admission + Server-Confirmed Release)"]
+    SCHED --> PER["Stage 1 -> Stage 2 Perception (Pinned Slot 0)"]
+    PER -->|"Engage"| EXEC["Executive Function (Pinned Slot 1, Fixed Prefix)"]
+    EXEC -->|"Durable Goal / Grant / Reminder / Watch"| COMMIT["Restricted Commitment Context (Clean Source Set)"]
+    COMMIT --> CLAIM["Atomic Action + Bounded Grant Claim (BEGIN IMMEDIATE CAS)"]
+    CONTROL --> CLAIM
+    CLAIM -->|"Durable Side-Effect Gate OK"| MCP["Fast Fixed MCPs (home / personal) + Receipts"]
+    MCP --> EXEC
+    EXEC -->|"Async WorkerJobSpec (Slot 2)"| WRK["Isolated Workers (research / coding)"]
+    WRK -->|"InternalEvent: WorkerCompleted"| I
+    EXEC -->|"Audience + Revision + Label Revalidated"| OUT["Deterministic Output Coordinator (Chunk-Checked Stream + Delivery State)"]
+    OUT --> RAM
+    OUT --> DER[("Content Dependency Lineage (DERIVATION_EDGES)")]
+    CTX --> EXP[("Prompt Exposure Records (TRACE_CONTEXT_EVENTS)")]
+    CONTROL --> PRIV["PrivacyManager (Auth Roots + Fixed-Point Purge + Anchors + Safety Stubs)"]
+    EXP --> PRIV
+    DER --> PRIV
 ```
+
+*(Diagram is conceptual: `InferenceQueue` brokers every LLM call—perception, Executive, restricted commitment generation, and workers—without implying perception owns the Executive or bypasses its slot reservation. `TRACE_CONTEXT_EVENTS` is persisted only when `CapturePolicy` permits. Every content-bearing write and external output passes runtime information-flow guards, including non-MCP paths.)*
 
 ---
 
 ## 3. Cognitive Control Flows
 
-### 3.1 Scenario A — Ambient Room + Private `WatchItem` DM Nudge
+### 3.1 Scenario A — Ambient Room + Isolated Private `WatchItem` DM Nudge
 
-Alice has a private `WatchItem` (*"Alert me if I schedule conflicts with Wednesday's paper"*). Even when Bob is present in a shared room, Stage 1 keeps Alice's private `WatchItem` active—and delivers any match as a **private DM nudge to Alice** without leaking her deadline to Bob.
+Alice has a private `WatchItem` (*"Alert me if I schedule conflicts with Wednesday's paper"*). Even when Bob is present in a shared room, private watches stay active in an **isolated private matching lane**—Stage 1/2 pins any match to an opaque eligible watch handle and an owner-only delivery route. Private watch hints, parsed fields, reasoning, and KV suffixes are **never** copied into shared-room `parsed_json`, traces, or replies; if a public reply is also needed, the public path runs from a clean filtered context.
 
 ```mermaid
 sequenceDiagram
     participant Room as Shared Room (Alice + Bob)
-    participant Pre as Stage 0: Code Pre-Gate
-    participant Micro as Stage 1: Logprob Gate (Slot 0)
-    participant Exec as Executive (Slot 1)
+    participant Pre as Stage 0: Admission + Pre-Gate
+    participant Micro as Stage 1: Private Watch Lane (Slot 0)
+    participant Exec as Executive (Slot 1, Owner Context)
     participant DM as Private DM Stream (Alice)
 
     Note over Micro: Active WatchItem(owner=alice, visibility="private:alice", delivery="private_dm_only")
 
     Room->>Pre: Alice -> Bob: "Did you grab oat milk?"
-    Pre->>Micro: Prefix + Agenda + 8-turn window + utterance (id_slot=0, max_tokens=1)
-    Micro-->>Pre: Token="S" -> SILENT (stored per CapturePolicy)
+    Pre->>Micro: Verified stream label + isolated lane + utterance (id_slot=0, max_tokens=1)
+    Micro-->>Pre: Token="S" -> SILENT (stored per CapturePolicy; zero private fields on room row)
 
     Room->>Pre: Alice -> Bob: "Let's go out for drinks Wednesday evening!"
-    Pre->>Micro: Prefix + Agenda + 8-turn window + utterance (id_slot=0, max_tokens=1)
-    Micro-->>Pre: Token="E" (Matches WatchItem: Wednesday conflict!)
-    Micro->>Exec: Stage 2 suffix-extended parse (reuses Slot 0 KV) -> Executive
-    Note over Exec: WatchItem delivery_policy == "private_dm_only" -> stay SILENT in Room
+    Pre->>Micro: Isolated private matching lane (id_slot=0)
+    Micro-->>Pre: Token="E" -> Opaque watch handle matched (shared room parsed_json NOT persisted!)
+    Micro->>Exec: Rebuild owner-authorized ContextBundle (dm:alice) with room observation + watch
+    Note over Exec: delivery_policy == "private_dm_only" -> stays SILENT in Room (no shared KV reuse)
     Exec-->>DM: Private nudge to Alice: "Heads up—your paper deadline is Wednesday evening."
 ```
 
-### 3.2 Scenario B — Untainted `PreApprovedAction` Grants, Concurrent Goals & Taint Defense
+### 3.2 Scenario B — Bounded One-Shot `PreApprovedAction` Grants, Concurrent Goals & Atomic Dispatch
 
-Alice's untainted request explicitly pre-approves the exact conditional reminder and thermostat target (`70`). Later, when `research` returns `external_untrusted` data (`27F`), those exact pre-approved actions execute without nagging Alice—while any injected out-of-scope action (e.g., unlocking a door or changing the target to `85`) is blocked behind `CONFIRM_REQUIRED`.
+Alice's untainted request forms a durable commitment in a **restricted commitment context**, freezing exact one-shot (`remaining_uses=1`) `PreApprovedAction` grants bound to `(goal_14, v1)`. Later, when `research` returns `external_untrusted` data (`27F`), each tool call must pass an **atomic `BEGIN IMMEDIATE` dispatch claim** that revalidates current policy, goal version, fence, and grant balance and consumes `remaining_uses` (`1 -> 0`) before MCP invocation—preventing duplicate replay within a batch, across wakeups, or across restarts, while any injected out-of-grant action (or `HIGH_RISK_WRITE`) is blocked behind `CONFIRM_REQUIRED`.
 
 ```mermaid
 sequenceDiagram
     participant Alice as Alice (owner)
     participant Bob as Bob (household)
     participant Exec as Executive (Slot 1)
-    participant Goals as GoalManager + ActionLedger
+    participant Arb as Versioned Arbiter + Atomic Claim
     participant Res as Research Worker (Slot 2)
-    participant Policy as MCPRegistry Policy Engine
     participant Out as OutputCoordinator
 
     Alice->>Exec: "Is it going to freeze tonight? If so remind me at 6pm to drip pipes and set living room heat to 70."
-    Exec->>Goals: goal_op="create" -> goal_14 (v1, untainted PreApprovedActions=[reminders.create(18:00), home.set_thermostat(living_room, 70)])
-    Exec->>Res: Spawn async Research Worker (goal_14, v1, id_slot=2)
+    Exec->>Arb: Restricted commitment context -> goal_14 (v1, bounded grants remaining_uses=1 each)
+    Exec->>Res: Spawn async Research Worker (goal_14, v1, id_slot=2 via InferenceQueue)
     Exec-->>Out: stance="ack_and_work" -> Stream safe ack: "Checking tonight's forecast."
 
     Note over Exec,Res: Interleaved unrelated turn while goal_14 runs...
     Bob->>Exec: "@cat what's 17 * 24?"
-    Exec->>Goals: goal_op="create" -> goal_15 (v1) -> stance="respond" (zero tools)
+    Exec->>Arb: goal_15 (v1) -> stance="respond" (zero tools)
     Exec-->>Out: Stream reply to Bob: "408." (goal_14 remains active)
 
-    Res-->>Goals: InternalEvent(WorkerCompleted, goal_14, v1, provenance="external_untrusted", low_temp_f=27)
-    Goals->>Exec: Re-enter goal_14 (v1 valid, context_tainted=True)
-    Exec->>Policy: stance="execute_tools" -> Propose pre-approved reminder + thermostat(living_room, 70)
-    Policy->>Goals: Both match untainted PreApprovedActions (exact resource & args, non-HIGH_RISK) -> ALLOW -> Succeeded
-    Note over Policy: If injected web page instead caused thermostat(85) or door.unlock -> CONFIRM_REQUIRED / DENY!
-    Goals->>Exec: Return validated ActionRecord receipts
+    Res-->>Arb: InternalEvent(WorkerCompleted, goal_14, v1, provenance="external_untrusted", low_temp_f=27)
+    Arb->>Exec: Re-enter goal_14 (v1 valid, context_tainted=True)
+    Exec->>Arb: stance="execute_tools" -> Propose pre-approved reminder + thermostat(living_room, 70)
+    Arb->>Arb: Atomic BEGIN IMMEDIATE claim: revalidate identity/ACL/fence/version + consume remaining_uses (1->0) + commit EXECUTING
+    Note over Arb: Replay of same call or injected thermostat(85)/door.unlock -> CONFIRM_REQUIRED / DENY!
+    Arb->>Exec: Return validated ActionRecord receipts
     Exec-->>Out: stance="respond" -> Stream receipt-grounded reply: "Forecast is 27F tonight. I set your 6 PM reminder and bumped the living room to 70."
 ```
 
-### 3.3 Scenario C — Addressed Barge-In, Cancel Scoping & `OutcomeUnknown` Read-Back
+### 3.3 Scenario C — Addressed Barge-In, Cancel/Claim Serialization & `OutcomeUnknown` Read-Back
 
 ```mermaid
 sequenceDiagram
     participant Alice as Alice (owner)
-    participant Pre as Stage 0: Code Pre-Gate (<1ms)
-    participant Goals as GoalManager + ActionLedger
+    participant Pre as Stage 0: Control Lane (<1ms, Non-Blocking)
+    participant Arb as Versioned Arbiter + ActionLedger
     participant Home as Home MCP (Read-Back)
     participant Out as OutputCoordinator
 
-    Note over Goals: goal_14 (Alice, thermostat Action Executing -> timeout -> OutcomeUnknown) & goal_15 (Bob, active)
-    Alice->>Pre: "@cat hold on, quiet"
-    Pre->>Out: SpeechStopSignal (addressed to AI -> halts playback only; goals continue)
+    Note over Arb: goal_14 (Alice, thermostat claimed EXECUTING -> timeout -> OutcomeUnknown) & goal_15 (Bob, active)
+    Alice->>Pre: "@cat hold on, quiet" (accepted immediately during active decode!)
+    Pre->>Out: SpeechStopSignal (verified member -> halts playback only; goals & due reminders preserved)
 
     Alice->>Pre: "@cat never mind, cancel that"
-    Pre->>Goals: CancelGoalSignal(stream_id, speaker=alice, scope="most_recent_owned")
-    Note over Goals: Cancels ONLY goal_14 (Alice's latest); Bob's goal_15 untouched!
-    Goals->>Goals: Bump goal_14 v1 -> v2 (cancelled), abort Slot 2 SSE
-    Goals->>Home: Reconcile OutcomeUnknown via read-only home.get_thermostat -> updates ObservedEntityState
-    Goals->>Out: Report truthful state: "Cancelled. The living room thermostat did update to 70 before the timeout—want me to set it back to 66?"
+    Pre->>Arb: CancelGoalSignal(stream_id, speaker=alice, scope="most_recent_owned")
+    Note over Arb: Serialized with dispatch claims: pre-claim actions blocked (0 invocations); Bob's goal_15 untouched!
+    Arb->>Arb: CAS goal_14 v1 -> v2 (cancelled), abort SSE + confirm server slot release
+    Arb->>Home: Reconcile post-claim OutcomeUnknown via read-only home.get_thermostat -> updates ObservedEntityState
+    Arb->>Out: Report truthful state: "Cancelled. The living room thermostat did update to 70 before the timeout—want me to set it back to 66?"
 ```
 
 ---
@@ -260,13 +198,18 @@ $$\text{KV Bytes / Token} = 2 \times L \times n_{\text{kv}} \times d_{\text{head
 | CPU Embedder (`bge-small-en-v1.5` ONNX) | **0.00 GiB** | **0.00 GiB** | ~150 MiB system RAM |
 | **Peak VRAM** | **22.87 GiB** *(passes <23.0 GiB gate)* | **~19.7–20.1 GiB** | Configured via `ServerLaunchConfig` in `config/models.yaml` |
 
-**Explicitly Pinned Logical Slots (`id_slot` sent on every request):**
+**Explicitly Pinned Logical Slots (`id_slot` brokered by `runtime/inference_queue.py`):**
 
-| `id_slot` | Dedicated Role | Prompt / Cache Strategy |
+| `id_slot` | Dedicated Role | Prompt / Cache & Reservation Strategy |
 | :--- | :--- | :--- |
-| **`id_slot = 0`** | **Perception (Stage 1 + Stage 2)** | Stage 1 puts static rules + few-shot examples FIRST and mutable `AttentionAgenda` AFTER so agenda updates never bust the static prefix. Stage 2 is a **strict suffix extension** of Stage 1 for ~100% Slot 0 KV prefix reuse. |
-| **`id_slot = 1`** | **Interactive Executive Reasoning** | Fixed canonical prefix (`persona + home MCPs + personal MCPs`); dynamic suffix holds `WorldState` snapshot + `MemoryMerger` packet + active goals. |
-| **`id_slot = 2`** | **Async Workers OR Deferrable Sleep Consolidation** | Shared between `research`/`coding` workers (bounded by `max_input_tokens: 10000` alongside Executive `6500` + Slot 0 `~2000`, keeping concurrent sum `< 24,576` so `llama-server` never hits HTTP 500 unified KV overflow) and 5–10 event consolidation batches (aborted via SSE stream close when a worker or live traffic arrives). |
+| **`id_slot = 0`** | **Perception (Stage 1 + Stage 2)** | Stage 1 puts static rules + few-shot examples FIRST and mutable `AttentionAgenda` AFTER so agenda updates never bust the static prefix. `InferenceQueue` reserves Slot 0 across Stage 1 and its suffix-extended Stage 2 **within the same security context**, preventing another stream or security lane from clobbering the prefix. |
+| **`id_slot = 1`** | **Interactive Executive Reasoning** | Fixed canonical prefix (`persona + home MCPs + personal MCPs`); dynamic suffix holds labelled `WorldState` snapshot + `MemoryMerger` packet + active goals. `InferenceQueue` holds the Slot 1 reservation across both passes of the thinking-cap sequence. |
+| **`id_slot = 2`** | **Async Workers OR Deferrable Sleep Consolidation** | Shared between `research`/`coding` workers and 5–10 event consolidation batches (never simultaneously). `research` enforces a `<=12k` token **readability ingestion budget**, while its actual rendered request MUST respect the active profile's admitted slot/endpoint budget (`max_input_tokens: 10000` in Profile A). |
+
+**Runtime Endpoint KV Admission & Server-Confirmed Slot Release (`runtime/inference_queue.py`):**
+- Static input-budget arithmetic (`2,000 + 6,500 + 10,000 = 18,500`) alone does **not** prove freedom from HTTP 500 `Context size has been exceeded.` once template tokens, thinking budgets, generated output, continuations, and retained slot caches are counted.
+- `InferenceQueue` tracks **total effective endpoint KV reservations** across all active/resident slots against the measured shared pool (`24,576` tokens in Profile A desktop) and per-slot cap (`16,384` tokens), counting rendered/tokenized prompts (preferring actual `/tokenize` counts with `2.8 chars/token` conservative fallback), unrendered thinking/output headroom, and resident slot cache without double-counting cached prefixes or treating cached tokens as free. Over-budget work is trimmed, deferred, or preempted by priority (`control` code path > live perception/Executive > background consolidation).
+- **Server-confirmed slot release:** Closing an HTTP SSE stream or cancelling a Python task does not prove `llama-server` has freed the slot. After any abort, `InferenceQueue` keeps the slot reserved until a verified server-side idle/release observation (e.g., `/slots` idle status or tested server release handshake) confirms release; if bounded waiting expires, the slot is quarantined/deferred and an error is reported rather than overlapping sequences.
 
 #### Profile B (Measurement-Gated Optional Upgrade) — RTX 4090 + Secondary Perception GPU
 - **GPU 0 (`RTX 4090`, `:8080`):** 100% dedicated to `Qwen3-30B-A3B` (`id_slot=1,2` with larger context or `Q5_K_M`).
@@ -338,12 +281,40 @@ class ObservedEntityState(FrozenModel):
     uncertainty: Literal["authoritative", "estimated", "disconnected"] = "authoritative"
 
 
+class InformationLabel(FrozenModel):
+    """Code-assigned privacy, trust, and retention label carried by every content fragment (including RAM)."""
+    visibility_constraints: tuple[str, ...]  # Conjunction (audience MUST satisfy ALL constraints)
+    capture_policy: CapturePolicy
+    provenance: ProvenanceLevel
+    context_tainted: bool = False
+    retention_class: Literal["raw", "derived", "approved_ltm"] = "raw"
+    content_expires_at: AwareDatetime | None = None
+    source_ids: tuple[str, ...] = ()         # Contributing fragment/source IDs (may include RAM-only IDs)
+
+
+class ContextFragment(FrozenModel):
+    fragment_id: str
+    kind: str                                # e.g. "window_turn", "percept", "recall", "watch", "receipt"
+    content: str
+    label: InformationLabel
+
+
+class ContextBundle(FrozenModel):
+    """Policy-filtered prompt context bound to an audience_revision snapshot."""
+    purpose: str
+    target_stream_id: str
+    audience_revision: int
+    fragments: tuple[ContextFragment, ...] = ()
+    effective_label: InformationLabel
+
+
 class SituationalState(FrozenModel):
     """'What is happening right now in this stream?' — deterministically maintained."""
     stream_id: str
     capture_policy: CapturePolicy = CapturePolicy.NORMAL
     audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] = "partial_unknown"
     known_audience_ids: tuple[str, ...] = ()   # Full roster if complete_member_list / private_dm
+    audience_revision: int = 1                 # Bumped on any roster, audience_mode, or capture_policy change
     recent_speaker_ids: tuple[str, ...] = ()   # Distinct from who can see/hear!
     floor_holder_person_id: str | None = None
     last_ai_utterance_at: AwareDatetime | None = None
@@ -550,15 +521,20 @@ class DirectToolCallSpec(FrozenModel):
 
 class PreApprovedAction(FrozenModel):
     """
-    Exact action+resource+arguments authorized by an UNTAINTED user turn and frozen onto GoalRecord.
-    Untrusted worker results may trigger an exact match (unless HIGH_RISK_WRITE) but can never alter it.
+    Bounded capability frozen onto a GoalRecord from an UNTAINTED, restricted commitment context.
+    Default remaining_uses=1; atomically consumed at dispatch claim and bound to (goal_id, goal_version).
     """
+    grant_id: UUID = Field(default_factory=uuid4)
     toolset: Literal["home", "personal"]
     tool_name: str
     target_resource: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     authorized_by_person_id: str
     authorized_at: AwareDatetime
+    goal_version: int = 1
+    remaining_uses: int = Field(default=1, ge=0)
+    expires_at: AwareDatetime | None = None
+    revoked_at: AwareDatetime | None = None
 
 
 class WorkerJobSpec(FrozenModel):
@@ -632,8 +608,20 @@ class ActionRecord(FrozenModel):
     receipt_summary: str | None = None
     reversible: bool = False
     reconciliation_hint: str | None = None     # e.g. "read_back:home.get_thermostat"
+    consumed_grant_id: UUID | None = None
+    redacted_reason: str | None = None         # Set ("erased_source") on post-deletion content-free safety stubs
     created_at: AwareDatetime
     updated_at: AwareDatetime
+
+
+class ReminderDeliveryState(str, Enum):
+    PENDING = "pending"
+    DUE = "due"
+    DELIVERED = "delivered"
+    FAILED = "failed"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+    CANCELLED = "cancelled"
+    PURGED = "purged"
 
 
 class PendingConfirmation(FrozenModel):
@@ -705,17 +693,32 @@ class OutgoingAction(FrozenModel):
 
 ---
 
-## 6. Security, Trust Boundaries & Authorization Architecture
+## 6. Security, Information Flow, Trust Boundaries & Authorization Architecture
 
-Security is enforced deterministically in Python (`src/cat_ai/security/policy.py`). Text delimiters around untrusted data are defense-in-depth only, never the security boundary.
+Security is enforced deterministically in Python (`src/cat_ai/security/policy.py` and `src/cat_ai/security/context_assembler.py`). Text delimiters around untrusted data are defense-in-depth only, never the security boundary.
 
-### 6.1 Three-Question Authorization Gate
-Before any MCP tool executes, `MCPRegistry` evaluates **three separate questions in code**:
+### 6.1 Information-Flow Contract (RAM, Prompts, Persistence & Output)
+Every content-bearing fragment entering a prompt, RAM window, storage sink, output adapter, or worker handoff carries a code-assigned `InformationLabel` (never LLM-generated). Missing or unclassifiable labels fail closed. For any derived content $y$ built from admitted fragment set $D$:
+1. **Visibility conjunction ($A(y) \implies \forall x \in D,\ A(x)$):** Permitted audiences intersect across all contributing fragments; if the intersection cannot be represented safely, restrict or withhold the artifact.
+2. **Persistence monotonicity ($P(y) \implies \forall x \in D,\ P(x)$):** `NO_STORE` dominates `PRIVATE_ONLY` dominates `NORMAL`. Any contributing RAM-only fragment makes derived output RAM-only (no durable efference, trace, goal, reminder, watch, or write-ahead accounting).
+3. **Taint monotonicity ($T(y) = \bigvee_{x \in D} T(x)$):** Taint and confidentiality are orthogonal; provenance inherits the least-trusted source and can never be laundered through summary, recall, or handoff.
+4. **Expiry monotonicity ($E(y) \le \min_{x \in D} E(x)$):** Derived content cannot silently extend an earlier contributing deadline unless an explicit policy-authorized retention transition (§7.3) applies.
+5. **Conservative LLM attribution:** Because LLM output cannot prove token-level independence, unrestricted generation conservatively treats **all admitted content fragments** as dependencies; independence requires a clean restricted context (§7.3).
+6. **Audience-revision & chunk-level output revalidation:** Every active output stream is bound to its `ContextBundle.audience_revision` snapshot; any roster, `audience_mode`, or `CapturePolicy` change bumps `audience_revision`, evicts incompatible RAM fragments, and aborts in-flight generation before further chunks or adapter delivery.
+
+### 6.2 Three-Question Authorization Gate & Atomic Dispatch Linearization
+Before any MCP tool executes, `MCPRegistry` evaluates **three separate questions in code**—and **re-evaluates them atomically at the dispatch linearization point** (`BEGIN IMMEDIATE` SQLite transaction before MCP invocation):
 1. **Identity:** Who is requesting or approving (`speaker_person_id`, `identity_confidence`)?
-2. **Permission:** Does that person hold the required static `permission_tier` *and* per-resource ACL for `target_resource`?
-3. **Intent (Pre-Approved Exact Grant):** Is the exact `(toolset, tool_name, target_resource, arguments)` present in `goal.preapproved_actions` frozen from an **untainted** user turn?
+2. **Permission:** Does that person currently hold the required static `permission_tier` *and* per-resource ACL for code-derived `target_resource`?
+3. **Approval Mode & Bounded Intent:** Directly authorized untainted actions execute under current policy without needing a grant; tainted low/medium writes require an unexpired, unrevoked exact `PreApprovedAction` grant with `remaining_uses > 0` (bound to canonical tool/resource/args, principal, `goal_id`, and `goal_version`) or fresh confirmation; **`HIGH_RISK_WRITE` ALWAYS requires mandatory confirmation** regardless of any grant.
 
-### 6.2 Complete Taint Model & Exact-Grant Execution Policy
+**Atomic Dispatch Claim & Durable Side-Effect Gate:**
+- In a single serialized SQLite transaction (`claim_action_for_execution`), verify: (a) goal exists, is active, and matches exact `expected_goal_version`; (b) action is in expected predecessor state with unique idempotency key and canonical tool/resource/arguments; (c) none of `[action_id, goal_id, *source_ids]` is privacy-fenced and effective labels/capture policy permit durable accounting; (d) current identity, RBAC/ACL, risk tier, and approval mode hold; (e) consume 1 grant use (or confirmation) and commit `EXECUTING` **before** calling MCP.
+- Failed CAS or prohibited durable accounting (`NO_STORE`) returns `False` and **forbids dispatch** (never using ephemeral bookkeeping to execute an unaccounted durable write; decline or request a fresh persistable instruction in a clean context). Never hold a DB transaction over network or LLM calls.
+- Cancel/purge and dispatch claims share the same serialization order: pre-claim cancellation produces zero invocations; post-claim cancellation halts remaining batch calls and preserves `OUTCOME_UNKNOWN` for permitted read-back reconciliation. Consumed grants are never automatically replenished after failure or uncertainty.
+- `ExecuteToolsOutput.direct_tool_calls` is hard-capped (`max_length=8`); simultaneous ambiguous `PendingConfirmation` targets require explicit disambiguation rather than arbitrary recency selection.
+
+### 6.3 Complete Taint Model & Exact-Grant Execution Policy
 
 - **When `context_tainted = True`:** A turn is marked tainted if **any** of the following enter Executive context:
   1. `WorkerCompleted` output with `provenance = "external_untrusted"` (all `research` outputs),
@@ -725,23 +728,26 @@ Before any MCP tool executes, `MCPRegistry` evaluates **three separate questions
 - **Transitive Provenance:** Derived summaries and assertions inherit the *lowest* trust level of their parents via `DERIVATION_EDGES`—untrusted content can never launder itself through consolidation.
 - **Taint + Risk Matrix (Code-Computed `PolicyDecision`):**
 
-| `ToolRiskTier` | Required Tier & Min `identity_confidence` | `context_tainted = False` | `context_tainted = True` (Exact `PreApprovedAction` Match) | `context_tainted = True` (Outside Pre-Approved Grants) |
+| `ToolRiskTier` | Required Tier & Min `identity_confidence` | `context_tainted = False` | `context_tainted = True` (Exact `PreApprovedAction` Match, `remaining_uses > 0`) | `context_tainted = True` (Outside / Exhausted Grants) |
 | :--- | :--- | :--- | :--- | :--- |
 | **`READ_ONLY`** | `guest` (≥0.50) + resource read ACL | `ALLOW` | `ALLOW` | `ALLOW` |
-| **`LOW_IMPACT_WRITE`** | `household` (≥0.75) + resource write ACL | `ALLOW` | `ALLOW` | **`CONFIRM_REQUIRED`** |
-| **`MEDIUM_IMPACT_WRITE`** | `household` (≥0.80) + resource write ACL | `ALLOW` | `ALLOW` | **`CONFIRM_REQUIRED`** |
+| **`LOW_IMPACT_WRITE`** | `household` (≥0.75) + resource write ACL | `ALLOW` | `ALLOW` *(consumes 1 use)* | **`CONFIRM_REQUIRED`** |
+| **`MEDIUM_IMPACT_WRITE`** | `household` (≥0.80) + resource write ACL | `ALLOW` | `ALLOW` *(consumes 1 use)* | **`CONFIRM_REQUIRED`** |
 | **`HIGH_RISK_WRITE`** | `owner` (≥0.90) + resource write ACL | **`CONFIRM_REQUIRED`** | **`CONFIRM_REQUIRED`** *(always confirms!)* | **`CONFIRM_REQUIRED`** |
 
-- **Freezing Grants Safely:** `ExecutiveLLMOutput.proposed_preapproved_actions` is accepted by runtime code **only** when `context_tainted == False` and the speaker passes Permission checks for each proposed action. Tainted turns can **never** mint new pre-approvals.
+- **Freezing Grants Safely:** `ExecutiveLLMOutput.proposed_preapproved_actions` is accepted by runtime code **only** when `context_tainted == False`, formed/validated in a restricted commitment context (§7.3), the speaker passes Permission checks for each proposed action, and goal CAS succeeds on `(goal_id, expected_version, active_status)`. Tainted turns can **never** mint or replenish grants.
 - **Static Security Tables & Code-Derived Resources:** `persons.permission_tier` and per-resource `resource_acls` (supporting glob patterns and `owner_scoped` enforcement in `config/security.yaml`) live in static config/admin tables and are strictly read-only to LLMs and `ConsolidationDaemon`. Canonical `target_resource` identifiers are derived deterministically in Python from `(tool_name, arguments, caller_person_id)`—LLM-supplied `target_resource` values are never trusted.
 - **Worker Isolation:** `research` and `coding` workers have zero access to `home`/`personal` MCP credentials.
 
-### 6.3 Audience-Mode Visibility & Private `WatchItem` Nudges
-Because "who spoke" does **not** equal "who can see or hear", `MemoryMerger` and read tools (such as `personal.list_reminders`) gate visibility scopes strictly on `SituationalState.audience_mode`:
-- **`private_dm`:** `private:<peer_id>` allowed.
-- **`complete_member_list` (e.g., Discord/Matrix roster):** `private:<person_id>` allowed **only** if `known_audience_ids == (person_id,)`; `"household"` allowed **only** when every member in `known_audience_ids` holds `OWNER` or `HOUSEHOLD` tier (external guest/untrusted channels receive only `stream:<id>` and `public`).
-- **`partial_unknown` (ambient room / audio):** `private:<person_id>` is **never** retrieved or spoken aloud!
-- **Private `WatchItem`s:** Kept active inside Stage 1 even in shared rooms, tagged `delivery_policy = "private_dm_only"`, so matching Alice's private commitment (via hints or Stage 2 `matched_watch_indices`) stays silent publicly and sends a private DM nudge to Alice.
+### 6.4 Verified Stream Admission, Audience Visibility & Isolated Private `WatchItem`s
+Stream admission, output audience, and control authority are evaluated as **three distinct predicates** before Stage 0 shortcuts or any context assembly:
+1. **Verified Sender Admission (`sender_admitted_to_stream`):** On `private_dm` or `complete_member_list` streams, the current sender MUST be verified (`identity_confidence >= 0.80`) AND present in `known_audience_ids`. An unverified or non-member sender receives `("public",)` scope ONLY, zero access to stream history, goals, watches, confirmations, or Stage 0 control signals (`speech_stop`, `cancel`, `confirm`), and `NO_STORE` quarantine without entering the closed channel's RAM window or replying into the closed stream.
+2. **Audience-Mode Visibility (RAM, STM, LTM & Tools):**
+   - Assigning `private:<person_id>` or `"household"` scope to newly captured content requires verified identity (`identity_confidence >= 0.80`).
+   - **`private_dm`:** `private:<peer_id>` allowed only for the admitted peer.
+   - **`complete_member_list`:** `private:<person_id>` allowed **only** if admitted and `known_audience_ids == (person_id,)`; `"household"` allowed **only** when every member in `known_audience_ids` holds `OWNER` or `HOUSEHOLD` tier and the sender is admitted.
+   - **`partial_unknown` (ambient room / audio):** `private:<person_id>` is **never** admitted into shared-room context or spoken aloud—including via the in-RAM rolling window (`WindowTurn`s are filtered by `InformationLabel`). Unknown passersby gain zero private/household access merely by speaking.
+3. **Isolated Private `WatchItem` Matching Lane:** Private `WatchItem`s stay active in Stage 1 even in shared rooms, but run in an isolated private matching lane that pins matches to opaque eligible handles and an owner-only DM delivery route (`dm:<owner>`). Private watch text, parsed fields, reasoning, and KV suffixes are never persisted onto shared-room STM rows or reused for public replies; owner nudges assemble a fresh owner-authorized `ContextBundle`.
 
 ---
 
@@ -817,10 +823,14 @@ erDiagram
         text goal_id
         text stream_id
         text visibility_scope
+        text visibility_constraints_json
+        text capture_policy
         text speaker_person_id
         text raw_content
         text parsed_json
         text provenance
+        integer context_tainted
+        text retention_class
         integer is_efference_copy
         integer trainable
         text event_timestamp
@@ -837,6 +847,9 @@ erDiagram
         text assertion_status
         text provenance
         text visibility_scope
+        text visibility_constraints_json
+        text retention_class
+        text content_expires_at
         real confidence
         text source_event_time
         text valid_from
@@ -852,14 +865,26 @@ erDiagram
         text episode_summary_id PK
         text stream_id
         text visibility_scope
+        text visibility_constraints_json
         text participant_ids_json
         text summary_text
         text provenance
+        text retention_class
+        text content_expires_at
         real importance_score
         text episode_start
         text episode_end
         text created_at
         text tombstoned_at
+    }
+
+    SOURCE_ANCHORS {
+        text source_id PK
+        text author_person_id
+        text visibility_scope
+        text retention_class
+        text created_at
+        text content_expires_at
     }
 
     DERIVATION_EDGES {
@@ -876,12 +901,28 @@ erDiagram
         text stream_id
         text owner_person_id
         text visibility_scope
+        text visibility_constraints_json
         text summary
         text preapproved_actions_json
         text status
         text created_at
         text updated_at
         text tombstoned_at
+    }
+
+    PREAPPROVED_GRANTS {
+        text grant_id PK
+        text goal_id FK
+        integer goal_version
+        text toolset
+        text tool_name
+        text target_resource
+        text canonical_args_json
+        text authorized_by_person_id
+        integer remaining_uses
+        text authorized_at
+        text expires_at
+        text revoked_at
     }
 
     ACTION_RECORDS {
@@ -895,6 +936,8 @@ erDiagram
         text arguments_json
         text state
         text receipt_summary
+        text consumed_grant_id
+        text redacted_reason
         integer reversible
         text reconciliation_hint
         text created_at
@@ -948,6 +991,7 @@ erDiagram
 
     REMINDERS {
         text reminder_id PK
+        text delivery_id
         text goal_id FK
         text source_event_id
         text owner_person_id
@@ -957,6 +1001,7 @@ erDiagram
         text due_at_utc
         text due_at_label
         text status
+        text delivery_ack_at
         text created_at
         text tombstoned_at
     }
@@ -978,90 +1023,115 @@ erDiagram
     }
 ```
 
-### 7.3 Complete Cascading Deletion & SQLite Privacy Hardening
-1. **Pre-Capture Enforcement:** `CapturePolicy.NO_STORE` streams never write to SQLite (not even `COGNITIVE_TRACES`).
-2. **Expanded `DERIVATION_EDGES` & `TRACE_CONTEXT_EVENTS`:** Links source `short_term_events` to **every derived representation**: AI efference copies (which may quote the secret), `GOALS`, `ACTION_RECORDS`, `WATCH_ITEMS`, `PENDING_CONFIRMATIONS`, `LTM_EPISODES`, `BELIEF_ASSERTIONS`, and `COGNITIVE_TRACES`—plus `TRACE_CONTEXT_EVENTS` tracks every event ID included in downstream 8-turn prompt windows or recalled memory snippets so later traces quoting a forgotten line are purged too.
-3. **Atomic SQLite Purge (`PrivacyManager.purge()`):** Inside one transaction:
-   - Evicts matching records from RAM (`WorkingMemory`, `WorldState`, `AttentionAgenda`).
-   - Walks `DERIVATION_EDGES` recursively and `TRACE_CONTEXT_EVENTS` to tombstone/wipe derived rows across `short_term_events`, `short_term_events_fts`, `ltm_episodes`, `ltm_episodes_fts`, `ltm_episodes_vec`, `belief_assertions`, `goals`, `action_records`, `watch_items`, `pending_confirmations`, `cognitive_traces`, and `trace_context_events`.
-   - Registers purged IDs in an in-RAM **Purge Fence** so in-flight workers/consolidators cannot re-insert deleted data.
-   - Commits with `PRAGMA secure_delete = ON;`, FTS5 `secure-delete`, immediately runs **`PRAGMA wal_checkpoint(TRUNCATE);`**, and inspects the returned `(busy, log_frames, checkpointed_frames)` row to verify truncation actually succeeded (`wal_truncated = (busy == 0 and log_frames == checkpointed_frames)`).
-4. **Opt-In Export:** `trainable` defaults to `0`; JSONL dataset export queries strictly `WHERE trainable = 1 AND tombstoned_at IS NULL`.
+### 7.3 Separated Lineage, Retention Lifecycle & Explicit Erasure (`PrivacyManager`)
+
+1. **Pre-Capture Enforcement & Ephemeral Forget Commands:** `CapturePolicy.NO_STORE` streams never write to SQLite (not even `COGNITIVE_TRACES` or safety stubs). Incoming `FORGET_REQUEST` utterances stay strictly in RAM until intent/capture checks pass (never persisting raw forget-command text or candidate secrets on matched, unmatched, low-confidence, or denied branches) and are RAM-evicted on every branch; legacy persisted copies are purged defensively.
+2. **Operational Split of Lineage (Exposure vs. Content Dependency vs. Control Authority):**
+   - **Prompt Exposure (`TRACE_CONTEXT_EVENTS`):** Records every fragment/event ID exposed in a prompt (window turns, recalled snippets). Erasure removes exposed trace/prompt logs, but prompt exposure NEVER grants authority to delete or cancel another person's unrelated commitment.
+   - **Content Dependency (`DERIVATION_EDGES`):** Records actual or conservative content dependencies (including genuine cross-speaker quotes, AI efference copies, cancel acknowledgements, goals, actions, watches, confirmations, and LTM). Bounded by construction: durable goals, grants, reminders, watches, and write-ahead arguments are generated or deterministically validated in a **restricted commitment context** (authorized current request + explicitly referenced permitted goals/receipts/memories — never recursive unrestricted historical efference or broad mixed-speaker windows by default, and never merely relabelling an unrestricted proposal).
+   - **Control Ownership & Lifecycle (`owner_person_id`, `author_person_id`, `goal_version`):** Determines who may cancel, approve, edit, or authorize a forget root. Authority is never derived by walking `DERIVATION_EDGES` or `TRACE_CONTEXT_EVENTS`.
+3. **Explicit Forgetting & Post-Deletion Safety Stubs (Locked Policy Decision 2):**
+   - Authenticate explicit forget roots against authorship/ownership (`author_person_id` / `owner_person_id`, or owner privilege), never transitive ancestry.
+   - Compute a **fixed-point closure** over `DERIVATION_EDGES` and FK ownership relations (including `short_term_events WHERE goal_id IN (...)`), removing/redacting genuinely content-dependent descendants across containers regardless of container owner.
+   - Install **Purge Fences** before async writers can repopulate deleted IDs; evict RAM (`WorldState`, `AttentionAgenda`, `GoalManager`, `ActionLedger`), invalidate active `audience_revision`/context snapshots, delete purged IDs from `DERIVATION_EDGES` after traversal, chunk SQL `IN (...)` batches (`<= 500`), commit under `PRAGMA secure_delete = ON;` + FTS5 `secure-delete`, and verify **`PRAGMA wal_checkpoint(TRUNCATE);`** (`busy == 0`; retry or report incomplete if readers block truncation).
+   - **Post-Deletion Action Safety Stubs:** Pending/unclaimed actions (`PROPOSED`, `AUTHORIZED`) are cancelled and purged. Already-executed external actions (`SUCCEEDED`, `FAILED`, `OUTCOME_UNKNOWN`)—when permitted by policy and `CapturePolicy != NO_STORE`—are redacted into minimal privacy-checked safety stubs (`action_id`, allowlisted static `toolset`/`tool_name`, `state`, timestamps, `redacted_reason = "erased_source"`, optional verified non-sensitive allowlisted `target_resource` only when required for reconciliation; zero arguments, receipt secrets, prompt/goal text, or content-bearing identifiers). Purge during `EXECUTING` halts further work and transitions to `OUTCOME_UNKNOWN`; late receipts may update minimal status only and never resurrect erased data. `NO_STORE` never leaves a stub.
+4. **Retention Expiration vs. Explicit Forgetting (Locked Policy Decision 1):**
+   - Raw STM retention: `OWNER` indefinite, `HOUSEHOLD` 90d, `GUEST` 7d, `UNTRUSTED` 1d. AI efference copies and derived representations inherit `min(E(x))` across contributing sources and originating actor policy—never gaining an indefinite TTL merely because the AI spoke or an owner followed up.
+   - **Approved LTM Retention Transition:** `OWNER` approved LTM is indefinite; `HOUSEHOLD` approved LTM is **bounded & configurable** (default `365` days, explicit opt-in config for indefinite); `GUEST` (`<= 7d`) and `UNTRUSTED` (`<= 1d`) are never promoted to indefinite. Retention clocks compute from the **original source event time** (or a separately recorded explicit policy-permitted renewal)—never reset by consolidation, recall, summarization, or a later speaker; mixed sources use the earliest applicable authorized deadline.
+   - **Content-Free Source Anchors (`SOURCE_ANCHORS`):** When raw STM expires while authorized LTM survives, retain a scoped content-free anchor (`source_id`, `author_person_id`, `visibility_scope`, `retention_class`, `created_at`, `content_expires_at` — zero raw text or reversible encoding) so explicit forgetting still authorizes and cascades to surviving LTM. Garbage-collect orphaned anchors and obsolete edges once no retained descendants remain.
+5. **Opt-In Export:** `trainable` defaults to `0`; JSONL dataset export queries strictly `WHERE trainable = 1 AND tombstoned_at IS NULL` and enforces `InformationLabel` guards.
 
 ---
 
-## 8. 3-Stage Perception, Addressed Stage 0 Safety & State Machine
+## 8. 3-Stage Perception, Verified Control Lane & State Machine
 
-### 8.1 Stage 0 — Safe Multi-Party Shortcuts (<1 ms, Zero LLM)
-Stage 0 shortcuts (`speech_stop`, `goal_cancel`, `confirmation_reply`) **never** fire on unaddressed room chatter. Every shortcut requires **both**:
-1. **Addressed to the AI:** explicit `@mention` (configured as `@cat` / `cat-ai`; bare `"cat"` is intentionally excluded so pet utterances like *"Cat, stop that!"* or *"cat food"* never false-trigger), explicit reply-to-AI, `audience_mode == "private_dm"`, **or** speaker is inside the active AI conversational latch window (`seconds_since_last_ai_turn <= latch_window_sec` AND `floor_holder_person_id in ("self", speaker_person_id)` — an unknown `None` floor holder does NOT count as latched), **AND**
-2. **Active Target in That Exact `stream_id`:** an actively streaming output, an active `GoalRecord`, or an unexpired `PendingConfirmation`.
+### 8.1 Stage 0 — Verified Admission & Non-Blocking Multi-Party Shortcuts (<1 ms, Zero LLM)
+Before Stage 0 evaluates any shortcut, **verified stream admission and control authority** (§6.4) run first. Unverified or non-member senders on `private_dm` or `complete_member_list` streams have `output_active_in_stream = False` and cannot trigger `speech_stop`, `goal_cancel`, or `confirmation_reply`. Verified Stage 0 controls run on a **non-blocking control lane** into the single versioned state arbiter—accepting input even while the Executive is decoding or waiting on an MCP tool.
 
-- **Speech-Stop (`"quiet"`, `"hold on"`):** Halts output playback only; active goals continue.
+Every Stage 0 shortcut requires **all three**:
+1. **Verified Admission & Control Authority:** Sender is admitted to the stream and authorized for the specific control (preserving legitimate local room barge-in while blocking remote non-members).
+2. **Addressed to the AI:** explicit `@mention` (`@cat` / `cat-ai`; bare `"cat"` excluded), explicit reply-to-AI, admitted `private_dm`, **or** speaker inside the active AI conversational latch window using a **monotonic local clock** for live intervals (and explicit bounded skew tolerance `<= 2.0s` for deterministic event-time replay) AND `floor_holder_person_id in ("self", speaker_person_id)`.
+3. **Active Target in That Exact `stream_id`:** an actively streaming output, an active `GoalRecord`, or a uniquely targeted unexpired `PendingConfirmation`.
+
+- **Speech-Stop (`"quiet"`, `"hold on"`):** Halts output playback only; active goals and due reminders continue (`SpeechStop` never marks a due reminder delivered or lost).
 - **Goal-Cancel Targeting:**
-  - Singular (`"never mind"`, `"stop that"`, `"cancel"`): cancels **only the most recently active goal owned by that speaker in that `stream_id`**.
+  - Singular (`"never mind"`, `"stop that"`, `"cancel"`): cancels **only the most recently active goal owned by that speaker in that `stream_id`**, serialized with dispatch claims.
   - Explicit plural (`"cancel all"`, `"cancel everything"`): cancels all active goals owned by that speaker in that `stream_id` (or all active stream goals if spoken by an `owner`).
-- **Confirmation Allowlist:** Matches only a narrow exact-phrase allowlist (`"yes"`, `"confirm"`, `"yeah, go ahead"`, `"do it"`, `"approved"`) from an ID in `required_approver_ids` within the 60–120s TTL; ambiguous/longer replies fall through to Executive.
+- **Confirmation Allowlist:** Matches only a narrow exact-phrase allowlist (`"yes"`, `"confirm"`, `"yeah, go ahead"`, `"do it"`, `"approved"`) from a currently authorized ID in `required_approver_ids` within the 60–120s TTL when a **unique** eligible pending confirmation exists; ambiguous simultaneous confirmations fall through for explicit disambiguation.
 
-### 8.2 Stage 1 → Stage 2 Suffix-Extended Flow (Pinned Slot 0)
+### 8.2 Stage 1 → Stage 2 Suffix-Extended Flow (Pinned Slot 0 via `InferenceQueue`)
 - **Stage 1 (`id_slot=0`, `enable_thinking=false`, `max_tokens=1`, `logprobs=true`):**
-  - Prompt order: `[Static Perception Instructions + Few-Shot Examples] + [Active WatchItems (incl. private)] + [8-Turn Adjacency Window + Floor] + [New Burst]` (mutable agenda sits *after* static rules/examples so agenda edits never bust the static prefix cache).
-  - Reads pre-sampling logprobs for single-token `{S, N, E}` AND records their combined probability mass (`candidate_mass`). When `candidate_mass < min_candidate_mass` (`0.50` default), Stage 1 falls back to Stage 2 Full Parse instead of trusting rescaled noise.
-  - **Structural empty-agenda silence invariant:** Because Stage 0 already catches explicit `@cat`/`cat-ai` mentions, replies-to-AI, and `private_dm`, any unaddressed shared-room turn reaching Stage 1 with `in_active_latch == False` AND an empty `AttentionAgenda` can only resolve to `S` or `N`—never an unsolicited `E`. *(Note: multi-person joint-conversation latch groups—representing multiple participants engaged with the AI together—are intentionally preserved over single-interlocutor locking and can be refined as an active-participant set in Phase 2–3.)*
+  - Prompt order: `[Static Perception Instructions + Few-Shot Examples] + [Eligible WatchItems] + [Audience-Filtered 8-Turn Window + Floor] + [New Burst]`. `InferenceQueue` reserves Slot 0 across Stage 1 and Stage 2 within the same security context.
+  - Private `WatchItem`s execute in an **isolated private matching lane** (§6.4): match results pin to opaque eligible handles + owner-only delivery route without copying private fields into shared-room `parsed_json`, traces, or replies.
+  - Reads pre-sampling logprobs for single-token `{S, N, E}` AND records their combined probability mass (`candidate_mass`). When `candidate_mass < min_candidate_mass` (`0.50` default), Stage 1 falls back to Stage 2 Full Parse.
+  - **Structural empty-agenda silence invariant:** Unaddressed shared-room turns reaching Stage 1 with `in_active_latch == False` AND an empty `AttentionAgenda` resolve only to `S` or `N`—never an unsolicited `E`. *(Multi-person joint-conversation latch groups remain intentionally preserved.)*
+  - **Priority-Preserving Agenda Eviction (`AttentionAgendaManager`):** Serialized by an `asyncio.Lock`; cap enforcement (≤12) never evicts a higher-priority item for a lower-priority item and uses deterministic `(priority, expires_at, created_at)` tie-breaking.
 - **Stage 2 (`id_slot=0`, runs ONLY on `N` or `E`, `enable_thinking=false`):**
-  - Prompt is a **strict suffix extension** of Stage 1 (appending Stage 2 JSON extraction instructions *after* the new burst) for ~100% Slot 0 KV prefix reuse!
-  - Emits `FullParseLLMOutput`, including `complexity_hint` used to select the Executive's **pre-generation thinking budget** (`trivial` → 0 tokens; `tool_simple` → ≤256; `complex` → ≤768).
-- **Typed `InternalEvent` Fast-Track:** Worker completions, timers, overdue goals, confirmation expirations, and entity state changes bypass Stage 0–2 completely and route directly to `GoalManager` / Executive under per-key rate limits.
+  - Strict suffix extension of Stage 1 within the **same security context** (if private watch lane fired and a public reply is also required, run a separate clean public parse instead of reusing private reasoning/KV suffix).
+  - Emits `FullParseLLMOutput`, including `complexity_hint` selecting the Executive's pre-generation thinking budget (`trivial` → 0; `tool_simple` → ≤256; `complex` → ≤768).
+- **Typed `InternalEvent` Fast-Track:** Worker completions, due reminders, overdue goals, confirmation expirations, and entity state changes bypass Stage 0–2 completely and route directly to the versioned state arbiter under per-key rate limits.
 
 ### 8.3 Cognitive State Machine
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE
-    IDLE --> PRE_GATE : External Percept
+    IDLE --> ADMISSION : External Percept
     IDLE --> GOAL_RESUME : Typed InternalEvent (Worker / Timer / Overdue / Expiry)
     IDLE --> CONSOLIDATING : Idle Timeout (Slot 2, 5-10 Event Batch)
-    CONSOLIDATING --> PRE_GATE : Live Traffic -> Abort Slot 2 SSE
+    CONSOLIDATING --> ADMISSION : Live Traffic -> Abort Slot 2 SSE + Confirm Release
 
-    PRE_GATE --> SPEECH_STOP : Addressed Quiet / Hold On (<1ms)
-    PRE_GATE --> CANCEL_GOAL : Addressed Cancel (<1ms)
-    PRE_GATE --> MICRO_GATE : Ambient Turn (Slot 0)
-    PRE_GATE --> FULL_PARSE : Addressed Mention / DM / Reply / Exact Confirm
+    ADMISSION --> IDLE : Unadmitted Closed-Stream Sender (Quarantined)
+    ADMISSION --> PRE_GATE : Verified Admission + InformationLabel
 
-    MICRO_GATE --> IDLE : P(S) -> SILENT (Respect CapturePolicy)
-    MICRO_GATE --> FULL_PARSE : P(N) or P(E) (Suffix Extension on Slot 0)
+    PRE_GATE --> SPEECH_STOP : Verified Addressed Quiet / Hold On (<1ms, Non-Blocking)
+    PRE_GATE --> CANCEL_GOAL : Verified Addressed Cancel (<1ms, Non-Blocking)
+    PRE_GATE --> FORGET_FLOW : Ephemeral Forget Request (RAM-Only Ingress)
+    PRE_GATE --> MICRO_GATE : Ambient Turn (Slot 0 via InferenceQueue)
+    PRE_GATE --> FULL_PARSE : Addressed Mention / DM / Reply / Unique Exact Confirm
+
+    MICRO_GATE --> IDLE : P(S) -> SILENT (Respect Label & CapturePolicy)
+    MICRO_GATE --> FULL_PARSE : P(N) or P(E) (Same-Context Slot 0 Suffix)
 
     FULL_PARSE --> IDLE : NOTE only
-    FULL_PARSE --> EXECUTIVE : ENGAGE (MemoryMerger + WorldState Snapshot)
-    GOAL_RESUME --> EXECUTIVE : goal_version Check OK
+    FULL_PARSE --> EXECUTIVE : ENGAGE (Labelled ContextBundle + WorldState)
+    GOAL_RESUME --> EXECUTIVE : goal_version + Fence Check OK
 
     EXECUTIVE --> IDLE : observe_only
-    EXECUTIVE --> STREAM_OUT : Tool-Free respond / clarify / ack_and_work
-    EXECUTIVE --> ACTION_EXEC : execute_tools (Write-Ahead ActionRecord + Policy)
-    EXECUTIVE --> ASYNC_WORKER : WorkerJobSpec (Slot 2)
+    EXECUTIVE --> STREAM_OUT : Tool-Free respond / clarify / ack_and_work (Chunk-Checked)
+    EXECUTIVE --> COMMIT_CTX : Durable Proposal / execute_tools
+    COMMIT_CTX --> ACTION_CLAIM : Atomic BEGIN IMMEDIATE Claim (CAS + Grant + Durable Gate)
+    ACTION_CLAIM --> EXECUTIVE : Claim Denied / Confirm Required / Policy Changed
+    ACTION_CLAIM --> ACTION_EXEC : Claimed EXECUTING
+    EXECUTIVE --> ASYNC_WORKER : WorkerJobSpec (Slot 2 via InferenceQueue)
 
-    ACTION_EXEC --> RECONCILE : Timeout -> OutcomeUnknown (Read-Back Entity State)
+    ACTION_EXEC --> RECONCILE : Timeout / Post-Claim Cancel -> OutcomeUnknown
     RECONCILE --> EXECUTIVE : Reconciled / Uncertain Receipt
-    ACTION_EXEC --> EXECUTIVE : Validated Receipts / Confirm Needed
+    ACTION_EXEC --> EXECUTIVE : Validated Receipts
     ASYNC_WORKER --> GOAL_RESUME : InternalEvent(WorkerCompleted)
-    CANCEL_GOAL --> STREAM_OUT : Abort SSE + Report ActionLedger Truthfully
-    SPEECH_STOP --> IDLE : Playback Stopped (Goals Preserved)
+    CANCEL_GOAL --> STREAM_OUT : CAS Cancel + Abort SSE + Confirm Release + Truthful Report
+    FORGET_FLOW --> IDLE : Auth Roots + Fixed-Point Purge + WAL Verify
+    SPEECH_STOP --> IDLE : Playback Stopped (Goals & Due Reminders Preserved)
 
-    STREAM_OUT --> IDLE : Output Emitted (or Private DM Nudge) + Efference Copy
+    STREAM_OUT --> IDLE : Output Acked (or Private DM Nudge) + Labelled Efference Copy
 ```
 
 ---
 
 ## 9. Executive, Scoped MCP Layer, Workers & Receipt-Grounded Output
 
-- **Fixed Executive Prefix (`id_slot=1`):** Static persona + fixed canonical definitions of `home` and `personal` MCPs never reorder or toggle between turns.
+- **Fixed Executive Prefix (`id_slot=1`):** Static persona + fixed canonical definitions of `home` and `personal` MCPs never reorder or toggle between turns. `ExecuteToolsOutput.direct_tool_calls` is capped at `max_length=8`.
 - **Receipt-Grounded Output & `OutcomeUnknown` Reconciliation:**
   - `ExecutiveLLMOutput` validator forbids `streamable_reply` when `stance == "execute_tools"`.
-  - When a write-ahead `ActionRecord` hits a timeout (`OUTCOME_UNKNOWN`), the runtime executes its `reconciliation_hint` (e.g., read-only `home.get_thermostat` updating `OBSERVED_ENTITIES`) before reporting back. Because most MCP tools ignore idempotency keys—and creations like `reminders.create` aren't naturally idempotent—non-reconcilable timeouts are reported as uncertain rather than blindly retried!
-- **Isolated Async Workers (`id_slot=2`):**
-  - `research`: Readability-stripped fetch (≤2k tokens/page, ≤12k active tokens inside the 16k slot), output forced to `provenance = "external_untrusted"`.
+  - Both tool-free and tool-using turns pass receipt-grounded validation catching active, passive, and sentence-start ungrounded action claims (e.g., *"The front door is now unlocked."*, *"Unlocked the front door!"*), buffering/replacing unverified claims with deterministic receipt-grounded responses.
+  - When a claimed `ActionRecord` hits a timeout (`OUTCOME_UNKNOWN`), the runtime executes its `reconciliation_hint` (when permitted by current policy/retention) before reporting back; non-reconcilable timeouts are reported truthfully as uncertain without blind retries.
+- **Isolated Async Workers (`id_slot=2` via `InferenceQueue`):**
+  - `research`: Readability-stripped fetch (`<=2k` tokens/page, `<=12k` token **ingestion budget** trimmed to the active profile's admitted slot budget, e.g., `<=10k` prompt tokens in Profile A), output forced to `provenance = "external_untrusted"` and `context_tainted = True`.
   - `coding`: Isolated `dev_tools` MCPs, returns `verbatim_block` preserved untouched.
-- **Deterministic `OutputCoordinator` (Zero LLM Calls):** Streams safe replies via SSE, routes private `WatchItem` nudges to `dm:<owner>`, appends `verbatim_block`, honors `SpeechStop`, and writes Efference Copies with `DERIVATION_EDGES`.
+- **Deterministic `OutputCoordinator` & Reminder Delivery Lifecycle (Zero LLM Calls):**
+  - Binds active streams to `ContextBundle.audience_revision` and rechecks audience/policy/fences at output admission and chunk boundaries; aborts immediately on invalidation.
+  - Separates playback state (`SpeechStop`) from reminder commitment/delivery state (`pending -> due -> delivered | failed | outcome_unknown`, `delivery_id`): `SpeechStop` defers stopped playback or routes to an eligible authorized text/private channel, marking `delivered` only after adapter acknowledgement, and recovers `due` reminders across restarts with full fence & visibility revalidation.
+  - Writes labelled Efference Copies (`content_expires_at = min(E(x))`) with `DERIVATION_EDGES` only when `InformationLabel.capture_policy` permits persistence.
 
 ---
 
@@ -1075,15 +1145,19 @@ stateDiagram-v2
 
 ## 11. Failure Modes & Resilience Matrix
 
-| Failure Mode | Risk | Concrete Mitigation in `cat-ai` v2.2 |
+| Failure Mode | Risk | Concrete Mitigation in `cat-ai` v2.3 |
 | :--- | :--- | :--- |
-| **Ambient shortcut misfire** | *"Yeah, go ahead"* to Bob approves a home action | Stage 0 shortcuts strictly require addressed-to-AI + matching active stream target + narrow exact-phrase confirmation allowlist. |
-| **Silent bystander privacy leak** | Private DM secret repeated in front of silent user | `audience_mode` defaults to `partial_unknown` (blocks private recall); private `WatchItem`s deliver private DM nudges. |
-| **Premature or false action claims** | Claims *"I set the thermostat"* without executing or before denial | Validator blocks `streamable_reply` on `execute_tools`; Phase 1 adversarial suite also tests tool-free `respond` turns for hallucinated action claims. |
-| **Indirect prompt injection via web/guests** | Untrusted content triggers reminders or home actions | Full taint tracking (`research`, untrusted memories, guests/bridges) + untainted exact `PreApprovedAction` grants + `CONFIRM_REQUIRED` on anything out-of-grant. |
-| **Action timeout ambiguity** | Device applied change before timeout | Write-ahead `ActionRecord` (`OUTCOME_UNKNOWN`) + read-back into `OBSERVED_ENTITIES` + truthful reporting without blind retries. |
-| **Crash loses confirmations or watch items** | Restart orphans open tasks | `GOALS`, `ACTION_RECORDS`, `PENDING_CONFIRMATIONS`, `WATCH_ITEMS`, `OBSERVED_ENTITIES`, and `COGNITIVE_TRACES` all persist in one SQLite DB. |
-| **Deletion leaks via traces / WAL / efference** | Forgotten secret survives in traces or AI quote | Full `DERIVATION_EDGES` (incl. efference copies, goals, watch items, traces) + single SQLite tx + `secure_delete=ON` + FTS5 `secure-delete` + `wal_checkpoint(TRUNCATE)`. |
+| **Ambient shortcut misfire or remote non-member stop** | *"Yeah, go ahead"* to Bob approves a home action, or outsider stops Alice's closed stream | Verified stream admission runs before Stage 0; shortcuts require verified admission + addressed-to-AI + matching active stream target + unique confirmation target. |
+| **Silent bystander or RAM window privacy leak** | Private DM secret or `PRIVATE_ONLY` turn leaks to another speaker via RAM or closed-channel outsider | Every RAM `WindowTurn` carries `InformationLabel`; `ContextAssembler` filters by audience; private `WatchItem`s use an isolated matching lane; `audience_revision` invalidates in-flight streams at chunk boundaries. |
+| **Cross-percept `NO_STORE` promotion / retention laundering** | Ephemeral bystander turn or guest efference persists permanently under a later owner turn | `InformationLabel` enforces `NO_STORE` dominance and `min(E(x))` deadlines on derived outputs; `CapturePolicy` switches evict incompatible RAM turns; durable side-effect gate declines unaccounted `NO_STORE` writes. |
+| **Mixed-speaker transitive over-deletion** | Guest forgetting an old greeting wipes owner's unrelated reminder via 8-turn window overlap | Split prompt exposure (`TRACE_CONTEXT_EVENTS`) from content dependency (`DERIVATION_EDGES`) and control ownership; isolate durable commitments in a restricted context; authenticate forget roots strictly by ownership. |
+| **Duplicate grant replay or cancel/dispatch race** | Single pre-approval replayed 5× on tainted turn, or stale cancelled goal runs a virtual write | Atomic `BEGIN IMMEDIATE` dispatch claim (`claim_action_for_execution`) verifies current policy/version/fence, consumes bounded `remaining_uses` (default `1`), commits `EXECUTING` before MCP call, and serializes with CAS cancellation (`M5`). |
+| **Premature or passive/sentence-start false action claims** | Claims *"The front door is now unlocked"* without receipts | Discriminated-union GBNF blocks `streamable_reply` on `execute_tools`; receipt-grounded validator catches active, passive, and sentence-start unverified claims across all turns. |
+| **Action timeout ambiguity & post-deletion receipts** | Device applied change before timeout, or late receipt resurrects erased secret | Write-ahead `ActionRecord` (`OUTCOME_UNKNOWN`) + read-back reconciliation; post-deletion safety stubs (non-`NO_STORE` executed actions only) keep zero secrets and block content reinsertion from late receipts. |
+| **Queued reminder delivery loss on `SpeechStop` or restart** | Transient `SpeechStop` marks due reminder fired with zero delivery, or fenced reminder fires | Separate playback (`SpeechStop`) from delivery state (`pending -> due -> delivered` + `delivery_id`); conditional SQLite claim + fence check before publish; defer playback or deliver via eligible private/text route; recover `due` items on restart. |
+| **Slot overlap or KV overflow on abort/saturation** | Cancelled SSE still runs on `llama-server` or concurrent slots exceed `24,576` unified KV | `InferenceQueue` tracks total effective endpoint KV reservations, enforces pre-header/midstream/inter-pass abort, and holds slot reservations until server-confirmed slot release. |
+| **Crash loses confirmations, goals, or watch items** | Restart orphans open tasks | `GOALS`, `PREAPPROVED_GRANTS`, `ACTION_RECORDS`, `PENDING_CONFIRMATIONS`, `WATCH_ITEMS`, `REMINDERS`, `OBSERVED_ENTITIES`, `SOURCE_ANCHORS`, and `COGNITIVE_TRACES` persist in one SQLite DB. |
+| **Deletion leaks via traces / WAL / efference / edges** | Forgotten secret survives in traces, cancel efference, or SQLite WAL | Fixed-point closure + edge cleanup + chunked SQL (`<= 500`) + purge fence + `secure_delete=ON` + FTS5 `secure-delete` + verified `wal_checkpoint(TRUNCATE)`. |
 
 ---
 
@@ -1098,51 +1172,53 @@ cat-ai/
 │   ├── security.yaml             # Static RBAC, per-resource ACLs, ToolRiskTier map, retention defaults
 │   └── salience.yaml             # Provisional logprob thresholds, latch window, confirm allowlist
 ├── docs/
-│   └── ARCHITECTURE.md           # This specification (v2.2 — Frozen Pre-Implementation)
+│   └── ARCHITECTURE.md           # This specification (v2.3 — Phase 1 Close-Out Normative Spec)
 ├── src/cat_ai/
 │   ├── main.py                   # Async runtime bootstrap, SQLite recovery & graceful shutdown
 │   ├── bus/
-│   │   ├── event_bus.py          # Typed asyncio pub/sub bus (Percepts + InternalEvents)
+│   │   ├── event_bus.py          # Typed asyncio pub/sub bus (Percepts + InternalEvents + Controls)
 │   │   └── events.py             # InternalEvent & control signal definitions
-│   ├── schemas/                  # Frozen Pydantic v2 contracts (zero raw UUIDs in LLM outputs)
+│   ├── schemas/                  # Frozen Pydantic v2 contracts (InformationLabel, ContextBundle, bounded grants)
 │   ├── state/
-│   │   ├── world_state.py        # WorldState (SituationalState + OperationalState, SQLite checkpointed)
-│   │   └── attention_agenda.py   # Persisted WATCH_ITEMS manager (<=12 active)
+│   │   ├── world_state.py        # Labelled WorldState + audience_revision + RAM WindowTurns
+│   │   └── attention_agenda.py   # Priority-preserving persisted WATCH_ITEMS manager (<=12 active)
 │   ├── runtime/
-│   │   ├── llama_client.py       # llama-server client (id_slot, SSE, raw logprobs, thinking-cap fallback)
-│   │   ├── inference_queue.py    # Slot-pinned scheduler (0/1/2) + SSE stream-close preemption
+│   │   ├── llama_client.py       # llama-server client (id_slot, SSE, raw logprobs, pre-header/inter-pass abort)
+│   │   ├── inference_queue.py    # Slot-pinned admission scheduler (0/1/2), endpoint KV budget & server-confirmed release
 │   │   ├── json_streamer.py      # Incremental SSE extractor for tool-free streamable_reply
-│   │   └── embeddings.py         # CPU ONNX / FastEmbed wrapper
+│   │   ├── engine.py             # Non-blocking control lane, isolated watch lane, restricted commitment path
+│   │   └── embeddings.py         # CPU ONNX / FastEmbed wrapper (Phase 2)
 │   ├── sensory/
 │   │   ├── base.py               # SensoryAdapter protocol
 │   │   ├── aggregator.py         # Burst debouncing & turn framing
-│   │   └── text_sim.py           # Multi-speaker + DM ambient CLI simulator (v1)
+│   │   └── text_sim.py           # Concurrent multi-speaker + DM ambient CLI simulator (v1)
 │   ├── perception/
-│   │   ├── pre_gate.py           # Stage 0: <1ms addressed-to-AI shortcuts (speech-stop/cancel/confirm)
-│   │   ├── micro_gate.py         # Stage 1: Slot 0 1-token logprob gate + AttentionAgenda
+│   │   ├── pre_gate.py           # Stage 0: <1ms verified addressed-to-AI shortcuts + monotonic/skew latch
+│   │   ├── micro_gate.py         # Stage 1: Slot 0 1-token logprob gate + isolated private WatchItem lane
 │   │   ├── full_parser.py        # Stage 2: Slot 0 suffix-extended parse + pre-gen thinking budget
 │   │   └── identity.py           # Person_lookup, static RBAC & identity_confidence computation
 │   ├── security/
-│   │   └── policy.py             # 3-question MCPRegistry policy (Identity + RBAC + PreApproved + Taint)
+│   │   ├── policy.py             # Verified stream admission, 3-question policy, taint & canonical resources
+│   │   └── context_assembler.py  # InformationLabel algebra, ContextBundle assembly & sink/output guards
 │   ├── memory/
 │   │   ├── repositories.py       # Storage protocols (SQLite now, Postgres-ready)
-│   │   ├── sqlite_store.py       # Single SQLite WAL (secure_delete, FTS5, 3-time beliefs, lineage, traces, vec)
-│   │   ├── privacy.py            # Pre-capture check, cascading purge, purge fence, WAL truncate
-│   │   ├── merger.py             # AudienceMode-filtered adaptive recall + bounded 1-step escalation
-│   │   └── consolidator.py       # Slot 2 small-batch (5-10 events) SSE-abortable sleep daemon
+│   │   ├── sqlite_store.py       # Single SQLite WAL (CAS goals, atomic action/grant claim, anchors, delivery state)
+│   │   ├── privacy.py            # Ephemeral forget, fixed-point purge, safety stubs, retention sweep & anchor GC
+│   │   ├── merger.py             # AudienceMode-filtered adaptive recall + bounded 1-step escalation (Phase 2)
+│   │   └── consolidator.py       # Slot 2 small-batch (5-10 events) SSE-abortable sleep daemon (Phase 2)
 │   ├── executive/
-│   │   ├── goals.py              # Versioned GoalManager + PreApprovedAction freezing + handle mapping
-│   │   ├── actions.py            # Write-ahead ActionLedger + OutcomeUnknown read-back reconciliation
-│   │   └── planner.py            # ExecutiveFunction (Slot 1, fixed prefix, receipt re-entry)
+│   │   ├── goals.py              # Versioned CAS GoalManager + bounded PreApprovedAction grants + handle mapping
+│   │   ├── actions.py            # Write-ahead ActionLedger + atomic claim & OutcomeUnknown reconciliation
+│   │   └── planner.py            # ExecutiveFunction (Slot 1, fixed prefix, passive/sentence-start receipt guard)
 │   ├── mcp/
-│   │   ├── registry.py           # MCP client manager wired through security/policy.py & ActionLedger
-│   │   └── builtin_servers/      # Built-in v1 MCPs (personal scheduler, virtual home, readability fetch)
+│   │   ├── registry.py           # MCP client manager wired through policy.py, durable gate & atomic claim
+│   │   └── builtin_servers/      # Built-in v1 MCPs (linear-time personal scheduler + delivery lifecycle, virtual home)
 │   ├── workers/
-│   │   ├── base.py               # Isolated async worker runner (Slot 2) + SSE abort support
-│   │   ├── research.py           # <=12k readability worker (external_untrusted)
-│   │   └── coding.py             # Technical/coding worker (verbatim_block + future LoRA)
+│   │   ├── base.py               # Isolated async worker runner (Slot 2) + SSE abort support (Phase 2)
+│   │   ├── research.py           # <=12k ingestion / Profile-A admitted worker (external_untrusted, Phase 2)
+│   │   └── coding.py             # Technical/coding worker (verbatim_block + future LoRA, Phase 2)
 │   ├── output/
-│   │   ├── coordinator.py        # Deterministic stream-safe coordinator + DM nudge routing + Efference Copy
+│   │   ├── coordinator.py        # Chunk-checked stream coordinator, delivery ack, DM nudge & labelled efference
 │   │   └── adapters.py           # CLI / Chat output (future TTS)
 │   ├── eval/
 │   │   ├── harness.py            # Full-conversation replay, FP/hr w/ 95% CIs, Cohen's kappa, adversarial suite
@@ -1150,7 +1226,7 @@ cat-ai/
 │   └── observability/
 │       └── trace_store.py        # SQLite COGNITIVE_TRACES writer + opt-in non-tombstoned JSONL export
 └── tests/
-    ├── probes/                   # Phase 0 llama-server contention, --kv-unified, thinking-cap & logprob probes
+    ├── probes/                   # Phase 0/1 llama-server contention, --kv-unified, abort-to-release & logprob probes
     └── eval_conversations/       # 8-12 complete multi-party conversations (~300 turns, split cal/test)
 ```
 
@@ -1166,18 +1242,31 @@ cat-ai/
   4. **Fair Prefix-Cached Single-MoE `SILENT` Baseline** sharing the exact same Stage 0 pre-gate as the Micro-Gate so A/B comparison measures ambient LLM behavior apples-to-apples.
 - **Exit Gate:** Verified peak GiB, measured 50-sample contention latency, working unified thinking-cap + discriminated-union schema path, KV pool saturation profile, and provisional closed-loop Stage 1 thresholds on held-out conversations.
 
-### Phase 1 — Core Stateful Loop, Security-Gated MCPs & Durable Actions
-- **Build:** `EventBus` (external + `InternalEvent`s), SQLite-checkpointed `WorldState` & `AttentionAgenda`, Stage 0–2 Perception, `PersonEntityStore` (static RBAC), `Raw STM` + `DERIVATION_EDGES` + `PrivacyManager` (`secure_delete=ON`, FTS5 `secure-delete`, `wal_checkpoint(TRUNCATE)`), `ExecutiveFunction` (Slot 1, fixed prefix, `goal_op` + handles, stream-safe validator), versioned `GoalManager`, write-ahead `ActionLedger` + read-back reconciliation, `MCPRegistry` + 3-question `policy.py`, built-in `personal` + `home` (virtual sandbox) MCPs, deterministic `OutputCoordinator`, and `TextSimAdapter`.
+### Phase 1 — Core Stateful Loop, Information Flow, Atomic Dispatch & Slot Admission *(v2.3 Close-Out)*
+- **Build:** `EventBus` (external + `InternalEvent`s + non-blocking control lane), SQLite-checkpointed labelled `WorldState` (`audience_revision` + labelled `WindowTurn`s) & priority-preserving `AttentionAgenda`, Stage 0–2 Perception with isolated private `WatchItem` lane, `PersonEntityStore` (static RBAC), `security/context_assembler.py` (`InformationLabel`/`ContextBundle`), `Raw STM` + separated `DERIVATION_EDGES`/`TRACE_CONTEXT_EVENTS` + `SOURCE_ANCHORS` + `PrivacyManager` (ephemeral forget, fixed-point purge, safety stubs, retention fixtures, `secure_delete=ON`, verified `wal_checkpoint(TRUNCATE)`), `ExecutiveFunction` (Slot 1, fixed prefix, restricted commitment context, passive/sentence-start receipt guard), CAS `GoalManager` + bounded `PreApprovedAction` grants, atomic-claim `ActionLedger` + durable side-effect gate + read-back reconciliation, `MCPRegistry` + `policy.py`, built-in `personal` (linear-time parser + `pending->due->delivered` lifecycle) + `home` MCPs, `runtime/inference_queue.py` (endpoint KV admission + server-confirmed slot release), chunk-checked `OutputCoordinator`, and concurrent `TextSimAdapter`.
 - **Exit Gate:**
-  - Matches or beats Phase 0 baseline on held-out conversations.
-  - Security, privacy & fault-injection suite passes: ambient *"yeah, go ahead"* to Bob does NOT approve a confirmation; private DM memories never leak in `partial_unknown` rooms; private `WatchItem` delivers DM nudge silently; tool-free `respond` adversarial check catches hallucinated action claims; `OutcomeUnknown` timeout reconciles via `home.get_thermostat`; crash/restart restores `GOALS`, `PENDING_CONFIRMATIONS`, and `WATCH_ITEMS`; `"forget that"` atomically purges STM, FTS5, efference copies, goals, watch items, and `COGNITIVE_TRACES`.
+  - Matches or beats Phase 0 baseline on held-out conversations (recording any restricted-context isolation overhead; private watch nudges verified intact).
+  - **Acceptance Suite `P1–P12`** (synthetic canaries, canary-echoing mock inference, deterministic `asyncio` barriers, old-schema migration tests):
+    - **P1 (Admission & scope):** closed-channel non-members/unverified senders blocked from content, goals, watches, confirmations, and Stage 0 control; membership changes revoke access; legitimate verified guest works.
+    - **P2 (Transitive visibility & capture):** labels survive RAM, serialization, restart, recall escalation, and handoffs; `PRIVATE_ONLY` and `NO_STORE` (including unknown bystander -> normal owner & policy switches) never enter prohibited sinks or trigger unaccounted durable writes; mid-stream roster/policy change halts further chunks.
+    - **P3 (Unrelated commitment survival):** guest forgetting old turn never wipes owner's independently formed reminder/watch; rewrapping a broad-context proposal does not forge independence.
+    - **P4 (Genuine transitive erasure):** mixed-speaker quotes, AI efference, cancel acknowledgements, failed/denied forget commands, >500-ID closures, edge cleanup, WAL verify, and `EXECUTING`-purge + late-receipt safety-stub lifecycle (`NO_STORE` leaves zero stub).
+    - **P5 (Expiry vs. explicit forgetting):** source-time retention clocks (unreset by recall/consolidation), earliest mixed-source bound, bounded `365d` household LTM fixture survival + explicit forget cascade + orphan anchor GC, guest/untrusted efference expiry under later owner turns.
+    - **P6 (Cancel/dispatch race):** pre-claim cancel/revocation/policy-change/CAS failure => 0 invocations; post-claim cancel stops later batch calls & preserves `OUTCOME_UNKNOWN`.
+    - **P7 (Grant & approval replay):** one-shot bounded grant consumption across batch/concurrency/restart; `HIGH_RISK_WRITE` always confirms; untainted direct writes work without grants; ambiguous simultaneous confirmations require disambiguation.
+    - **P8 (Interrupt & reminder lifecycle):** `SpeechStop` halts playback without marking due reminders delivered; restart recovery, deduplication/missing-ack uncertainty, fence & visibility revalidation.
+    - **P9 (Bounded parsing):** linear-time rejection of 22+ repeated-token adversarial durations and oversized inputs within strict time budget without blocking event loop.
+    - **P10 (Scheduler, interrupt & slot safety):** non-blocking stop/cancel during slow decode; pre-header/midstream/inter-pass abort; **server-confirmed slot release** independent of client close; Stage 1→2 prefix reuse; Profile A KV admission/saturation + **live RTX 4090 single-model smoke test** (`<23 GiB` VRAM, measured results).
+    - **P11 (Receipt-grounded output):** passive & sentence-start ungrounded action claims suppressed/replaced on tool-free & tool-using turns.
+    - **P12 (Agenda & time):** priority-preserving locked eviction, monotonic live latch + bounded replay skew, silent room + private DM nudge intact.
+  - Zero unresolved Critical/High findings in final independent fresh-eyes audit.
 
 ### Phase 2 — 3-Time Bi-Temporal Beliefs, Preemptible Sleep & Async Workers
-- **Build:** `LongTermStore` (3-time UTC ISO-8601 `BELIEF_ASSERTIONS` + `contested` status + `LTM_EPISODES` FTS5 + `sqlite-vec` + CPU embeddings), audience-filtered adaptive `MemoryMerger` (+ 1-step bounded recall escalation), Slot 2 small-batch SSE-abortable `ConsolidationDaemon`, plus async `research` (≤12k readability worker, `external_untrusted`) and `coding` workers with `InternalEvent(WorkerCompleted)` re-entry.
+- **Build:** `LongTermStore` (3-time UTC ISO-8601 `BELIEF_ASSERTIONS` + `contested` status + `LTM_EPISODES` FTS5 + `sqlite-vec` + CPU embeddings), audience-filtered adaptive `MemoryMerger` (+ 1-step bounded recall escalation), Slot 2 small-batch SSE-abortable `ConsolidationDaemon` (authorized STM→LTM retention transitions), plus async `research` (`<=12k` ingestion / Profile-A admitted, `external_untrusted`) and `coding` workers with `InternalEvent(WorkerCompleted)` re-entry.
 - **Exit Gate:**
-  - Concurrent `goal_14` (async research with untainted `PreApprovedAction`s) + interleaved `goal_15` both succeed; pre-approved exact actions execute cleanly while injected out-of-grant actions are blocked behind named-approver `PendingConfirmation`.
-  - Taint propagation verified across all four sources (workers, untrusted memories, guests in window, unverified bridges).
-  - 3-time bi-temporal & cascading lineage test passes across all tables, FTS5, vectors, and traces with purge fence active.
+  - Concurrent `goal_14` (async research with bounded untainted `PreApprovedAction`s) + interleaved `goal_15` both succeed; pre-approved exact actions execute cleanly (once) while injected out-of-grant actions are blocked behind named-approver `PendingConfirmation`.
+  - Taint propagation and `InformationLabel` invariants verified across all four taint sources, real worker results, and real consolidation (including explicit forgetting & retention sweeps across LTM, FTS5, `sqlite-vec`, and `SOURCE_ANCHORS`).
+  - Contention & KV admission probes rerun with Slot 2 active under real concurrent workload.
 
 ### Phase 3 — Trace-Driven Specialization, Chat Bridges & Profile B Multi-Modal Expansion
 - **Build:** Opt-in LoRA specialization *only* where held-out error analysis warrants it; live trace inspector UI; Matrix/Discord/WebSocket chat bridges (supplying `complete_member_list`) + real Home Assistant MCP; optional **Profile B** secondary GPU (with Stage 1 recalibration) + `AudioRoomAdapter` (Silero VAD + `faster-whisper` + voiceprint `identity_confidence` + Kokoro/Piper TTS) and `VisionSceneAdapter`.
@@ -1198,3 +1287,4 @@ To keep `cat-ai` buildable and measurable rather than stalling under premature i
 | **6. Automatic LoRA Fine-Tuning & Multi-LoRA Batching** | Zero-shot prompt + logprob behavior on `Qwen3-30B-A3B` must be measured first; fine-tuning before trace error analysis is premature optimization. | Phase 1–2 held-out eval shows an unfixable accuracy/latency ceiling on Stage 1/2 perception or `coding`. |
 | **7. Purchasing a Secondary GPU (Profile B) Upfront** | Buying hardware before running Phase 0 shared-GPU contention probes risks spending money on a bottleneck that may not materialize for text-first usage. | Phase 0 contention probes show unacceptable p95 latency on one 4090, or when moving to v2 always-on local Audio. |
 | **8. Live External Integrations in Phase 0–1 (Home Assistant, Discord/Matrix, Audio/Vision)** | Simulated CLI room (with DM channels) + local sandbox MCP servers keep testing deterministic, fast, and physically safe while validating the cognitive core. | Passing Phase 1–2 exit gates (specifically security, memory, and interruption suites). |
+| **9. Semantic LLM Attribution, Effect Reversal & Exactly-Once Uncooperative Delivery** | LLMs cannot prove token-level independence (we use restricted commitment contexts + conservative dependencies instead); erasure cannot reverse already-executed device effects or recall already-delivered human messages (we preserve minimal privacy-checked stubs / truthful uncertainty). | Never claimed as absolute; physical/adapter-side deduplication improves in Phase 3 bridges. |

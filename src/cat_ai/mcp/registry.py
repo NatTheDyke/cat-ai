@@ -1,8 +1,9 @@
 """
 MCPRegistry: fixed canonical Executive tool definitions wired strictly through
-SecurityPolicyEngine (code-derived target_resource + ACLs + confidence floors),
-write-ahead ActionLedger (never stranded in EXECUTING; ephemeral on NO_STORE),
-PendingConfirmations, and OutcomeUnknown reconciliation.
+SecurityPolicyEngine (code-derived target_resource + live RBAC/ACLs + confidence floors),
+Durable Side-Effect Gate (NO_STORE blocks writes), atomic BEGIN IMMEDIATE ActionLedger
+dispatch claims, bounded PreApprovedAction consumption, PendingConfirmations, and
+Decision-2-safe OutcomeUnknown reconciliation (ARCHITECTURE.md v2.3 §6.2, §6.3, §7.3, §9).
 """
 
 from __future__ import annotations
@@ -16,15 +17,17 @@ from uuid import UUID
 
 from cat_ai.bus.event_bus import EventBus
 from cat_ai.executive.actions import ActionLedger
-from cat_ai.executive.goals import GoalManager
+from cat_ai.executive.goals import ACTIVE_GOAL_STATUSES, GoalManager
 from cat_ai.mcp.builtin_servers.personal import PersonalMcpServer
 from cat_ai.mcp.builtin_servers.virtual_home import VirtualHomeMcpServer
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import (
     ActionState,
     CapturePolicy,
+    InformationLabel,
     PermissionTier,
     PolicyDecision,
+    ToolRiskTier,
     utc_now,
 )
 from cat_ai.schemas.executive import (
@@ -34,13 +37,22 @@ from cat_ai.schemas.executive import (
     PendingConfirmation,
 )
 from cat_ai.schemas.state import ObservedEntityState, SituationalState
+from cat_ai.security.context_assembler import label_not_expired, label_permits_persistence
 from cat_ai.security.policy import (
     SecurityPolicyEngine,
     allowed_visibility_scopes,
     canonicalize_tool_arguments,
     derive_target_resource,
+    is_sender_admitted_to_stream,
 )
 from cat_ai.state.world_state import WorldStateManager
+
+_TIER_RANK: dict[PermissionTier, int] = {
+    PermissionTier.UNTRUSTED: 0,
+    PermissionTier.GUEST: 1,
+    PermissionTier.HOUSEHOLD: 2,
+    PermissionTier.OWNER: 3,
+}
 
 
 @dataclass(frozen=True)
@@ -90,6 +102,82 @@ class MCPRegistry:
                 f"  - [{spec['toolset']}] {spec['tool_name']}({json.dumps(spec['args'], sort_keys=True)})"
             )
         return "\n".join(lines)
+
+    async def _resolve_live_permission(
+        self,
+        person_id: str | None,
+        passed_permission: PermissionTier,
+    ) -> PermissionTier:
+        """
+        Re-check live static permission tier from SQLite `persons` so mid-turn permission
+        revocation blocks dispatch (fail-closed: most restrictive of live DB and passed tier).
+        """
+        if not person_id:
+            return passed_permission
+        person = await self._store.get_person(person_id)
+        if person is None:
+            return passed_permission
+        if _TIER_RANK[person.permission_tier] < _TIER_RANK[passed_permission]:
+            return person.permission_tier
+        return passed_permission
+
+    @staticmethod
+    def _validate_dispatch_context(
+        *,
+        sit: SituationalState,
+        acting_person_id: str | None,
+        acting_confidence: float,
+        expected_audience_revision: int | None = None,
+        bound_audience_revisions: tuple[int | None, ...] = (),
+        labels: tuple[InformationLabel | None, ...],
+        now: datetime,
+    ) -> str | None:
+        """
+        Enforce HIGH-6 / P6-CRIT-1 dispatch invariants prior to proposal and prior to atomic claim:
+        1. No expired InformationLabel (`information_label_expired`)
+        2. Current stream admission (`sender_no_longer_admitted_to_stream`)
+        3. ALL bound `audience_revision` values (caller AND goal) unchanged
+           (`audience_revision_changed_before_dispatch`) — caller revision NEVER shadows goal revision!
+        """
+        for lbl in labels:
+            if lbl is not None and not label_not_expired(lbl, now=now):
+                return "information_label_expired"
+        if not is_sender_admitted_to_stream(
+            sit,
+            speaker_person_id=acting_person_id,
+            identity_confidence=acting_confidence,
+        ):
+            return "sender_no_longer_admitted_to_stream"
+        for rev in (expected_audience_revision, *bound_audience_revisions):
+            if rev is not None and sit.audience_revision != rev:
+                return "audience_revision_changed_before_dispatch"
+        return None
+
+    @staticmethod
+    def _synthetic_blocked_action(
+        *,
+        goal: GoalRecord,
+        call: DirectToolCallSpec,
+        state: ActionState,
+        reason: str,
+        meta: dict[str, Any],
+        ts: datetime,
+    ) -> ActionRecord:
+        return ActionRecord(
+            idempotency_key=f"{goal.goal_id}:v{goal.goal_version}:{call.tool_name}:blocked",
+            goal_id=goal.goal_id,
+            goal_version=goal.goal_version,
+            toolset=call.toolset,
+            tool_name=call.tool_name,
+            target_resource=call.target_resource,
+            arguments=dict(call.arguments),
+            state=state,
+            receipt_summary=reason,
+            reversible=bool(meta.get("reversible", False)),
+            reconciliation_hint=meta.get("reconciliation_hint"),
+            created_at=ts,
+            updated_at=ts,
+        )
 
     async def _fallback_allowed_scopes(
         self,
@@ -163,18 +251,16 @@ class MCPRegistry:
         allowed_scopes: tuple[str, ...] | None = None,
         source_event_id: str | None = None,
         ephemeral: bool = False,
+        effective_label: InformationLabel | None = None,
+        expected_audience_revision: int | None = None,
         is_internal_goal_resume: bool = False,
         now: datetime | None = None,
     ) -> ToolExecutionOutcome:
         ts = now or utc_now()
         meta = self._meta_by_name.get(call.tool_name, {})
         sit = self._world_state.get_situation(goal.stream_id)
-        is_eph = (
-            ephemeral
-            or self._goals.is_ephemeral(goal.goal_id)
-            or sit.capture_policy == CapturePolicy.NO_STORE
-        )
-        call_source_ids: tuple[str, ...] = (source_event_id,) if source_event_id is not None else ()
+        risk = self._policy.risk_tier_for(call.tool_name)
+        is_write = risk != ToolRiskTier.READ_ONLY
 
         # Canonicalize arguments and derive target_resource strictly in code (Review N7, Pass 3 M2)
         canon_args = canonicalize_tool_arguments(call.tool_name, call.arguments)
@@ -188,9 +274,207 @@ class MCPRegistry:
             update={"arguments": canon_args, "target_resource": derived_res}
         )
 
+        call_source_ids: tuple[str, ...] = (source_event_id,) if source_event_id is not None else ()
+        label_source_ids = effective_label.source_ids if effective_label is not None else ()
+        fence_source_ids: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                [
+                    *call_source_ids,
+                    *label_source_ids,
+                    *self._goals.source_events_for_goal(goal.goal_id),
+                ]
+            )
+        )
+
+        # 0. Pre-proposal privacy fence check
+        if self._store.is_fenced([str(goal.goal_id), *fence_source_ids]):
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=goal,
+                    call=normalized_call,
+                    state=ActionState.CANCELLED,
+                    reason="purged_by_privacy_fence",
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason="purged_by_privacy_fence",
+                source_event_ids=call_source_ids,
+            )
+
+        # 1. Durable Side-Effect Gate (P2, P6): NO_STORE / ephemeral contexts NEVER dispatch writes!
+        label_blocks_store = (
+            effective_label is not None and not label_permits_persistence(effective_label)
+        )
+        goal_label_blocks_store = (
+            goal.label is not None and not label_permits_persistence(goal.label)
+        )
+        is_eph = (
+            ephemeral
+            or self._goals.is_ephemeral(goal.goal_id)
+            or sit.capture_policy == CapturePolicy.NO_STORE
+            or label_blocks_store
+            or goal_label_blocks_store
+        )
+        if is_write and is_eph:
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=goal,
+                    call=normalized_call,
+                    state=ActionState.DENIED,
+                    reason="durable_side_effect_blocked_under_no_store",
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason="durable_side_effect_blocked_under_no_store",
+                source_event_ids=call_source_ids,
+            )
+
+        # 2. Reload CURRENT GoalRecord from authoritative store/manager (ADD-1, P6)
+        if goal.status not in ACTIVE_GOAL_STATUSES:
+            reason = f"goal_inactive:{goal.status}"
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=goal,
+                    call=normalized_call,
+                    state=ActionState.CANCELLED,
+                    reason=reason,
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason=reason,
+                source_event_ids=call_source_ids,
+            )
+
+        fresh_goal = (
+            self._goals.get_goal(goal.goal_id)
+            if is_eph
+            else await self._goals.refresh_goal_from_store(goal.goal_id)
+        )
+        if fresh_goal is None:
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=goal,
+                    call=normalized_call,
+                    state=ActionState.CANCELLED,
+                    reason="goal_not_found",
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason="goal_not_found",
+                source_event_ids=call_source_ids,
+            )
+        if fresh_goal.status not in ACTIVE_GOAL_STATUSES:
+            reason = f"goal_inactive:{fresh_goal.status}"
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=fresh_goal,
+                    call=normalized_call,
+                    state=ActionState.CANCELLED,
+                    reason=reason,
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason=reason,
+                source_event_ids=call_source_ids,
+            )
+        if fresh_goal.goal_version != goal.goal_version:
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=fresh_goal,
+                    call=normalized_call,
+                    state=ActionState.CANCELLED,
+                    reason="stale_goal_version",
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason="stale_goal_version",
+                source_event_ids=call_source_ids,
+            )
+        if (
+            is_write
+            and fresh_goal.label is not None
+            and not label_permits_persistence(fresh_goal.label)
+        ):
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=fresh_goal,
+                    call=normalized_call,
+                    state=ActionState.DENIED,
+                    reason="durable_side_effect_blocked_under_no_store",
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason="durable_side_effect_blocked_under_no_store",
+                source_event_ids=call_source_ids,
+            )
+
+        # 2b. Pre-evaluation/proposal HIGH-6 / P6-CRIT-1 checks: label expiry, current stream
+        # admission, and EVERY bound audience_revision (caller AND goal; ZERO invocations on drift!)
+        acting_person_id = (
+            fresh_goal.owner_person_id if is_internal_goal_resume else speaker_person_id
+        )
+        bound_revs = (
+            expected_audience_revision,
+            fresh_goal.audience_revision,
+            goal.audience_revision,
+            sit.audience_revision,
+        )
+        sit_pre = self._world_state.get_situation(fresh_goal.stream_id)
+        pre_block_reason = self._validate_dispatch_context(
+            sit=sit_pre,
+            acting_person_id=acting_person_id,
+            acting_confidence=identity_confidence,
+            bound_audience_revisions=bound_revs,
+            labels=(effective_label, goal.label, fresh_goal.label),
+            now=ts,
+        )
+        if pre_block_reason is not None:
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=fresh_goal,
+                    call=normalized_call,
+                    state=ActionState.DENIED,
+                    reason=pre_block_reason,
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason=pre_block_reason,
+                source_event_ids=call_source_ids,
+            )
+
+        # 3. Revalidate live speaker permission & policy against FRESH goal (with live grants!)
+        live_permission = await self._resolve_live_permission(
+            speaker_person_id, speaker_permission
+        )
+        effective_tainted = context_tainted or (
+            effective_label.context_tainted if effective_label is not None else False
+        )
+        owners = await self._store.list_owners()
+        eval_res = self._policy.evaluate(
+            call=normalized_call,
+            speaker_person_id=speaker_person_id,
+            speaker_permission=live_permission,
+            identity_confidence=identity_confidence,
+            context_tainted=effective_tainted,
+            goal=fresh_goal,
+            owners=owners,
+            reminder_owner_lookup=self.personal.get_reminder_owner,
+            is_internal_goal_resume=is_internal_goal_resume,
+            now=ts,
+        )
+
+        # 4. Write-ahead proposal
         action = await self._actions.propose(
-            goal_id=goal.goal_id,
-            goal_version=goal.goal_version,
+            goal_id=fresh_goal.goal_id,
+            goal_version=fresh_goal.goal_version,
             call=normalized_call,
             reversible=bool(meta.get("reversible", False)),
             reconciliation_hint=meta.get("reconciliation_hint"),
@@ -198,26 +482,15 @@ class MCPRegistry:
             ephemeral=is_eph,
             now=ts,
         )
-        if self._store.is_fenced([str(action.action_id), str(goal.goal_id), *call_source_ids]):
+        if self._store.is_fenced(
+            [str(action.action_id), str(fresh_goal.goal_id), *fence_source_ids]
+        ):
             return ToolExecutionOutcome(
                 action=action.model_copy(update={"state": ActionState.CANCELLED}),
                 decision=PolicyDecision.DENY,
                 reason="purged_by_privacy_fence",
                 source_event_ids=call_source_ids,
             )
-
-        owners = await self._store.list_owners()
-        eval_res = self._policy.evaluate(
-            call=normalized_call,
-            speaker_person_id=speaker_person_id,
-            speaker_permission=speaker_permission,
-            identity_confidence=identity_confidence,
-            context_tainted=context_tainted,
-            goal=goal,
-            owners=owners,
-            reminder_owner_lookup=self.personal.get_reminder_owner,
-            is_internal_goal_resume=is_internal_goal_resume,
-        )
 
         if eval_res.decision == PolicyDecision.DENY:
             denied = await self._actions.transition(
@@ -231,18 +504,44 @@ class MCPRegistry:
             )
 
         if eval_res.decision == PolicyDecision.CONFIRM_REQUIRED:
+            if is_eph:
+                denied = await self._actions.transition(
+                    action,
+                    ActionState.DENIED,
+                    receipt_summary="durable_side_effect_blocked_under_no_store",
+                    now=ts,
+                )
+                return ToolExecutionOutcome(
+                    action=denied,
+                    decision=PolicyDecision.DENY,
+                    reason="durable_side_effect_blocked_under_no_store",
+                    source_event_ids=call_source_ids,
+                )
             summary = f"{normalized_call.tool_name}({json.dumps(normalized_call.arguments, sort_keys=True)})"
             conf = await self._goals.register_confirmation(
                 action=action,
-                stream_id=goal.stream_id,
+                stream_id=fresh_goal.stream_id,
                 action_summary=summary,
                 required_approver_ids=eval_res.required_approver_ids,
                 reason=eval_res.reason,
                 ttl_sec=eval_res.confirmation_ttl_sec,
                 source_event_id=source_event_id,
-                ephemeral=is_eph,
+                ephemeral=False,
                 now=ts,
             )
+            if self._goals.get_confirmation(conf.confirmation_id) is None:
+                cancelled = await self._actions.transition(
+                    action,
+                    ActionState.CANCELLED,
+                    receipt_summary="goal_cancelled_or_fenced",
+                    now=ts,
+                )
+                return ToolExecutionOutcome(
+                    action=cancelled,
+                    decision=PolicyDecision.DENY,
+                    reason="goal_cancelled_or_fenced",
+                    source_event_ids=call_source_ids,
+                )
             return ToolExecutionOutcome(
                 action=action,
                 decision=PolicyDecision.CONFIRM_REQUIRED,
@@ -251,29 +550,172 @@ class MCPRegistry:
                 source_event_ids=call_source_ids,
             )
 
+        # 5. Linearization check right before atomic claim (catch mid-turn revocation/policy flip!)
+        check_ts = now or utc_now()
+        sit_now = self._world_state.get_situation(fresh_goal.stream_id)
+        if is_write and sit_now.capture_policy == CapturePolicy.NO_STORE:
+            denied = await self._actions.transition(
+                action,
+                ActionState.DENIED,
+                receipt_summary="durable_side_effect_blocked_under_no_store",
+                now=check_ts,
+            )
+            return ToolExecutionOutcome(
+                action=denied,
+                decision=PolicyDecision.DENY,
+                reason="durable_side_effect_blocked_under_no_store",
+                source_event_ids=call_source_ids,
+            )
+
+        step5_block_reason = self._validate_dispatch_context(
+            sit=sit_now,
+            acting_person_id=acting_person_id,
+            acting_confidence=identity_confidence,
+            bound_audience_revisions=bound_revs,
+            labels=(effective_label, goal.label, fresh_goal.label),
+            now=check_ts,
+        )
+        if step5_block_reason is not None:
+            denied = await self._actions.transition(
+                action,
+                ActionState.DENIED,
+                receipt_summary=step5_block_reason,
+                now=check_ts,
+            )
+            return ToolExecutionOutcome(
+                action=denied,
+                decision=PolicyDecision.DENY,
+                reason=step5_block_reason,
+                source_event_ids=call_source_ids,
+            )
+
+        live_perm_now = await self._resolve_live_permission(speaker_person_id, live_permission)
+        if live_perm_now != live_permission:
+            re_eval = self._policy.evaluate(
+                call=normalized_call,
+                speaker_person_id=speaker_person_id,
+                speaker_permission=live_perm_now,
+                identity_confidence=identity_confidence,
+                context_tainted=effective_tainted,
+                goal=fresh_goal,
+                owners=await self._store.list_owners(),
+                reminder_owner_lookup=self.personal.get_reminder_owner,
+                is_internal_goal_resume=is_internal_goal_resume,
+                now=ts,
+            )
+            if re_eval.decision != PolicyDecision.ALLOW:
+                denied = await self._actions.transition(
+                    action, ActionState.DENIED, receipt_summary=re_eval.reason, now=ts
+                )
+                return ToolExecutionOutcome(
+                    action=denied,
+                    decision=PolicyDecision.DENY,
+                    reason=re_eval.reason,
+                    source_event_ids=call_source_ids,
+                )
+            live_permission = live_perm_now
+
         # Compute audience-filtered scopes for read tools like personal.list_reminders (CRITICAL-2, C1)
         scopes = (
             allowed_scopes
             if allowed_scopes is not None
             else await self._fallback_allowed_scopes(
-                sit,
+                sit_now,
                 speaker_person_id=speaker_person_id,
-                speaker_permission=speaker_permission,
+                speaker_permission=live_permission,
                 identity_confidence=identity_confidence,
             )
         )
 
-        # ALLOW -> Authorized -> Executing -> Invoke
-        auth_action = await self._actions.transition(action, ActionState.AUTHORIZED, now=ts)
-        return await self._invoke_authorized_action(
-            action=auth_action,
+        # 6. Atomic BEGIN IMMEDIATE claim BEFORE invoking MCP handler!
+        claimed, claim_reason, exec_action = await self._actions.claim_for_execution(
+            action=action,
+            expected_goal_version=fresh_goal.goal_version,
+            source_event_ids=fence_source_ids,
+            require_grant_id=eval_res.matched_grant_id if is_write else None,
+            is_read_only=(not is_write),
+            now=ts,
+        )
+
+        if not claimed or exec_action is None:
+            refreshed = (
+                None
+                if is_eph
+                else await self._goals.refresh_goal_from_store(fresh_goal.goal_id)
+            )
+            # If a concurrent call exhausted the bounded grant on a still-active goal,
+            # cleanly downgrade to CONFIRM_REQUIRED (ZERO duplicate tool invocations!).
+            if (
+                is_write
+                and not is_eph
+                and claim_reason in ("grant_exhausted", "grant_expired")
+                and refreshed is not None
+                and refreshed.status in ACTIVE_GOAL_STATUSES
+                and refreshed.goal_version == fresh_goal.goal_version
+            ):
+                re_eval_grant = self._policy.evaluate(
+                    call=normalized_call,
+                    speaker_person_id=speaker_person_id,
+                    speaker_permission=live_permission,
+                    identity_confidence=identity_confidence,
+                    context_tainted=effective_tainted,
+                    goal=refreshed,
+                    owners=await self._store.list_owners(),
+                    reminder_owner_lookup=self.personal.get_reminder_owner,
+                    is_internal_goal_resume=is_internal_goal_resume,
+                    now=ts,
+                )
+                if re_eval_grant.decision == PolicyDecision.CONFIRM_REQUIRED:
+                    summary = (
+                        f"{normalized_call.tool_name}("
+                        f"{json.dumps(normalized_call.arguments, sort_keys=True)})"
+                    )
+                    conf = await self._goals.register_confirmation(
+                        action=action,
+                        stream_id=refreshed.stream_id,
+                        action_summary=summary,
+                        required_approver_ids=re_eval_grant.required_approver_ids,
+                        reason=re_eval_grant.reason,
+                        ttl_sec=re_eval_grant.confirmation_ttl_sec,
+                        source_event_id=source_event_id,
+                        ephemeral=False,
+                        now=ts,
+                    )
+                    if self._goals.get_confirmation(conf.confirmation_id) is not None:
+                        return ToolExecutionOutcome(
+                            action=action,
+                            decision=PolicyDecision.CONFIRM_REQUIRED,
+                            reason=re_eval_grant.reason,
+                            pending_confirmation=conf,
+                            source_event_ids=call_source_ids,
+                        )
+
+            cancelled = await self._actions.transition(
+                action, ActionState.CANCELLED, receipt_summary=claim_reason, now=ts
+            )
+            return ToolExecutionOutcome(
+                action=cancelled,
+                decision=PolicyDecision.DENY,
+                reason="purged_by_privacy_fence" if claim_reason == "fenced" else claim_reason,
+                source_event_ids=call_source_ids,
+            )
+
+        # Immediately sync GoalManager RAM cache so subsequent calls in the SAME batch observe
+        # decremented remaining_uses (0) before they evaluate!
+        if not is_eph:
+            await self._goals.refresh_goal_from_store(fresh_goal.goal_id)
+
+        return await self._invoke_claimed_action(
+            exec_action=exec_action,
             caller_person_id=speaker_person_id,
-            caller_is_owner=(speaker_permission == PermissionTier.OWNER),
-            stream_id=goal.stream_id,
-            visibility_scope=goal.visibility_scope,
+            caller_is_owner=(live_permission == PermissionTier.OWNER),
+            stream_id=fresh_goal.stream_id,
+            visibility_scope=fresh_goal.visibility_scope,
             allowed_scopes=scopes,
             source_event_id=source_event_id,
             source_event_ids=call_source_ids,
+            fence_source_ids=fence_source_ids,
+            is_read_only=(not is_write),
             ephemeral=is_eph,
             now=ts,
         )
@@ -285,24 +727,58 @@ class MCPRegistry:
         approver_person_id: str | None,
         approver_is_owner: bool = False,
         approver_confidence: float = 1.0,
+        approver_permission: PermissionTier | None = None,
         allowed_scopes: tuple[str, ...] | None = None,
+        expected_audience_revision: int | None = None,
+        effective_label: InformationLabel | None = None,
         bus: EventBus | None = None,
         now: datetime | None = None,
     ) -> ToolExecutionOutcome | None:
-        """Validate PendingConfirmation (approver, confidence, TTL, goal_version) and execute."""
+        """
+        Revalidate PendingConfirmation against live goal, live approver permission/ACL,
+        stream admission, bound audience_revision, label expiry, durable side-effect gate,
+        and privacy fence, then atomically claim & consume the confirmation inside SQLite's
+        `BEGIN IMMEDIATE` transaction before invoking MCP.
+        """
         ts = now or utc_now()
         pending = self._goals.get_confirmation(confirmation_id)
         if pending is None:
             return None
 
-        # Capture ephemeral status & original source_event_id lineage BEFORE approve_confirmation
-        # deletes the pending confirmation record (Pass 2 HIGH-2 & HIGH-5).
         sit = self._world_state.get_situation(pending.stream_id)
+        risk = self._policy.risk_tier_for(pending.tool_name)
+        is_write = risk != ToolRiskTier.READ_ONLY
+
         is_eph = (
             self._goals.is_ephemeral(pending.goal_id)
             or self._goals.is_confirmation_ephemeral(confirmation_id)
             or sit.capture_policy == CapturePolicy.NO_STORE
         )
+        # Durable Side-Effect Gate: never execute writes under NO_STORE / ephemeral mode
+        if is_write and is_eph:
+            return None
+
+        # Pre-approval HIGH-6 / P6-CRIT-1 checks (before consuming/approving confirmation)
+        cached_goal = self._goals.get_goal(pending.goal_id)
+        if (
+            self._validate_dispatch_context(
+                sit=sit,
+                acting_person_id=approver_person_id,
+                acting_confidence=approver_confidence,
+                bound_audience_revisions=(
+                    expected_audience_revision,
+                    cached_goal.audience_revision if cached_goal is not None else None,
+                ),
+                labels=(
+                    effective_label,
+                    cached_goal.label if cached_goal is not None else None,
+                ),
+                now=ts,
+            )
+            is not None
+        ):
+            return None
+
         orig_source_event_id = self._goals.source_event_for_confirmation(confirmation_id)
         goal_src_ids = self._goals.source_events_for_goal(pending.goal_id)
         if orig_source_event_id is None and not is_eph:
@@ -332,7 +808,31 @@ class MCPRegistry:
             dict.fromkeys(pid for pid in (orig_source_event_id, *goal_src_ids) if pid is not None)
         )
 
+        # Fence check before approval/dispatch
+        if self._store.is_fenced(
+            [str(confirmation_id), str(pending.action_id), str(pending.goal_id), *outcome_source_ids]
+        ):
+            return None
+
+        # Live approver RBAC / ACL / confidence revalidation (catches revocation after confirm creation!)
+        person_rec = (
+            await self._store.get_person(approver_person_id)
+            if approver_person_id is not None
+            else None
+        )
+        if person_rec is not None:
+            live_tier = person_rec.permission_tier
+            if approver_permission is not None and _TIER_RANK[approver_permission] < _TIER_RANK[live_tier]:
+                live_tier = approver_permission
+        else:
+            live_tier = approver_permission or (
+                PermissionTier.OWNER if approver_is_owner else PermissionTier.UNTRUSTED
+            )
+        effective_is_owner = live_tier == PermissionTier.OWNER
+
         req_conf = self._policy.confidence_floor_for_tool(pending.tool_name)
+        # Validate confirmation (expiry, approver list, confidence, active goal_version)
+        # WITHOUT deleting durable SQLite confirmation before atomic claim!
         conf, _status_reason = await self._goals.approve_confirmation(
             confirmation_id,
             approver_person_id=approver_person_id,
@@ -340,50 +840,150 @@ class MCPRegistry:
             required_confidence=req_conf,
             actions=self._actions,
             bus=bus,
+            consume=is_eph,
             now=ts,
         )
         if conf is None:
             return None
+
+        # Re-check live RBAC & per-resource ACL against the canonical pending tool call
+        canon_pending_args = canonicalize_tool_arguments(conf.tool_name, conf.arguments)
+        derived_pending_res = derive_target_resource(
+            conf.tool_name,
+            canon_pending_args,
+            caller_person_id=approver_person_id,
+            reminder_owner_lookup=self.personal.get_reminder_owner,
+        )
+        pending_spec = DirectToolCallSpec(
+            toolset="personal" if conf.toolset == "personal" else "home",
+            tool_name=conf.tool_name,
+            target_resource=derived_pending_res,
+            arguments=canon_pending_args,
+        )
+        live_eval = self._policy.evaluate(
+            call=pending_spec,
+            speaker_person_id=approver_person_id,
+            speaker_permission=live_tier,
+            identity_confidence=approver_confidence,
+            context_tainted=False,
+            goal=None,
+            owners=await self._store.list_owners(),
+            reminder_owner_lookup=self.personal.get_reminder_owner,
+            now=ts,
+        )
+        if live_eval.decision == PolicyDecision.DENY:
+            return None
+
+        fresh_goal = (
+            self._goals.get_goal(conf.goal_id)
+            if is_eph
+            else await self._goals.refresh_goal_from_store(conf.goal_id)
+        )
+        if (
+            fresh_goal is None
+            or fresh_goal.status not in ACTIVE_GOAL_STATUSES
+            or fresh_goal.goal_version != conf.goal_version
+        ):
+            return None
+        if (
+            is_write
+            and fresh_goal.label is not None
+            and not label_permits_persistence(fresh_goal.label)
+        ):
+            return None
+
+        # Pre-claim HIGH-6 / P6-CRIT-1 linearization checks (label expiry, stream admission, audience_revision)
+        check_ts = now or utc_now()
+        sit_now = self._world_state.get_situation(conf.stream_id)
+        if is_write and sit_now.capture_policy == CapturePolicy.NO_STORE:
+            return None
+        if (
+            self._validate_dispatch_context(
+                sit=sit_now,
+                acting_person_id=approver_person_id,
+                acting_confidence=approver_confidence,
+                bound_audience_revisions=(
+                    expected_audience_revision,
+                    fresh_goal.audience_revision,
+                    sit.audience_revision,
+                ),
+                labels=(effective_label, fresh_goal.label),
+                now=check_ts,
+            )
+            is not None
+        ):
+            return None
+
         action = await self._actions.get(conf.action_id)
         if action is None:
             return None
         canon_args = canonicalize_tool_arguments(action.tool_name, action.arguments)
         if canon_args != action.arguments:
             action = action.model_copy(update={"arguments": canon_args})
-        goal = self._goals.get_goal(conf.goal_id) or (
-            None if is_eph else await self._store.get_goal(conf.goal_id)
-        )
-        vis_scope = goal.visibility_scope if goal is not None else "household"
-        approver_tier = PermissionTier.OWNER if approver_is_owner else None
-        if approver_tier is None and approver_person_id is not None:
-            tiers = await self._store.get_person_tiers((approver_person_id,))
-            approver_tier = tiers.get(approver_person_id)
+
+        vis_scope = fresh_goal.visibility_scope
         scopes = (
             allowed_scopes
             if allowed_scopes is not None
             else await self._fallback_allowed_scopes(
-                sit,
+                sit_now,
                 speaker_person_id=approver_person_id,
-                speaker_permission=approver_tier,
+                speaker_permission=live_tier,
                 identity_confidence=approver_confidence,
             )
         )
 
-        auth_action = await self._actions.transition(
-            action,
-            ActionState.AUTHORIZED,
-            receipt_summary=f"approved_by:{approver_person_id}",
+        # Atomic BEGIN IMMEDIATE claim + confirmation consumption (at-most-once execution!)
+        claimed, claim_reason, exec_action = await self._actions.claim_for_execution(
+            action=action,
+            expected_goal_version=conf.goal_version,
+            source_event_ids=outcome_source_ids,
+            consume_confirmation_id=None if is_eph else conf.confirmation_id,
+            is_read_only=(not is_write),
             now=ts,
         )
-        return await self._invoke_authorized_action(
-            action=auth_action,
+        if not claimed or exec_action is None:
+            if not is_eph and (
+                claim_reason
+                in (
+                    "confirmation_not_found",
+                    "confirmation_expired",
+                    "confirmation_consume_failed",
+                    "stale_goal_version",
+                    "goal_not_found",
+                    "goal_tombstoned",
+                    "fenced",
+                )
+                or claim_reason.startswith("goal_status_")
+            ):
+                await self._goals.finalize_consumed_confirmation(
+                    conf.confirmation_id,
+                    goal_id=conf.goal_id,
+                    update_goal_status=False,
+                    now=ts,
+                )
+                await self._goals.refresh_goal_from_store(conf.goal_id)
+            return None
+
+        if not is_eph:
+            await self._goals.finalize_consumed_confirmation(
+                conf.confirmation_id,
+                goal_id=conf.goal_id,
+                update_goal_status=True,
+                now=ts,
+            )
+
+        return await self._invoke_claimed_action(
+            exec_action=exec_action,
             caller_person_id=approver_person_id,
-            caller_is_owner=approver_is_owner,
+            caller_is_owner=effective_is_owner,
             stream_id=conf.stream_id,
             visibility_scope=vis_scope,
             allowed_scopes=scopes,
             source_event_id=orig_source_event_id,
             source_event_ids=outcome_source_ids,
+            fence_source_ids=outcome_source_ids,
+            is_read_only=(not is_write),
             ephemeral=is_eph,
             now=ts,
         )
@@ -404,10 +1004,10 @@ class MCPRegistry:
                 reconciled_count += 1
         return reconciled_count
 
-    async def _invoke_authorized_action(
+    async def _invoke_claimed_action(
         self,
         *,
-        action: ActionRecord,
+        exec_action: ActionRecord,
         caller_person_id: str | None,
         caller_is_owner: bool,
         stream_id: str,
@@ -415,14 +1015,23 @@ class MCPRegistry:
         allowed_scopes: tuple[str, ...],
         source_event_id: str | None,
         source_event_ids: tuple[str, ...] = (),
+        fence_source_ids: tuple[str, ...] = (),
+        is_read_only: bool = False,
         ephemeral: bool,
         now: datetime,
     ) -> ToolExecutionOutcome:
+        """
+        Invoke the MCP handler strictly AFTER `claim_for_execution` has committed `EXECUTING`
+        (and outside any SQLite transaction), then complete via Decision-2-safe `complete_claimed`.
+        """
         lineage_ids: tuple[str, ...] = source_event_ids or (
             (source_event_id,) if source_event_id is not None else ()
         )
-        # Write-ahead transition BEFORE invoking external tool
-        exec_action = await self._actions.transition(action, ActionState.EXECUTING, now=now)
+        fence_check_ids = [
+            str(exec_action.action_id),
+            str(exec_action.goal_id),
+            *(fence_source_ids or lineage_ids),
+        ]
         try:
             entity_update: tuple[str, dict[str, Any]] | None = None
             if exec_action.toolset == "personal":
@@ -447,6 +1056,65 @@ class MCPRegistry:
             else:
                 raise ValueError(f"Unsupported toolset: {exec_action.toolset}")
 
+            fenced_after = self._store.is_fenced(fence_check_ids)
+            if is_read_only:
+                cur_goal = (
+                    self._goals.get_goal(exec_action.goal_id)
+                    if ephemeral
+                    else await self._goals.refresh_goal_from_store(exec_action.goal_id)
+                )
+                goal_cancelled_during_read = (
+                    cur_goal is None
+                    or cur_goal.status not in ACTIVE_GOAL_STATUSES
+                    or cur_goal.goal_version != exec_action.goal_version
+                )
+                if fenced_after or goal_cancelled_during_read:
+                    _ok, completed = await self._actions.complete_claimed(
+                        exec_action,
+                        ActionState.SUCCEEDED,
+                        receipt_summary=None if fenced_after else "read_suppressed_goal_cancelled",
+                    )
+                    reason = (
+                        "purged_by_privacy_fence"
+                        if fenced_after
+                        else "goal_cancelled_during_read"
+                    )
+                    return ToolExecutionOutcome(
+                        action=completed or exec_action.model_copy(update={"state": ActionState.CANCELLED}),
+                        decision=PolicyDecision.DENY,
+                        reason=reason,
+                        result_payload=None,
+                        reconciled_entity=None,
+                        source_event_ids=lineage_ids,
+                    )
+
+            receipt = json.dumps(payload, sort_keys=True)
+            ok, done = await self._actions.complete_claimed(
+                exec_action,
+                ActionState.SUCCEEDED,
+                receipt_summary=receipt,
+            )
+
+            # Locked Decision 2 (P4): if purged while EXECUTING (fenced or safety stub redacted),
+            # never restore erased data into world_state or publish suppressed payloads!
+            was_redacted_stub = done is not None and done.redacted_reason is not None
+            if fenced_after or was_redacted_stub or not ok:
+                safe_action = done or exec_action.model_copy(
+                    update={
+                        "state": ActionState.OUTCOME_UNKNOWN,
+                        "arguments": {},
+                        "receipt_summary": None,
+                    }
+                )
+                return ToolExecutionOutcome(
+                    action=safe_action,
+                    decision=PolicyDecision.DENY,
+                    reason="purged_by_privacy_fence",
+                    result_payload=None,
+                    reconciled_entity=None,
+                    source_event_ids=lineage_ids,
+                )
+
             reconciled_ent: ObservedEntityState | None = None
             if entity_update is not None:
                 eid, state_dict = entity_update
@@ -460,10 +1128,6 @@ class MCPRegistry:
                     stream_id, reconciled_ent, ephemeral=ephemeral
                 )
 
-            receipt = json.dumps(payload, sort_keys=True)
-            done = await self._actions.transition(
-                exec_action, ActionState.SUCCEEDED, receipt_summary=receipt
-            )
             return ToolExecutionOutcome(
                 action=done,
                 decision=PolicyDecision.ALLOW,
@@ -474,28 +1138,38 @@ class MCPRegistry:
             )
 
         except TimeoutError as exc:
-            unknown = await self._actions.transition(
+            _ok, unknown = await self._actions.complete_claimed(
                 exec_action,
                 ActionState.OUTCOME_UNKNOWN,
                 receipt_summary=f"timeout: {exc}",
             )
-            reconciled = await self._reconcile_outcome_unknown(
-                unknown,
-                stream_id=stream_id,
-                caller_person_id=caller_person_id,
-                allowed_scopes=allowed_scopes,
-                ephemeral=ephemeral,
+            unknown_act = unknown or exec_action.model_copy(
+                update={"state": ActionState.OUTCOME_UNKNOWN}
+            )
+            fenced_after = self._store.is_fenced(fence_check_ids) or (
+                unknown_act.redacted_reason is not None
+            )
+            reconciled = (
+                None
+                if fenced_after
+                else await self._reconcile_outcome_unknown(
+                    unknown_act,
+                    stream_id=stream_id,
+                    caller_person_id=caller_person_id,
+                    allowed_scopes=allowed_scopes,
+                    ephemeral=ephemeral,
+                )
             )
             return ToolExecutionOutcome(
-                action=unknown,
-                decision=PolicyDecision.ALLOW,
-                reason="outcome_unknown_timeout",
+                action=unknown_act,
+                decision=PolicyDecision.DENY if fenced_after else PolicyDecision.ALLOW,
+                reason="purged_by_privacy_fence" if fenced_after else "outcome_unknown_timeout",
                 reconciled_entity=reconciled,
                 source_event_ids=lineage_ids,
             )
         except asyncio.CancelledError:
             await asyncio.shield(
-                self._actions.transition(
+                self._actions.complete_claimed(
                     exec_action,
                     ActionState.OUTCOME_UNKNOWN,
                     receipt_summary="cancelled_while_executing",
@@ -503,15 +1177,23 @@ class MCPRegistry:
             )
             raise
         except Exception as exc:  # noqa: BLE001 — fail-closed boundary: never strand action in EXECUTING
-            failed = await self._actions.transition(
+            _ok, failed = await self._actions.complete_claimed(
                 exec_action,
                 ActionState.FAILED,
                 receipt_summary=f"{type(exc).__name__}: {exc}",
             )
+            failed_act = failed or exec_action.model_copy(update={"state": ActionState.FAILED})
+            fenced_after = self._store.is_fenced(fence_check_ids) or (
+                failed_act.redacted_reason is not None
+            )
             return ToolExecutionOutcome(
-                action=failed,
-                decision=PolicyDecision.ALLOW,
-                reason=f"tool_failed: {type(exc).__name__}: {exc}",
+                action=failed_act,
+                decision=PolicyDecision.DENY if fenced_after else PolicyDecision.ALLOW,
+                reason=(
+                    "purged_by_privacy_fence"
+                    if fenced_after
+                    else f"tool_failed: {type(exc).__name__}: {exc}"
+                ),
                 source_event_ids=lineage_ids,
             )
 

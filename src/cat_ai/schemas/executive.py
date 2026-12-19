@@ -12,7 +12,13 @@ from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, Field, TypeAdapter
 
-from cat_ai.schemas.common import ActionState, FrozenModel, Modality, ProvenanceLevel
+from cat_ai.schemas.common import (
+    ActionState,
+    FrozenModel,
+    InformationLabel,
+    Modality,
+    ProvenanceLevel,
+)
 
 
 class DirectToolCallSpec(FrozenModel):
@@ -25,14 +31,19 @@ class DirectToolCallSpec(FrozenModel):
 
 
 class PreApprovedAction(FrozenModel):
-    """Exact action+resource+args frozen onto GoalRecord from an UNTAINTED user turn."""
+    """Bounded capability frozen onto GoalRecord from an UNTAINTED, clean commitment turn (v2.3 A3)."""
 
+    grant_id: UUID = Field(default_factory=uuid4)
     toolset: Literal["home", "personal"]
     tool_name: str
     target_resource: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     authorized_by_person_id: str
     authorized_at: AwareDatetime
+    goal_version: int = Field(default=1, ge=1)
+    remaining_uses: int = Field(default=1, ge=0)
+    expires_at: AwareDatetime | None = None
+    revoked_at: AwareDatetime | None = None
 
 
 class WorkerJobSpec(FrozenModel):
@@ -98,7 +109,7 @@ class ExecuteToolsOutput(_ExecutiveCommonTail):
     """
 
     stance: Literal["execute_tools"] = "execute_tools"
-    direct_tool_calls: tuple[DirectToolCallSpec, ...] = Field(min_length=1)
+    direct_tool_calls: tuple[DirectToolCallSpec, ...] = Field(min_length=1, max_length=8)
 
 
 class ObserveOnlyOutput(_ExecutiveCommonTail):
@@ -216,6 +227,8 @@ class ActionRecord(FrozenModel):
     receipt_summary: str | None = None
     reversible: bool = False
     reconciliation_hint: str | None = None
+    consumed_grant_id: UUID | None = None
+    redacted_reason: str | None = None
     created_at: AwareDatetime
     updated_at: AwareDatetime
 
@@ -247,6 +260,7 @@ class GoalRecord(FrozenModel):
     stream_id: str
     owner_person_id: str | None
     visibility_scope: str
+    visibility_constraints: tuple[str, ...] = ()
     summary: str
     preapproved_actions: tuple[PreApprovedAction, ...] = ()
     status: Literal[
@@ -259,6 +273,9 @@ class GoalRecord(FrozenModel):
     ]
     active_worker_job_ids: tuple[UUID, ...] = ()
     action_ids: tuple[UUID, ...] = ()
+    audience_revision: int | None = None
+    delivery_id: str | None = None
+    label: InformationLabel | None = None
     created_at: AwareDatetime
     updated_at: AwareDatetime
 
@@ -286,4 +303,7 @@ class OutgoingAction(FrozenModel):
     text: str | None = None
     verbatim_block: str | None = None
     action_ids: tuple[UUID, ...] = ()
+    audience_revision: int | None = None
+    delivery_id: str | None = None
+    label: InformationLabel | None = None
     created_at: AwareDatetime

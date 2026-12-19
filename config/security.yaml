@@ -13,6 +13,43 @@ retention_days:
   guest: 7
   untrusted: 1
 
+# Approved LTM retention bounds (v2.3 locked policy decision 1):
+# Clocks run from original source event time; guest/untrusted never become indefinite.
+ltm_retention_days:
+  owner: null          # Indefinite unless explicitly forgotten
+  household: 365       # Bounded default; set household_ltm_indefinite_opt_in: true to opt in
+  guest: 7
+  untrusted: 1
+
+household_ltm_indefinite_opt_in: false
+
+# Post-deletion privacy-checked action safety stub allowlists (v2.3 locked policy decision 2)
+safe_stub_tool_allowlist:
+  - "home.set_thermostat"
+  - "home.toggle_light"
+  - "home.unlock_door"
+  - "home.disarm_alarm"
+  - "personal.create_reminder"
+  - "personal.delete_reminder"
+
+safe_stub_verified_resources:
+  - "home.thermostat:living_room"
+  - "home.thermostat:bedroom"
+  - "home.thermostat:kitchen"
+  - "home.light:living_room"
+  - "home.light:bedroom"
+  - "home.light:kitchen"
+  - "home.light:porch"
+  - "home.lock:front"
+  - "home.lock:back"
+  - "home.alarm:main"
+
+safe_stub_resource_prefixes:
+  - "home.thermostat:"
+  - "home.light:"
+  - "home.lock:"
+  - "home.alarm:"
+
 confirmation:
   default_ttl_sec: 120
   high_risk_ttl_sec: 60

@@ -9,13 +9,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Self
 from uuid import UUID, uuid4
 
 import aiosqlite
 
-from cat_ai.schemas.common import CapturePolicy, to_utc_iso, utc_now
+from cat_ai.schemas.common import CapturePolicy, InformationLabel, to_utc_iso, utc_now
+from cat_ai.security.context_assembler import (
+    label_not_expired,
+    label_permits_persistence,
+    label_permitted_for_audience,
+)
+
+logger = logging.getLogger(__name__)
 
 TRACE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS cognitive_traces (
@@ -89,15 +99,29 @@ class CognitiveTraceStore:
         event_id: UUID | str | None = None,
         context_event_ids: list[str] | tuple[str, ...] = (),
         capture_policy: CapturePolicy = CapturePolicy.NORMAL,
+        label: InformationLabel | None = None,
         trainable: bool = False,
     ) -> str | None:
         """
-        Persist a cognitive trace row unless capture_policy == NO_STORE.
+        Persist a cognitive trace row unless capture_policy or InformationLabel forbids persistence.
         Records every `context_event_ids` included in the prompt so purging any
         source event also purges downstream window/recall traces that quoted it.
         """
         if capture_policy == CapturePolicy.NO_STORE:
             return None
+        if label is not None and not label_permits_persistence(label):
+            return None
+
+        effective_trainable = trainable
+        if capture_policy == CapturePolicy.PRIVATE_ONLY:
+            effective_trainable = False
+        payload_to_store = dict(payload)
+        if label is not None:
+            payload_to_store["_label"] = label.model_dump(mode="json")
+            if label.capture_policy == CapturePolicy.PRIVATE_ONLY or any(
+                s.startswith("private:") for s in label.visibility_constraints
+            ):
+                effective_trainable = False
 
         conn = self._require_conn()
         row_id = str(uuid4())
@@ -113,14 +137,16 @@ class CognitiveTraceStore:
                 str(trace_id),
                 str(event_id) if event_id is not None else None,
                 stage,
-                json.dumps(payload, default=str, ensure_ascii=False),
-                1 if trainable else 0,
+                json.dumps(payload_to_store, default=str, ensure_ascii=False),
+                1 if effective_trainable else 0,
                 created_at,
             ),
         )
         linked_ids = {str(cid) for cid in context_event_ids}
         if event_id is not None:
             linked_ids.add(str(event_id))
+        if label is not None:
+            linked_ids.update(str(sid) for sid in label.source_ids if sid)
         if linked_ids:
             await conn.executemany(
                 """
@@ -195,9 +221,16 @@ class CognitiveTraceStore:
         wal_ok = bool(row is not None and row[0] == 0 and row[2] >= row[1])
         return purged, wal_ok
 
-    async def export_trainable_jsonl(self, out_path: Path | str) -> int:
-        """Export strictly opt-in (trainable=1) non-tombstoned traces to JSONL."""
+    async def export_trainable_jsonl(
+        self,
+        out_path: Path | str,
+        *,
+        allowed_scopes: Sequence[str] | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Export strictly opt-in (trainable=1) non-tombstoned traces honoring label/scope/expiry guards."""
         conn = self._require_conn()
+        ts = now if now is not None else utc_now()
         cursor = await conn.execute(
             """
             SELECT trace_row_id, trace_id, event_id, stage, payload_json, created_at
@@ -208,24 +241,48 @@ class CognitiveTraceStore:
         )
         rows = await cursor.fetchall()
         dest = Path(out_path)
-        lines = [
-            json.dumps(
-                {
-                    "trace_row_id": r[0],
-                    "trace_id": r[1],
-                    "event_id": r[2],
-                    "stage": r[3],
-                    "payload": json.loads(r[4]),
-                    "created_at": r[5],
-                },
-                ensure_ascii=False,
+        lines: list[str] = []
+        for r in rows:
+            payload = json.loads(r[4])
+            raw_label = payload.get("_label") if isinstance(payload, dict) else None
+            if raw_label is None:
+                if allowed_scopes is not None:
+                    continue
+            else:
+                try:
+                    lbl = InformationLabel.model_validate(raw_label)
+                except Exception as exc:  # noqa: BLE001 — fail closed on malformed label
+                    logger.warning("Skipping trace export with malformed label: %s", exc)
+                    continue
+                if not label_permits_persistence(lbl):
+                    continue
+                if lbl.capture_policy == CapturePolicy.PRIVATE_ONLY:
+                    continue
+                if any(s.startswith("private:") for s in lbl.visibility_constraints):
+                    continue
+                if not label_not_expired(lbl, now=ts):
+                    continue
+                if allowed_scopes is not None and not label_permitted_for_audience(
+                    lbl, allowed_scopes
+                ):
+                    continue
+            lines.append(
+                json.dumps(
+                    {
+                        "trace_row_id": r[0],
+                        "trace_id": r[1],
+                        "event_id": r[2],
+                        "stage": r[3],
+                        "payload": payload,
+                        "created_at": r[5],
+                    },
+                    ensure_ascii=False,
+                )
             )
-            for r in rows
-        ]
 
         def _write() -> None:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
         await asyncio.to_thread(_write)
-        return len(rows)
+        return len(lines)

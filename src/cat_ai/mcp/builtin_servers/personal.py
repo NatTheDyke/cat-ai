@@ -1,16 +1,17 @@
 """
-Built-in `personal` MCP server: SQLite-persisted, audience-scoped reminders & IANA-timezone
-asyncio timers emitting InternalEvent(timer_fired) with preserved visibility_scope
-(Reviews N3, CRITICAL-2, CRITICAL-3, HIGH-5, M2).
+Built-in `personal` MCP server: SQLite-persisted, audience-scoped reminders, linear-time
+bounded IANA-timezone duration/wall-clock parser, and `pending -> due -> delivered`
+delivery lifecycle with restart recovery (ARCHITECTURE.md v2.3 §9, HIGH-1, HIGH-6, P8, P9).
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
@@ -19,19 +20,43 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cat_ai.bus.event_bus import EventBus
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore, StoredReminder
-from cat_ai.schemas.common import to_utc_iso, utc_now
+from cat_ai.schemas.common import ReminderDeliveryState, to_utc_iso, utc_now
 from cat_ai.schemas.perception import InternalEvent
 
-_RELATIVE_TOKEN_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(milliseconds?|msecs?|ms|seconds?|secs?|s|"
-    r"minutes?|mins?|m|hours?|hrs?|h|days?|d)\b",
-    re.IGNORECASE,
-)
-_RELATIVE_FULL_RE = re.compile(
-    r"^(?:in\s+)?(?:\d+(?:\.\d+)?\s*(?:milliseconds?|msecs?|ms|seconds?|secs?|s|"
-    r"minutes?|mins?|m|hours?|hrs?|h|days?|d)(?:\s*(?:,|and)?\s*))+?$",
-    re.IGNORECASE,
-)
+MAX_REMINDER_TIME_LEN = 128
+_MAX_RELATIVE_SECONDS = 86400.0 * 365 * 100
+
+_DURATION_UNIT_SECONDS: dict[str, float] = {
+    "ms": 0.001,
+    "msec": 0.001,
+    "msecs": 0.001,
+    "millisecond": 0.001,
+    "milliseconds": 0.001,
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+}
+
+# Non-backtracking single-step anchored patterns scanned strictly linearly in O(n) (HIGH-1 / P9)
+_PREFIX_IN_RE = re.compile(r"in\s+", re.IGNORECASE)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-zA-Z]+)")
+_DURATION_SEP_RE = re.compile(r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)", re.IGNORECASE)
+
 _DATE_WALL_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2})\s+(?:at\s+)?(?:(noon|midnight)|(\d{1,2})(?::(\d{2}))?\s*(am|pm)?)$",
     re.IGNORECASE,
@@ -91,6 +116,56 @@ def _resolve_hm(
     return (hour, minute, explicit)
 
 
+def _parse_relative_duration_seconds(raw: str) -> float | None:
+    """
+    Deterministic O(n) linear-time parser for relative duration phrases such as
+    `'in 15 minutes'`, `'in 50ms'`, `'1h 30m'`, `'1h30m'`, `'1 hour, and 30 mins'`.
+    Zero nested quantifiers; rejects malformed tails immediately without backtracking (HIGH-1 / P9).
+    """
+    n = len(raw)
+    pos = 0
+    m_in = _PREFIX_IN_RE.match(raw, pos)
+    if m_in is not None:
+        pos = m_in.end()
+    if pos >= n:
+        return None
+
+    total_sec = 0.0
+    parts = 0
+    while pos < n:
+        m = _DURATION_PART_RE.match(raw, pos)
+        if m is None:
+            return None
+        mult = _DURATION_UNIT_SECONDS.get(m.group(2).lower())
+        if mult is None:
+            return None
+        try:
+            val = float(m.group(1))
+        except ValueError:
+            return None
+        if val < 0.0 or not math.isfinite(val):
+            return None
+        total_sec += val * mult
+        if not math.isfinite(total_sec) or total_sec > _MAX_RELATIVE_SECONDS:
+            return None
+        parts += 1
+        pos = m.end()
+        if pos == n:
+            break
+        # Support compact adjacent tokens like "1h30m" without backtracking
+        if raw[pos].isdigit():
+            continue
+        m_sep = _DURATION_SEP_RE.match(raw, pos)
+        if m_sep is None:
+            return None
+        pos = m_sep.end()
+        # Trailing separator with no following duration token is malformed
+        if pos >= n:
+            return None
+
+    return total_sec if parts > 0 else None
+
+
 def parse_reminder_time(
     at_text: str | None,
     *,
@@ -100,13 +175,15 @@ def parse_reminder_time(
     """
     Parse ISO-8601 timestamps, strict relative durations ('in 15 minutes', 'in 50ms', '1h 30m'),
     dated times ('2026-12-20 at 6pm'), or wall-clock times ('6pm', 'noon', 'tomorrow at 9am')
-    into an aware UTC datetime. Rejects past/recurring phrases ('10 mins ago', 'every 2 hours').
+    into an aware UTC datetime. Rejects inputs > 128 chars and past/recurring phrases in O(n).
     """
-    if not at_text:
+    if not at_text or len(at_text) > MAX_REMINDER_TIME_LEN * 4:
         return None
     raw = at_text.strip()
+    if not raw or len(raw) > MAX_REMINDER_TIME_LEN:
+        return None
     lowered = raw.lower()
-    if not raw or lowered in ("unspecified", "none", "null"):
+    if lowered in ("unspecified", "none", "null"):
         return None
     if "ago" in lowered or lowered.startswith(("every ", "each ")):
         return None
@@ -137,24 +214,13 @@ def parse_reminder_time(
         )
         return target_local.astimezone(UTC)
 
-    # 3. Strict relative duration ("in 10 minutes", "in 50ms", "1 hour 30 min")
-    if _RELATIVE_FULL_RE.match(raw):
-        total_sec = 0.0
-        for m in _RELATIVE_TOKEN_RE.finditer(raw):
-            val = float(m.group(1))
-            unit = m.group(2).lower()
-            if unit in ("ms", "msec", "msecs", "millisecond", "milliseconds"):
-                total_sec += val / 1000.0
-            elif unit.startswith("s"):
-                total_sec += val
-            elif unit.startswith("m"):
-                total_sec += val * 60.0
-            elif unit.startswith("h"):
-                total_sec += val * 3600.0
-            elif unit.startswith("d"):
-                total_sec += val * 86400.0
-        if total_sec >= 0.0:
-            return (now + timedelta(seconds=total_sec)).astimezone(UTC)
+    # 3. Strict O(n) relative duration ("in 10 minutes", "in 50ms", "1 hour 30 min")
+    rel_sec = _parse_relative_duration_seconds(raw)
+    if rel_sec is not None:
+        try:
+            return (now + timedelta(seconds=rel_sec)).astimezone(UTC)
+        except OverflowError:
+            return None
 
     # 4. Wall-clock time ("6pm", "5:30 PM", "noon", "midnight", "tomorrow at 9am", "at 5")
     wc = _WALL_CLOCK_RE.match(raw)
@@ -198,6 +264,8 @@ class ReminderEntry:
     due_at_utc: datetime | None
     due_at_label: str
     created_at: str
+    delivery_id: str = field(default_factory=lambda: str(uuid4()))
+    status: str = ReminderDeliveryState.PENDING.value
     ephemeral: bool = False
 
 
@@ -219,6 +287,7 @@ class PersonalMcpServer:
         self._default_tz: tzinfo = default_tz or detect_local_timezone()
         self._can_deliver = can_deliver
         self._reminders: dict[str, ReminderEntry] = {}
+        self._due_reminders: dict[str, ReminderEntry] = {}
         self._timer_tasks: dict[str, asyncio.Task[None]] = {}
         self._deferred_due: dict[str, ReminderEntry] = {}
 
@@ -238,14 +307,15 @@ class PersonalMcpServer:
 
     def get_reminder_owner(self, reminder_id: str) -> str | None:
         """Return owner_person_id for ACL derivation (Review N7)."""
-        entry = self._reminders.get(reminder_id)
+        entry = self._reminders.get(reminder_id) or self._due_reminders.get(reminder_id)
         return entry.owner_person_id if entry is not None else None
 
     def evict_ids(self, purged_ids: set[str], *, cascade: bool = True) -> None:
         """Cancel and evict any reminders linked to purged events/goals/reminder_ids."""
+        all_entries = {**self._reminders, **self._due_reminders}
         to_remove = [
             rid
-            for rid, entry in self._reminders.items()
+            for rid, entry in all_entries.items()
             if rid in purged_ids
             or (
                 cascade
@@ -257,28 +327,36 @@ class PersonalMcpServer:
         ]
         for rid in to_remove:
             self._reminders.pop(rid, None)
+            self._due_reminders.pop(rid, None)
             self._deferred_due.pop(rid, None)
             task = self._timer_tasks.pop(rid, None)
             if task is not None:
                 task.cancel()
         if not cascade:
-            for entry in self._reminders.values():
+            for entry in (*self._reminders.values(), *self._due_reminders.values()):
                 if entry.source_event_id is not None and entry.source_event_id in purged_ids:
                     entry.source_event_id = None
 
     async def load_from_store(self, *, now: datetime | None = None) -> int:
         """
-        Reload pending reminders from SQLite on startup and reschedule timers (N3 & HIGH-5).
-        Overdue reminders wait in `_deferred_due` until an output sink registers so they are
-        never silently dropped during `CognitiveEngine.start()`.
+        Reload BOTH `pending` reminders AND `due` reminders (from prior restart or SpeechStop
+        interruption — HIGH-6 / P8) from SQLite and reschedule timers cleanly.
+        Overdue / due reminders wait in `_deferred_due` until an output sink registers.
         """
         if self._store is None:
             return 0
         ts = now or utc_now()
-        rows = await self._store.list_reminders(status="pending")
+        pending_rows = await self._store.list_reminders(status=ReminderDeliveryState.PENDING.value)
+        due_rows = await self._store.list_due_reminders_for_recovery()
+        self.close()
         self._reminders.clear()
+        self._due_reminders.clear()
         self._deferred_due.clear()
-        for r in rows:
+
+        loaded_count = 0
+        for r in pending_rows:
+            if self._store.is_fenced([r.reminder_id, r.goal_id, r.source_event_id]):
+                continue
             due_dt = datetime.fromisoformat(r.due_at_utc) if r.due_at_utc else None
             entry = ReminderEntry(
                 reminder_id=r.reminder_id,
@@ -291,26 +369,146 @@ class PersonalMcpServer:
                 due_at_utc=due_dt,
                 due_at_label=r.due_at_label,
                 created_at=r.created_at,
+                delivery_id=r.delivery_id or str(uuid4()),
+                status=ReminderDeliveryState.PENDING.value,
             )
             self._reminders[entry.reminder_id] = entry
+            loaded_count += 1
             if due_dt is not None:
                 delay = max((due_dt - ts).total_seconds(), 0.0)
                 if delay == 0.0 and self._can_deliver is not None and not self._can_deliver():
                     self._deferred_due[entry.reminder_id] = entry
                 else:
                     self._schedule_timer(entry, delay)
-        return len(rows)
+
+        for r in due_rows:
+            if self._store.is_fenced([r.reminder_id, r.goal_id, r.source_event_id]):
+                continue
+            due_dt = datetime.fromisoformat(r.due_at_utc) if r.due_at_utc else None
+            entry = ReminderEntry(
+                reminder_id=r.reminder_id,
+                goal_id=r.goal_id,
+                source_event_id=r.source_event_id,
+                owner_person_id=r.owner_person_id,
+                stream_id=r.stream_id,
+                visibility_scope=r.visibility_scope,
+                text=r.text,
+                due_at_utc=due_dt,
+                due_at_label=r.due_at_label,
+                created_at=r.created_at,
+                delivery_id=r.delivery_id or str(uuid4()),
+                status=ReminderDeliveryState.DUE.value,
+            )
+            self._due_reminders[entry.reminder_id] = entry
+            loaded_count += 1
+            if self._can_deliver is not None and not self._can_deliver():
+                self._deferred_due[entry.reminder_id] = entry
+            else:
+                self._schedule_timer(entry, 0.0)
+
+        return loaded_count
+
+    async def start_from_store(self, *, now: datetime | None = None) -> int:
+        """Alias for `load_from_store(...)` recovering both `pending` and `due` reminders."""
+        return await self.load_from_store(now=now)
 
     def flush_due_timers(self) -> int:
-        """Schedule immediate delivery of any overdue reminders deferred until a sink attached."""
+        """Schedule immediate delivery of any overdue/due reminders deferred until a sink attached."""
         if not self._deferred_due:
             return 0
         pending = list(self._deferred_due.values())
         self._deferred_due.clear()
+        scheduled = 0
         for entry in pending:
-            if entry.reminder_id in self._reminders:
+            if entry.reminder_id in self._reminders or entry.reminder_id in self._due_reminders:
                 self._schedule_timer(entry, 0.0)
-        return len(pending)
+                scheduled += 1
+        return scheduled
+
+    async def acknowledge_delivery(
+        self,
+        reminder_id: str,
+        *,
+        delivery_id: str | None = None,
+        outcome: ReminderDeliveryState = ReminderDeliveryState.DELIVERED,
+        now: datetime | None = None,
+    ) -> bool:
+        """
+        Acknowledge or record the delivery outcome of a claimed `due` reminder (HIGH-6 / P8).
+        - `DELIVERED`: calls `store.mark_reminder_delivered(...)` (requires matching `delivery_id`
+          if provided) and clears RAM tracking.
+        - `FAILED | OUTCOME_UNKNOWN | PENDING | CANCELLED`: calls
+          `store.mark_reminder_delivery_outcome(...)` and updates RAM state cleanly.
+        """
+        entry = self._due_reminders.get(reminder_id) or self._reminders.get(reminder_id)
+        is_eph = entry is not None and entry.ephemeral
+
+        if outcome == ReminderDeliveryState.DELIVERED:
+            if self._store is not None and not is_eph:
+                ok = await self._store.mark_reminder_delivered(
+                    reminder_id,
+                    delivery_id=delivery_id,
+                    ack_at=now,
+                )
+                if ok:
+                    self._due_reminders.pop(reminder_id, None)
+                    self._reminders.pop(reminder_id, None)
+                    self._deferred_due.pop(reminder_id, None)
+                return ok
+            if entry is None:
+                return False
+            if delivery_id is not None and entry.delivery_id != delivery_id:
+                return False
+            self._due_reminders.pop(reminder_id, None)
+            self._reminders.pop(reminder_id, None)
+            self._deferred_due.pop(reminder_id, None)
+            return True
+
+        if outcome in (
+            ReminderDeliveryState.FAILED,
+            ReminderDeliveryState.OUTCOME_UNKNOWN,
+            ReminderDeliveryState.PENDING,
+            ReminderDeliveryState.CANCELLED,
+        ):
+            if self._store is not None and not is_eph:
+                if delivery_id is not None:
+                    rec = await self._store.get_reminder(reminder_id)
+                    if (
+                        rec is not None
+                        and rec.delivery_id is not None
+                        and rec.delivery_id != delivery_id
+                    ):
+                        return False
+                ok = await self._store.mark_reminder_delivery_outcome(
+                    reminder_id, outcome, now=now
+                )
+                if not ok:
+                    return False
+            else:
+                if entry is None:
+                    return False
+                if delivery_id is not None and entry.delivery_id != delivery_id:
+                    return False
+
+            if outcome == ReminderDeliveryState.PENDING:
+                moved = self._due_reminders.pop(reminder_id, None)
+                if moved is not None:
+                    moved.status = ReminderDeliveryState.PENDING.value
+                    self._reminders[reminder_id] = moved
+            else:
+                self._due_reminders.pop(reminder_id, None)
+                self._reminders.pop(reminder_id, None)
+                self._deferred_due.pop(reminder_id, None)
+                task = self._timer_tasks.pop(reminder_id, None)
+                if (
+                    outcome == ReminderDeliveryState.CANCELLED
+                    and task is not None
+                    and task is not asyncio.current_task()
+                ):
+                    task.cancel()
+            return True
+
+        return False
 
     def tool_specs(self) -> list[dict[str, Any]]:
         """Fixed canonical schema descriptions mounted in Executive prefix."""
@@ -365,6 +563,7 @@ class PersonalMcpServer:
 
         if tool_name == "personal.create_reminder":
             rid = f"rem_{uuid4().hex[:6]}"
+            delivery_id = str(uuid4())
             text = str(arguments.get("text", "")).strip()
             at_raw = arguments.get("at")
             at_label = str(at_raw) if at_raw is not None else "unspecified"
@@ -375,7 +574,8 @@ class PersonalMcpServer:
             if (
                 not isinstance(delay_val, bool)
                 and isinstance(delay_val, (int, float))
-                and delay_val >= 0
+                and math.isfinite(delay_val)
+                and 0 <= delay_val <= _MAX_RELATIVE_SECONDS
             ):
                 due_utc = (ts + timedelta(seconds=float(delay_val))).astimezone(UTC)
             else:
@@ -396,6 +596,8 @@ class PersonalMcpServer:
                 due_at_utc=due_utc,
                 due_at_label=to_utc_iso(due_utc) if due_utc is not None else at_label,
                 created_at=to_utc_iso(ts),
+                delivery_id=delivery_id,
+                status=ReminderDeliveryState.PENDING.value,
                 ephemeral=ephemeral,
             )
             if self._store is not None and self._store.is_fenced(
@@ -416,8 +618,9 @@ class PersonalMcpServer:
                         text=entry.text,
                         due_at_utc=to_utc_iso(due_utc) if due_utc is not None else None,
                         due_at_label=entry.due_at_label,
-                        status="pending",
+                        status=ReminderDeliveryState.PENDING.value,
                         created_at=entry.created_at,
+                        delivery_id=delivery_id,
                     )
                 )
                 if not persisted:
@@ -452,6 +655,7 @@ class PersonalMcpServer:
             return {
                 "ok": True,
                 "reminder_id": rid,
+                "delivery_id": delivery_id,
                 "text": text,
                 "due_at": entry.due_at_label,
                 "scheduled": scheduled,
@@ -482,7 +686,7 @@ class PersonalMcpServer:
 
         if tool_name == "personal.delete_reminder":
             rid = str(arguments.get("reminder_id", "")).strip()
-            entry = self._reminders.get(rid)
+            entry = self._reminders.get(rid) or self._due_reminders.get(rid)
             if entry is None:
                 return {"ok": False, "deleted_id": None, "reason": "not_found"}
             # Enforce owner check: non-owners can only delete their own reminders
@@ -493,12 +697,15 @@ class PersonalMcpServer:
                     "reason": f"permission_denied: reminder {rid} belongs to {entry.owner_person_id}",
                 }
             self._reminders.pop(rid, None)
+            self._due_reminders.pop(rid, None)
             self._deferred_due.pop(rid, None)
             task = self._timer_tasks.pop(rid, None)
             if task is not None:
                 task.cancel()
             if self._store is not None and not entry.ephemeral:
-                await self._store.update_reminder_status(rid, "deleted")
+                await self._store.mark_reminder_delivery_outcome(
+                    rid, ReminderDeliveryState.CANCELLED, now=ts
+                )
             return {"ok": True, "deleted_id": rid}
 
         raise ValueError(f"Unknown personal tool: {tool_name}")
@@ -517,42 +724,108 @@ class PersonalMcpServer:
 
         task.add_done_callback(_cleanup)
 
+    async def _fire_reminder(
+        self,
+        entry: ReminderEntry,
+        *,
+        expected_statuses: tuple[str, ...] | None = None,
+    ) -> bool:
+        """
+        Atomically claim a due reminder (`pending -> due`, or revalidate recovered `due`)
+        with fence and tombstone checks BEFORE publishing `InternalEvent(timer_fired)`.
+        NEVER marks the reminder `delivered` here — delivery ack happens strictly after
+        output adapter acknowledgement (`acknowledge_delivery(...)`) (HIGH-6 / P8).
+        """
+        if self._store is not None and self._store.is_fenced(
+            [entry.reminder_id, entry.goal_id, entry.source_event_id]
+        ):
+            self._reminders.pop(entry.reminder_id, None)
+            self._due_reminders.pop(entry.reminder_id, None)
+            self._deferred_due.pop(entry.reminder_id, None)
+            return False
+
+        effective_expected = expected_statuses or (
+            (ReminderDeliveryState.DUE.value,)
+            if entry.status == ReminderDeliveryState.DUE.value
+            else (ReminderDeliveryState.PENDING.value,)
+        )
+
+        reminder_id = entry.reminder_id
+        delivery_id = entry.delivery_id
+        goal_id_str = entry.goal_id
+        source_event_id = entry.source_event_id
+        owner_person_id = entry.owner_person_id
+        visibility_scope = entry.visibility_scope
+        stream_id = entry.stream_id
+        text = entry.text
+
+        if self._store is not None and not entry.ephemeral:
+            claimed = await self._store.claim_reminder_due(
+                entry.reminder_id,
+                expected_statuses=effective_expected,
+            )
+            if claimed is None:
+                self._reminders.pop(entry.reminder_id, None)
+                self._due_reminders.pop(entry.reminder_id, None)
+                self._deferred_due.pop(entry.reminder_id, None)
+                return False
+            reminder_id = claimed.reminder_id
+            delivery_id = claimed.delivery_id or entry.delivery_id
+            goal_id_str = claimed.goal_id
+            source_event_id = claimed.source_event_id
+            owner_person_id = claimed.owner_person_id
+            visibility_scope = claimed.visibility_scope
+            stream_id = claimed.stream_id
+            text = claimed.text
+            entry.delivery_id = delivery_id
+            entry.status = claimed.status
+        else:
+            entry.status = ReminderDeliveryState.DUE.value
+
+        self._reminders.pop(entry.reminder_id, None)
+        self._due_reminders[entry.reminder_id] = entry
+
+        parsed_goal_id: UUID | None = None
+        if goal_id_str:
+            try:
+                parsed_goal_id = UUID(goal_id_str)
+            except ValueError:
+                parsed_goal_id = None
+
+        await self._bus.publish_internal(
+            InternalEvent(
+                cause="timer_fired",
+                goal_id=parsed_goal_id,
+                stream_id=stream_id,
+                priority="high",
+                rate_limit_key=f"timer:{reminder_id}",
+                payload={
+                    "reminder_id": reminder_id,
+                    "delivery_id": delivery_id,
+                    "goal_id": goal_id_str,
+                    "owner_person_id": owner_person_id,
+                    "visibility_scope": visibility_scope,
+                    "source_event_id": source_event_id,
+                    "ephemeral": entry.ephemeral,
+                    "text": text,
+                },
+                created_at=utc_now(),
+            )
+        )
+        return True
+
     async def _fire_timer_later(self, entry: ReminderEntry, delay_sec: float) -> None:
         try:
             await asyncio.sleep(delay_sec)
         except asyncio.CancelledError:
             return
-        if entry.reminder_id not in self._reminders:
+        if (
+            entry.reminder_id not in self._reminders
+            and entry.reminder_id not in self._due_reminders
+        ):
             return
         # Review HIGH-5: defer if no output sink has registered yet rather than losing it!
         if self._can_deliver is not None and not self._can_deliver():
             self._deferred_due[entry.reminder_id] = entry
             return
-        self._reminders.pop(entry.reminder_id, None)
-        if self._store is not None and not entry.ephemeral:
-            await self._store.update_reminder_status(entry.reminder_id, "fired")
-        parsed_goal_id: UUID | None = None
-        if entry.goal_id:
-            try:
-                parsed_goal_id = UUID(entry.goal_id)
-            except ValueError:
-                parsed_goal_id = None
-        await self._bus.publish_internal(
-            InternalEvent(
-                cause="timer_fired",
-                goal_id=parsed_goal_id,
-                stream_id=entry.stream_id,
-                priority="high",
-                rate_limit_key=f"timer:{entry.reminder_id}",
-                payload={
-                    "reminder_id": entry.reminder_id,
-                    "goal_id": entry.goal_id,
-                    "owner_person_id": entry.owner_person_id,
-                    "visibility_scope": entry.visibility_scope,
-                    "source_event_id": entry.source_event_id,
-                    "ephemeral": entry.ephemeral,
-                    "text": entry.text,
-                },
-                created_at=utc_now(),
-            )
-        )
+        await self._fire_reminder(entry)

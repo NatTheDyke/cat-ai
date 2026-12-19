@@ -25,8 +25,27 @@ class RoleModelConfig(FrozenModel):
     top_logprobs: int | None = None
     timeout_sec: float = Field(default=30.0, gt=0.0)
 
-    def effective_input_budget(self, server: ServerLaunchConfig | None = None) -> int | None:
-        """Compute effective input token budget respecting both role cap and server per-slot cap."""
+    def reserved_thinking_tokens(self, complexity: str | None = None) -> int:
+        """Return thinking token headroom required for this role (0 if non-thinking)."""
+        if not self.enable_thinking:
+            return 0
+        if complexity is not None and complexity in self.thinking_budgets:
+            return max(int(self.thinking_budgets[complexity]), 0)
+        if self.thinking_budget is not None:
+            return max(int(self.thinking_budget), 0)
+        if self.thinking_budgets:
+            return max((max(int(v), 0) for v in self.thinking_budgets.values()), default=0)
+        return 0
+
+    def effective_input_budget(
+        self,
+        server: ServerLaunchConfig | None = None,
+        *,
+        complexity: str | None = None,
+        template_overhead_tokens: int = 128,
+    ) -> int | None:
+        """Compute effective input token budget respecting role cap, thinking headroom, and slot cap."""
+        thinking = self.reserved_thinking_tokens(complexity)
         limits: list[int] = []
         if self.max_input_tokens is not None:
             limits.append(self.max_input_tokens)
@@ -36,18 +55,40 @@ class RoleModelConfig(FrozenModel):
                 if server.kv_unified and server.kv_unified_per_slot is not None
                 else server.ctx_size // max(server.parallel_slots, 1)
             )
-            limits.append(max(slot_limit - self.max_tokens, 256))
+            limits.append(
+                max(slot_limit - self.max_tokens - thinking - template_overhead_tokens, 256)
+            )
         return min(limits) if limits else None
+
+    def max_total_reservation_tokens(
+        self,
+        server: ServerLaunchConfig | None = None,
+        *,
+        complexity: str | None = None,
+        template_overhead_tokens: int = 128,
+    ) -> int:
+        """Compute worst-case total slot KV tokens (prompt + thinking + output + template)."""
+        inp = self.effective_input_budget(
+            server, complexity=complexity, template_overhead_tokens=template_overhead_tokens
+        )
+        prompt_cap = inp if inp is not None else 2048
+        return (
+            prompt_cap
+            + self.reserved_thinking_tokens(complexity)
+            + self.max_tokens
+            + template_overhead_tokens
+        )
 
     def truncate_to_input_budget(
         self,
         text: str,
         *,
         server: ServerLaunchConfig | None = None,
-        chars_per_token: float = 3.5,
+        chars_per_token: float = 2.8,
+        complexity: str | None = None,
     ) -> str:
-        """Conservatively truncate untrusted/worker input text to stay inside max_input_tokens."""
-        budget = self.effective_input_budget(server)
+        """Conservatively truncate untrusted/worker input text using 2.8 chars/token heuristic (M8)."""
+        budget = self.effective_input_budget(server, complexity=complexity)
         if budget is None:
             return text
         max_chars = max(int(budget * chars_per_token), 128)
@@ -179,11 +220,63 @@ class ResourceAclRule(FrozenModel):
 class SecurityConfig(FrozenModel):
     default_capture_policy: dict[str, CapturePolicy]
     retention_days: dict[PermissionTier, int | None]
+    ltm_retention_days: dict[PermissionTier, int | None] = Field(
+        default_factory=lambda: {
+            PermissionTier.OWNER: None,
+            PermissionTier.HOUSEHOLD: 365,
+            PermissionTier.GUEST: 7,
+            PermissionTier.UNTRUSTED: 1,
+        }
+    )
+    household_ltm_indefinite_opt_in: bool = False
+    safe_stub_tool_allowlist: tuple[str, ...] = (
+        "home.set_thermostat",
+        "home.toggle_light",
+        "home.unlock_door",
+        "home.disarm_alarm",
+        "personal.create_reminder",
+        "personal.delete_reminder",
+    )
+    safe_stub_verified_resources: tuple[str, ...] = (
+        "home.thermostat:living_room",
+        "home.thermostat:bedroom",
+        "home.thermostat:kitchen",
+        "home.light:living_room",
+        "home.light:bedroom",
+        "home.light:kitchen",
+        "home.light:porch",
+        "home.lock:front",
+        "home.lock:back",
+        "home.alarm:main",
+    )
+    safe_stub_resource_prefixes: tuple[str, ...] = (
+        "home.thermostat:",
+        "home.light:",
+        "home.lock:",
+        "home.alarm:",
+    )
     confirmation: ConfirmationTimingConfig
     identity_confidence_floors: dict[ToolRiskTier, float]
     tool_risk_tiers: dict[str, ToolRiskTier]
     resource_acls: dict[str, ResourceAclRule] = Field(default_factory=dict)
     bootstrap_persons: dict[str, BootstrapPersonConfig] = Field(default_factory=dict)
+
+    def effective_ltm_retention_days(self, tier: PermissionTier) -> int | None:
+        """Return authorized LTM retention days for `tier` (respecting household opt-in; guest/untrusted capped)."""
+        if tier == PermissionTier.OWNER:
+            return self.ltm_retention_days.get(PermissionTier.OWNER, None)
+        if tier == PermissionTier.HOUSEHOLD:
+            if self.household_ltm_indefinite_opt_in:
+                return None
+            return self.ltm_retention_days.get(PermissionTier.HOUSEHOLD, 365)
+        # Guest & untrusted NEVER exceed their raw retention cap by default
+        raw_cap = self.retention_days.get(tier, 7 if tier == PermissionTier.GUEST else 1)
+        ltm_cap = self.ltm_retention_days.get(tier, raw_cap)
+        if raw_cap is None:
+            return ltm_cap
+        if ltm_cap is None:
+            return raw_cap
+        return min(raw_cap, ltm_cap)
 
 
 class AppConfig(FrozenModel):

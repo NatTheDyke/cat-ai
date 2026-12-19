@@ -1,12 +1,12 @@
 """
-Async llama-server HTTP client (ARCHITECTURE.md v2.2 §4.3).
+Async llama-server HTTP client (ARCHITECTURE.md v2.3 §4.3).
 
 Supports:
 - Explicit `id_slot` pinning (Slot 0 Perception, Slot 1 Executive, Slot 2 Worker/Consolidator)
 - Pre-sampling token `logprobs` extraction and normalized probability helper
-- SSE streaming with immediate HTTP stream-close slot preemption
-- Qwen-style 3-step client thinking-cap fallback (stream -> abort at cap -> append `</think>`)
-- Native `llama-server` `/health`, `/slots`, and `/tokenize` inspection endpoints
+- SSE streaming with pre-header, mid-stream, and inter-pass abort hygiene (zero leaked tasks)
+- Qwen-style 2-pass client thinking-cap execution (stream -> /apply-template -> /completion)
+- Native `llama-server` `/health`, `/slots` (with server-confirmed release polling), and `/tokenize`
 """
 
 from __future__ import annotations
@@ -162,16 +162,34 @@ def _sanitize_thinking_prefill(text: str) -> str:
         cleaned = updated
 
 
+def _slot_is_idle(slot: dict[str, Any]) -> bool:
+    """Return True iff a `/slots` entry explicitly reports idle (`not is_processing` and `state == 0`)."""
+    if bool(slot.get("is_processing", False)):
+        return False
+    raw_state = slot.get("state", 0)
+    if raw_state is None:
+        return True
+    if isinstance(raw_state, bool):
+        return not raw_state
+    try:
+        return int(raw_state) == 0
+    except (TypeError, ValueError):
+        return False
+
+
 async def _iter_lines_abortable(
     resp: httpx.Response, abort_event: asyncio.Event | None
 ) -> AsyncIterator[str]:
-    """Iterate HTTP SSE lines while racing against abort_event (cancels even during prefill — M7)."""
+    """Iterate HTTP SSE lines while racing against abort_event (zero leaked child tasks — M6)."""
     if abort_event is None:
         async for line in resp.aiter_lines():
             yield line
         return
+    if abort_event.is_set():
+        return
     it = resp.aiter_lines().__aiter__()
-    abort_task = asyncio.create_task(abort_event.wait())
+    abort_task: asyncio.Task[bool] = asyncio.create_task(abort_event.wait())
+    next_task: asyncio.Task[str] | None = None
     try:
         while not abort_event.is_set():
             next_task = asyncio.create_task(it.__anext__())
@@ -179,18 +197,28 @@ async def _iter_lines_abortable(
                 {next_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
             )
             if abort_task in done:
-                next_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-                    await next_task
                 break
+            finished_task = next_task
+            next_task = None
             try:
-                yield next_task.result()
+                line = finished_task.result()
             except StopAsyncIteration:
                 break
+            yield line
     finally:
-        abort_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        if next_task is not None:
+            if not next_task.done():
+                next_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                await next_task
+        if not abort_task.done():
+            abort_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             await abort_task
+        aclose = getattr(it, "aclose", None)
+        if aclose is not None:
+            with contextlib.suppress(Exception):
+                await aclose()
 
 
 class LlamaServerClient:
@@ -238,6 +266,84 @@ class LlamaServerClient:
         resp.raise_for_status()
         return list(resp.json().get("tokens", []))
 
+    async def count_tokens(
+        self,
+        text: str,
+        *,
+        add_special: bool = False,
+        fallback_chars_per_token: float = 2.8,
+    ) -> tuple[int, bool]:
+        """
+        Count tokens via `POST /tokenize`, returning `(count, True)`.
+        On HTTP/transport/decode error, falls back conservatively to
+        `ceil(len(text) / fallback_chars_per_token)` (0 for empty text) returning `(estimate, False)`.
+        """
+        try:
+            tokens = await self.tokenize(text, add_special=add_special)
+            return len(tokens), True
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError):
+            if not text:
+                return 0, False
+            cpt = fallback_chars_per_token if fallback_chars_per_token > 0.0 else 2.8
+            return max(math.ceil(len(text) / cpt), 1), False
+
+    async def wait_slot_released(
+        self,
+        id_slot: int,
+        *,
+        timeout_sec: float = 5.0,
+        poll_interval_sec: float = 0.05,
+    ) -> tuple[bool, float]:
+        """
+        Poll `GET /slots` until the slot with `id == id_slot` reports idle
+        (`not is_processing` and `state == 0`).
+
+        Returns `(confirmed, elapsed_ms)`. Missing slot ids or transport errors are handled
+        conservatively (keep polling until `timeout_sec`, then return `(False, elapsed_ms)`).
+        """
+        t0 = time.perf_counter()
+        deadline = t0 + max(timeout_sec, 0.0)
+        sleep_step = max(poll_interval_sec, 0.0)
+        attempts = 0
+
+        while True:
+            now = time.perf_counter()
+            remaining = deadline - now
+            if attempts > 0 and remaining <= 0.0:
+                return False, (now - t0) * 1000.0
+            attempts += 1
+
+            slots: list[dict[str, Any]] = []
+            try:
+                if timeout_sec > 0.0:
+                    slots = await asyncio.wait_for(
+                        self.get_slots(),
+                        timeout=max(remaining, 0.01),
+                    )
+                else:
+                    slots = await self.get_slots()
+            except (httpx.HTTPError, TimeoutError, ValueError, OSError):
+                slots = []
+
+            slot = next(
+                (
+                    s
+                    for s in slots
+                    if isinstance(s, dict)
+                    and not isinstance(s.get("id"), bool)
+                    and s.get("id") == id_slot
+                ),
+                None,
+            )
+            if slot is not None and _slot_is_idle(slot):
+                return True, (time.perf_counter() - t0) * 1000.0
+
+            now_after = time.perf_counter()
+            remaining_after = deadline - now_after
+            if remaining_after <= 0.0:
+                return False, (now_after - t0) * 1000.0
+            await asyncio.sleep(min(sleep_step, remaining_after))
+
     async def _post_abortable(
         self,
         url: str,
@@ -253,28 +359,118 @@ class LlamaServerClient:
         if abort_event is None:
             return await self._client.post(url, json=json, timeout=timeout)
 
-        post_task = asyncio.create_task(self._client.post(url, json=json, timeout=timeout))
-        abort_task = asyncio.create_task(abort_event.wait())
+        post_task: asyncio.Task[httpx.Response] = asyncio.create_task(
+            self._client.post(url, json=json, timeout=timeout)
+        )
+        abort_task: asyncio.Task[bool] = asyncio.create_task(abort_event.wait())
         try:
             done, _ = await asyncio.wait(
                 {post_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
             )
             if abort_task in done:
-                post_task.cancel()
+                if not post_task.done():
+                    post_task.cancel()
+                late_resp: httpx.Response | None = None
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await post_task
+                    late_resp = await post_task
+                if late_resp is not None:
+                    with contextlib.suppress(Exception):
+                        await late_resp.aclose()
                 return None
-            return post_task.result()
+            resp = post_task.result()
+            if abort_event.is_set():
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
+                return None
+            return resp
         except BaseException:
             if not post_task.done():
                 post_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await post_task
+            late_resp_exc: httpx.Response | None = None
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                late_resp_exc = await post_task
+            if late_resp_exc is not None:
+                with contextlib.suppress(Exception):
+                    await late_resp_exc.aclose()
             raise
         finally:
-            abort_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            if not abort_task.done():
+                abort_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await abort_task
+
+    @contextlib.asynccontextmanager
+    async def _open_stream_abortable(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any],
+        timeout_sec: float | None = None,
+        abort_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[httpx.Response | None]:
+        """
+        Open a streaming HTTP response while racing header wait against `abort_event`.
+        Cancels pending sends and closes any late-arriving responses cleanly on abort or cancellation.
+        """
+        if abort_event is not None and abort_event.is_set():
+            yield None
+            return
+
+        timeout = httpx.USE_CLIENT_DEFAULT if timeout_sec is None else timeout_sec
+        if abort_event is None:
+            async with self._client.stream(method, url, json=json, timeout=timeout) as resp:
+                yield resp
+            return
+
+        request = self._client.build_request(method, url, json=json, timeout=timeout)
+        send_task: asyncio.Task[httpx.Response] = asyncio.create_task(
+            self._client.send(request, stream=True)
+        )
+        abort_task: asyncio.Task[bool] = asyncio.create_task(abort_event.wait())
+        resp: httpx.Response | None = None
+        try:
+            try:
+                done, _ = await asyncio.wait(
+                    {send_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if abort_task in done:
+                    if not send_task.done():
+                        send_task.cancel()
+                    late_resp: httpx.Response | None = None
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        late_resp = await send_task
+                    if late_resp is not None:
+                        with contextlib.suppress(Exception):
+                            await late_resp.aclose()
+                    resp = None
+                else:
+                    resp = send_task.result()
+                    if abort_event.is_set():
+                        with contextlib.suppress(Exception):
+                            await resp.aclose()
+                        resp = None
+            except BaseException:
+                if not send_task.done():
+                    send_task.cancel()
+                late_resp_exc: httpx.Response | None = None
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    late_resp_exc = await send_task
+                if late_resp_exc is not None and late_resp_exc is not resp:
+                    with contextlib.suppress(Exception):
+                        await late_resp_exc.aclose()
+                raise
+            finally:
+                if not abort_task.done():
+                    abort_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await abort_task
+
+            yield resp
+        finally:
+            if resp is not None:
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
 
     async def apply_template(
         self,
@@ -399,13 +595,15 @@ class LlamaServerClient:
         if grammar is not None:
             payload["grammar"] = grammar
 
-        timeout = httpx.USE_CLIENT_DEFAULT if timeout_sec is None else timeout_sec
-        async with self._client.stream(
+        async with self._open_stream_abortable(
             "POST",
             "/completion",
             json=payload,
-            timeout=timeout,
+            timeout_sec=timeout_sec,
+            abort_event=abort_event,
         ) as resp:
+            if resp is None:
+                return
             resp.raise_for_status()
             async for raw_line in _iter_lines_abortable(resp, abort_event):
                 if abort_event is not None and abort_event.is_set():
@@ -589,13 +787,15 @@ class LlamaServerClient:
             cache_prompt=cache_prompt,
             extra_params=extra_params,
         )
-        timeout = httpx.USE_CLIENT_DEFAULT if timeout_sec is None else timeout_sec
-        async with self._client.stream(
+        async with self._open_stream_abortable(
             "POST",
             "/v1/chat/completions",
             json=payload,
-            timeout=timeout,
+            timeout_sec=timeout_sec,
+            abort_event=abort_event,
         ) as resp:
+            if resp is None:
+                return
             resp.raise_for_status()
             first_seen = False
             async for raw_line in _iter_lines_abortable(resp, abort_event):
@@ -774,7 +974,7 @@ class LlamaServerClient:
                 if delta.content:
                     break
 
-        # Check abort_event BEFORE launching Pass 2 (/apply-template + /completion — Review M7)
+        # Check abort_event immediately after Pass 1 / before /apply-template (M6 / P10)
         if abort_event is not None and abort_event.is_set():
             return CompletionResult(
                 content="",
@@ -786,12 +986,27 @@ class LlamaServerClient:
                     ttft_ms=ttft_ms,
                     raw_timings=last_timings,
                 ),
+                thinking_capped=capped,
                 aborted=True,
             )
 
         # Pass 2 (Unified for BOTH capped and uncapped turns):
         # Pre-fill reasoning strictly as assistant `<think>...</think>\n\n` (Qwen3 template closing)
         partial_thought = _sanitize_thinking_prefill("".join(reasoning_parts))
+        if abort_event is not None and abort_event.is_set():
+            return CompletionResult(
+                content="",
+                reasoning_content=partial_thought or None,
+                finish_reason="aborted",
+                id_slot=id_slot,
+                timings=LlamaTimings.from_raw(
+                    wall_ms=(time.perf_counter() - t0) * 1000.0,
+                    ttft_ms=ttft_ms,
+                    raw_timings=last_timings,
+                ),
+                thinking_capped=capped,
+                aborted=True,
+            )
         rendered_prompt = await self.apply_template(
             messages,
             add_generation_prompt=True,
@@ -799,7 +1014,7 @@ class LlamaServerClient:
             timeout_sec=timeout_sec,
             abort_event=abort_event,
         )
-        # Re-check abort_event AFTER /apply-template before launching Pass 2 /completion (M7)
+        # Re-check abort_event AFTER /apply-template and BEFORE launching Pass 2 /completion (M6 / P10)
         if abort_event is not None and abort_event.is_set():
             return CompletionResult(
                 content="",

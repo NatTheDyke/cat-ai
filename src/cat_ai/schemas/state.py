@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, Field
 
-from cat_ai.schemas.common import CapturePolicy, FrozenModel
+from cat_ai.schemas.common import CapturePolicy, FrozenModel, InformationLabel
 
 
 class ObservedEntityState(FrozenModel):
@@ -30,6 +30,7 @@ class SituationalState(FrozenModel):
         "partial_unknown"
     )
     known_audience_ids: tuple[str, ...] = ()
+    audience_revision: int = Field(default=1, ge=1)
     recent_speaker_ids: tuple[str, ...] = ()
     floor_holder_person_id: str | None = None
     last_ai_utterance_at: AwareDatetime | None = None
@@ -53,6 +54,8 @@ class WatchItem(FrozenModel):
     cooldown_sec: int = Field(default=300, ge=0)
     fired_at: AwareDatetime | None = None
     expires_at: AwareDatetime | None = None
+    created_at: AwareDatetime | None = None
+    label: InformationLabel | None = None
 
 
 class AttentionAgenda(FrozenModel):

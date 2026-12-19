@@ -1,6 +1,6 @@
 """
-Deterministic 3-Question Security Policy Engine, Taint Model & Audience Visibility
-(ARCHITECTURE.md v2.2 §6).
+Deterministic 3-Question Security Policy Engine, Verified Stream Admission,
+Taint Model & Audience Visibility (ARCHITECTURE.md v2.3 §6).
 
 Security decisions, canonical arguments, and `target_resource` identifiers are computed
 strictly in Python code — never trusted from LLM-generated fields.
@@ -11,13 +11,23 @@ from __future__ import annotations
 import fnmatch
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID
 
 from cat_ai.config import ResourceAclRule, SecurityConfig
-from cat_ai.schemas.common import PermissionTier, PolicyDecision, ToolRiskTier
+from cat_ai.schemas.common import (
+    CapturePolicy,
+    PermissionTier,
+    PolicyDecision,
+    ToolRiskTier,
+    utc_now,
+)
 from cat_ai.schemas.executive import DirectToolCallSpec, GoalRecord, PreApprovedAction
 from cat_ai.schemas.state import SituationalState
-from cat_ai.state.world_state import WindowTurn
+
+if TYPE_CHECKING:
+    from cat_ai.state.world_state import WindowTurn
 
 _TIER_RANK: dict[PermissionTier, int] = {
     PermissionTier.UNTRUSTED: 0,
@@ -131,6 +141,144 @@ class PolicyEvaluation:
     required_approver_ids: tuple[str, ...] = ()
     confirmation_ttl_sec: int = 120
     matched_preapproved: bool = False
+    matched_grant_id: UUID | None = None
+
+
+def is_sender_admitted_to_stream(
+    situation: SituationalState,
+    *,
+    speaker_person_id: str | None,
+    identity_confidence: float,
+    min_confidence: float = 0.80,
+) -> bool:
+    """
+    Verified sender admission predicate evaluated before Stage 0 shortcuts or context assembly
+    (ARCHITECTURE.md v2.3 §6.4):
+    - On `private_dm` or `complete_member_list`: True iff `speaker_person_id` is non-empty,
+      `identity_confidence >= min_confidence`, and `speaker_person_id in situation.known_audience_ids`.
+    - On `partial_unknown`: True (ambient rooms admit speakers into room sensing while
+      visibility and control checks separately gate access).
+    """
+    if situation.audience_mode == "partial_unknown":
+        return True
+    if situation.audience_mode in ("private_dm", "complete_member_list"):
+        return (
+            bool(speaker_person_id)
+            and identity_confidence >= min_confidence
+            and speaker_person_id in situation.known_audience_ids
+        )
+    return False
+
+
+def can_issue_stream_control(
+    situation: SituationalState,
+    *,
+    speaker_person_id: str | None,
+    speaker_permission: PermissionTier,
+    identity_confidence: float,
+    control_kind: Literal["speech_stop", "goal_cancel", "confirm"],
+) -> bool:
+    """
+    Control authority predicate (HIGH-5, ARCHITECTURE.md v2.3 §6.4 & §8.1):
+    - On `private_dm` or `complete_member_list`: MUST pass `is_sender_admitted_to_stream`
+      and not be `UNTRUSTED` (blocking remote non-member/unverified `speech_stop`,
+      `goal_cancel`, and `confirm`). `confirm` additionally requires OWNER or HOUSEHOLD tier.
+    - On `partial_unknown`:
+      - `speech_stop`: allows local room barge-in (addressed-to-AI check still enforced in pre_gate).
+      - `goal_cancel`: requires verified `speaker_person_id`, non-UNTRUSTED tier, and confidence >= 0.75.
+      - `confirm`: requires verified `speaker_person_id`, OWNER or HOUSEHOLD tier, and confidence >= 0.75.
+    """
+    if situation.audience_mode in ("private_dm", "complete_member_list"):
+        if not is_sender_admitted_to_stream(
+            situation,
+            speaker_person_id=speaker_person_id,
+            identity_confidence=identity_confidence,
+        ):
+            return False
+        if speaker_permission == PermissionTier.UNTRUSTED:
+            return False
+        if control_kind in ("speech_stop", "goal_cancel"):
+            return True
+        if control_kind == "confirm":
+            return speaker_permission in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+        return False
+
+    if situation.audience_mode == "partial_unknown":
+        if control_kind == "speech_stop":
+            return True
+        if control_kind == "goal_cancel":
+            return (
+                bool(speaker_person_id)
+                and speaker_permission != PermissionTier.UNTRUSTED
+                and identity_confidence >= 0.75
+            )
+        if control_kind == "confirm":
+            return (
+                bool(speaker_person_id)
+                and speaker_permission in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+                and identity_confidence >= 0.75
+            )
+        return False
+
+    return False
+
+
+def visibility_scope_for_capture(
+    *,
+    situation: SituationalState,
+    speaker_person_id: str | None,
+    speaker_permission: PermissionTier,
+    identity_confidence: float,
+    effective_capture: CapturePolicy,
+) -> str:
+    """
+    Compute capture visibility scope enforcing confidence & membership floors (M7, §6.4):
+    - Never assign `private:<person_id>` unless `speaker_person_id` is non-empty,
+      `speaker_permission != UNTRUSTED`, and `identity_confidence >= 0.80` (and admitted on closed streams).
+    - Never assign `"household"` unless `speaker_person_id` is non-empty,
+      `identity_confidence >= 0.80`, `speaker_permission in (OWNER, HOUSEHOLD)`, and the
+      room/stream allows it.
+    - On closed streams (`private_dm`, `complete_member_list`), unverified/non-member speakers
+      fall back strictly to `"public"`.
+    """
+    is_verified = (
+        bool(speaker_person_id)
+        and speaker_permission != PermissionTier.UNTRUSTED
+        and identity_confidence >= 0.80
+    )
+    is_trusted_verified = is_verified and speaker_permission in (
+        PermissionTier.OWNER,
+        PermissionTier.HOUSEHOLD,
+    )
+
+    if situation.audience_mode == "private_dm":
+        if is_verified and speaker_person_id in situation.known_audience_ids:
+            return f"private:{speaker_person_id}"
+        return "public"
+
+    if situation.audience_mode == "complete_member_list":
+        if not (is_verified and speaker_person_id in situation.known_audience_ids):
+            return "public"
+        if (
+            effective_capture == CapturePolicy.PRIVATE_ONLY
+            or situation.capture_policy == CapturePolicy.PRIVATE_ONLY
+        ):
+            return f"private:{speaker_person_id}"
+        return f"stream:{situation.stream_id}"
+
+    if situation.audience_mode == "partial_unknown":
+        if (
+            effective_capture == CapturePolicy.PRIVATE_ONLY
+            or situation.capture_policy == CapturePolicy.PRIVATE_ONLY
+        ):
+            if is_verified:
+                return f"private:{speaker_person_id}"
+            return f"stream:{situation.stream_id}"
+        if is_trusted_verified:
+            return "household"
+        return f"stream:{situation.stream_id}"
+
+    return "public"
 
 
 def allowed_visibility_scopes(
@@ -141,14 +289,12 @@ def allowed_visibility_scopes(
     speaker_verified_member: bool = True,
 ) -> tuple[str, ...]:
     """
-    Compute permitted memory visibility scopes strictly from audience_mode (§6.3, CRITICAL-2, Pass 3 C1).
+    Compute permitted memory visibility scopes strictly from audience_mode (§6.4, CRITICAL-2):
     - `private:<person_id>` is ONLY permitted in single-peer `private_dm` or 1-member
       `complete_member_list` when `speaker_verified_member=True`, NEVER in `partial_unknown`
       rooms, multi-member channels, or for unverified/non-member speakers.
-    - In `private_dm`, when `speaker_verified_member=False`, withhold BOTH `private:*`,
-      `"household"`, AND `stream:<id>`, returning ONLY `("public",)`.
-    - In `complete_member_list`, when `speaker_verified_member=False`, withhold BOTH `private:*`
-      AND `"household"`, returning ONLY `(f"stream:{situation.stream_id}", "public")`.
+    - In BOTH `private_dm` and `complete_member_list`, when `speaker_verified_member=False`,
+      withhold `private:*`, `"household"`, AND `stream:<id>`, returning ONLY `("public",)`.
     - In `private_dm` and `complete_member_list` with `speaker_verified_member=True`, `"household"`
       is ONLY included when `known_audience_ids` is non-empty AND `all_members_trusted=True`
       (every peer/member holds OWNER or HOUSEHOLD tier — never leaked to guest DMs or 1-member
@@ -170,7 +316,7 @@ def allowed_visibility_scopes(
         return tuple(scopes)
     if situation.audience_mode == "complete_member_list":
         if not speaker_verified_member:
-            return tuple(base)
+            return ("public",)
         scopes = []
         if len(situation.known_audience_ids) == 1 and situation.known_audience_ids[0]:
             scopes.append(f"private:{situation.known_audience_ids[0]}")
@@ -230,11 +376,22 @@ def matches_preapproved(
     derived_resource: str | None = None,
     speaker_person_id: str | None = None,
     require_same_authorizer: bool = True,
+    goal_version: int | None = None,
+    now: datetime | None = None,
 ) -> bool:
     """
     Exact match on toolset, tool_name, derived target_resource, canonicalized arguments
-    (rejecting bool==int quirks), AND authorizer ownership (Review HIGH-2).
+    (rejecting bool==int quirks), authorizer ownership, AND bounded grant lifecycle
+    (`revoked_at`, `remaining_uses > 0`, `expires_at`, `goal_version` — v2.3 §6.2).
     """
+    if grant.revoked_at is not None:
+        return False
+    if grant.remaining_uses <= 0:
+        return False
+    if grant.expires_at is not None and (now or utc_now()) >= grant.expires_at:
+        return False
+    if goal_version is not None and grant.goal_version != goal_version:
+        return False
     if require_same_authorizer and (
         speaker_person_id is None or grant.authorized_by_person_id != speaker_person_id
     ):
@@ -387,6 +544,7 @@ class SecurityPolicyEngine:
         owners: tuple[str, ...],
         reminder_owner_lookup: Callable[[str], str | None] | None = None,
         is_internal_goal_resume: bool = False,
+        now: datetime | None = None,
     ) -> PolicyEvaluation:
         risk = self.risk_tier_for(call.tool_name)
         min_tier = _RISK_MIN_TIER[risk]
@@ -477,6 +635,8 @@ class SecurityPolicyEngine:
                     derived_resource=derived_res,
                     speaker_person_id=effective_auth,
                     require_same_authorizer=True,
+                    goal_version=goal.goal_version,
+                    now=now,
                 ):
                     return PolicyEvaluation(
                         decision=PolicyDecision.ALLOW,
@@ -484,6 +644,7 @@ class SecurityPolicyEngine:
                         derived_resource=derived_res,
                         reason="matched_untainted_preapproved_action",
                         matched_preapproved=True,
+                        matched_grant_id=grant.grant_id,
                     )
 
         # Otherwise force fresh action-bound confirmation from an authorized approver

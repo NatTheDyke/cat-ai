@@ -1,12 +1,18 @@
 """
-Stage 0 Deterministic Code Pre-Gate (ARCHITECTURE.md v2.2 §8.1).
+Stage 0 Deterministic Code Pre-Gate (ARCHITECTURE.md v2.3 §6.4, §8.1).
 
 Sub-millisecond routing with strict multi-party safety invariants:
-- Speech-stop, goal-cancel, and confirmation shortcuts ONLY fire when the utterance is
-  addressed to the AI (@mention, reply-to-AI, private_dm, or active speaker latch) AND
-  a matching active output / goal / PendingConfirmation exists in that exact stream_id.
+- Verified stream admission (`sender_admitted`) and per-control authorization run BEFORE
+  any shortcut or latch evaluation (HIGH-5, P1).
+- Speech-stop, goal-cancel, and confirmation shortcuts ONLY fire when the sender is
+  admitted and authorized, the utterance is addressed to the AI (@mention, reply-to-AI,
+  admitted private_dm, or active speaker latch) AND a matching active output / goal /
+  uniquely targeted PendingConfirmation exists in that exact stream_id.
+- Active latch uses a monotonic local clock in live mode (M10 / P12) and bounded
+  clock-skew tolerance (`-max_clock_skew_sec <= delta <= latch_window_sec`) in replay mode.
 - Confirmations match ONLY a narrow exact-phrase allowlist from a required_approver_id
-  within the confirmation TTL; longer/ambiguous utterances fall through.
+  within the confirmation TTL; ambiguous simultaneous confirmations fall through for
+  explicit disambiguation unless uniquely bound by `reply_to_message_id` (P7).
 """
 
 from __future__ import annotations
@@ -91,22 +97,55 @@ def evaluate_pre_gate(
     identity_confidence: float = 1.0,
     confirm_confidence_for_tool: Callable[[str], float] | None = None,
     min_cancel_confidence: float = 0.80,
+    sender_admitted: bool = True,
+    control_authorized: bool = True,
+    speech_stop_authorized: bool | None = None,
+    cancel_authorized: bool | None = None,
+    confirm_authorized: bool | None = None,
+    last_ai_utterance_mono: float | None = None,
+    now_mono: float | None = None,
+    max_clock_skew_sec: float = 2.0,
+    pending_confirmations_count: int = 0,
 ) -> PreGateOutcome:
     """Evaluate Stage 0 deterministic rules without invoking any LLM."""
+    # HIGH-5 / P1: Unadmitted senders NEVER trigger shortcuts, latch, or direct stream access.
+    if not sender_admitted:
+        return PreGateOutcome(
+            route="stage1_micro_gate",
+            addressed_to_ai=False,
+            reason="sender_not_admitted",
+        )
+
+    can_speech_stop = (
+        control_authorized if speech_stop_authorized is None else speech_stop_authorized
+    )
+    can_cancel = control_authorized if cancel_authorized is None else cancel_authorized
+    can_confirm = control_authorized if confirm_authorized is None else confirm_authorized
+
     ts = now or percept.timestamp
     norm = _normalize_text(percept.content)
     stripped, leading_mention = _strip_leading_mention(norm, config.assistant_names)
     text_mention = leading_mention or _mentions_assistant(percept.content, config.assistant_names)
 
-    # Active latch: AI spoke in this stream within latch_window_sec and this speaker was in thread
+    # Active latch (M10 / P12):
+    # - Live mode (monotonic timestamps available): immune to wall-clock NTP jumps.
+    # - Replay / event-time mode: allow bounded negative clock skew [-max_clock_skew_sec, latch_window_sec].
     in_latch = False
-    if situation.last_ai_utterance_at is not None:
-        elapsed = (ts - situation.last_ai_utterance_at).total_seconds()
-        if 0.0 <= elapsed <= config.stage0_shortcuts.latch_window_sec and (
-            speaker_person_id is not None
-            and situation.floor_holder_person_id in ("self", speaker_person_id)
-        ):
-            in_latch = True
+    floor_eligible = (
+        speaker_person_id is not None
+        and situation.floor_holder_person_id in ("self", speaker_person_id)
+    )
+    if floor_eligible:
+        latch_window = config.stage0_shortcuts.latch_window_sec
+        if last_ai_utterance_mono is not None and now_mono is not None:
+            delta_mono = now_mono - last_ai_utterance_mono
+            if 0.0 <= delta_mono <= latch_window:
+                in_latch = True
+        elif situation.last_ai_utterance_at is not None:
+            delta_event = (ts - situation.last_ai_utterance_at).total_seconds()
+            skew = max(float(max_clock_skew_sec), 0.0)
+            if -skew <= delta_event <= latch_window:
+                in_latch = True
 
     hard_addressed = (
         percept.signals.direct_mention
@@ -117,20 +156,25 @@ def evaluate_pre_gate(
     )
     addressed_to_ai = hard_addressed or in_latch
 
+    ambiguous_confirmation = False
+
     # Multi-party safety invariant: shortcuts NEVER trigger unless addressed to AI.
     if addressed_to_ai:
         # 1. Exact-phrase confirmation check against unexpired PendingConfirmations in THIS stream
         # Review CRITICAL-1: enforce tool risk-tier identity_confidence floor so display-name spoofs
         # NEVER bypass confirmation checks!
-        if pending_confirmations_in_stream and speaker_person_id is not None:
+        if can_confirm and pending_confirmations_in_stream and speaker_person_id is not None:
             allowlist = frozenset(p.lower() for p in config.stage0_shortcuts.confirmation_allowlist)
             if stripped in allowlist:
-                valid_confs = [
+                unexpired_in_stream = [
                     c
                     for c in pending_confirmations_in_stream
-                    if c.stream_id == percept.stream_id
-                    and c.expires_at >= ts
-                    and speaker_person_id in c.required_approver_ids
+                    if c.stream_id == percept.stream_id and c.expires_at >= ts
+                ]
+                valid_confs = [
+                    c
+                    for c in unexpired_in_stream
+                    if speaker_person_id in c.required_approver_ids
                     and identity_confidence
                     >= (
                         confirm_confidence_for_tool(c.tool_name)
@@ -139,13 +183,38 @@ def evaluate_pre_gate(
                     )
                 ]
                 if valid_confs:
-                    latest_conf = max(valid_confs, key=lambda c: c.created_at)
-                    return PreGateOutcome(
-                        route="confirmation_reply",
-                        addressed_to_ai=True,
-                        reason="exact_confirmation_from_authorized_approver",
-                        matched_confirmation_id=latest_conf.confirmation_id,
+                    reply_id = percept.signals.reply_to_message_id
+                    disambiguated = (
+                        [
+                            c
+                            for c in valid_confs
+                            if reply_id
+                            in (str(c.confirmation_id), str(c.action_id), str(c.goal_id))
+                        ]
+                        if reply_id
+                        else []
                     )
+                    effective_pending_count = max(
+                        pending_confirmations_count,
+                        len(unexpired_in_stream),
+                        len(valid_confs),
+                    )
+                    if len(disambiguated) == 1:
+                        return PreGateOutcome(
+                            route="confirmation_reply",
+                            addressed_to_ai=True,
+                            reason="exact_confirmation_disambiguated_by_reply",
+                            matched_confirmation_id=disambiguated[0].confirmation_id,
+                        )
+                    if effective_pending_count <= 1 and len(valid_confs) == 1:
+                        return PreGateOutcome(
+                            route="confirmation_reply",
+                            addressed_to_ai=True,
+                            reason="exact_confirmation_from_authorized_approver",
+                            matched_confirmation_id=valid_confs[0].confirmation_id,
+                        )
+                    # P7: Ambiguous simultaneous confirmations fall through for explicit disambiguation.
+                    ambiguous_confirmation = True
 
         # 2. Goal-cancel check (requires active goal in THIS stream + verified identity_confidence)
         stream_active_goals = [
@@ -154,7 +223,7 @@ def evaluate_pre_gate(
             if g.stream_id == percept.stream_id
             and g.status in ("active", "awaiting_worker", "awaiting_confirmation")
         ]
-        if stream_active_goals and identity_confidence >= min_cancel_confidence:
+        if can_cancel and stream_active_goals and identity_confidence >= min_cancel_confidence:
             plural_phrases = frozenset(
                 p.lower() for p in config.stage0_shortcuts.plural_cancel_phrases
             )
@@ -191,8 +260,8 @@ def evaluate_pre_gate(
                         target_goal_ids=(latest.goal_id,),
                     )
 
-        # 3. Speech-stop check (halts output playback only; goals remain active)
-        if output_active_in_stream:
+        # 3. Speech-stop check (halts output playback only; goals & due reminders remain active)
+        if can_speech_stop and output_active_in_stream:
             stop_phrases = frozenset(p.lower() for p in config.stage0_shortcuts.speech_stop_phrases)
             if stripped in stop_phrases:
                 return PreGateOutcome(
@@ -206,12 +275,20 @@ def evaluate_pre_gate(
         return PreGateOutcome(
             route="direct_full_parse",
             addressed_to_ai=True,
-            reason="hard_direct_address",
+            reason=(
+                "ambiguous_pending_confirmations"
+                if ambiguous_confirmation
+                else "hard_direct_address"
+            ),
         )
 
     # 5. Ambient / latch turn -> Stage 1 1-token logprob Micro-Gate
     return PreGateOutcome(
         route="stage1_micro_gate",
         addressed_to_ai=in_latch,
-        reason="ambient_latch_check" if in_latch else "ambient_turn",
+        reason=(
+            "ambiguous_pending_confirmations"
+            if ambiguous_confirmation
+            else ("ambient_latch_check" if in_latch else "ambient_turn")
+        ),
     )
