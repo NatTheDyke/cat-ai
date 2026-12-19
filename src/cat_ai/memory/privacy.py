@@ -136,6 +136,25 @@ class PurgeReport:
     ltm_fts_deleted: int = 0
     episode_vecs_deleted: int = 0
     belief_vecs_deleted: int = 0
+    goals_redacted: int = 0
+    goals_reconciled: int = 0
+
+
+@dataclass(frozen=True)
+class _UntrustedStageResult:
+    """Decisions of `_CommitmentRetentionPhase.untrusted_root_stage`."""
+
+    wipe_action_ids: set[str]
+    wipe_conf_ids: set[str]
+    redact_action_ids: set[str]
+    extra_trace_ids: set[str]
+    # H1-P3 (C3): untrusted-derived goals of protected owners.
+    wipe_goal_ids: set[str]
+    redact_goal_ids: set[str]
+    # Non-approved_ltm efference copies attached to those goals by goal_id.
+    wipe_efference_ids: set[str]
+    # Expiring untrusted roots and every descendant reached from them.
+    untrusted_nodes: set[str]
 
 
 class _CommitmentRetentionPhase:
@@ -151,7 +170,9 @@ class _CommitmentRetentionPhase:
       cascade.
     - The untrusted-root stage (`untrusted_root_stage`): actions and confirmations descending
       from an expiring untrusted, tainted or guest root are wiped (unexecuted) or redacted
-      (executed) even on a protected owner's goal.
+      (executed) even on a protected owner's goal. Since C3 (H1-P3) goals descending from such
+      a root are handled there too (`untrusted_goal_stage`): an owner's tier no longer exempts
+      them.
 
     Every query runs on the sweep's own connection, inside its single transaction.
     """
@@ -279,6 +300,82 @@ class _CommitmentRetentionPhase:
                         out.add(str(rid))
         return out
 
+    async def untrusted_goal_stage(
+        self,
+        conn: aiosqlite.Connection,
+        goal_ids: set[str],
+        *,
+        untrusted_nodes: set[str],
+        wipe_action_ids: set[str],
+        wipe_watch_ids: set[str],
+        wipe_reminder_ids: set[str],
+    ) -> tuple[set[str], set[str]]:
+        """
+        H1-P3 (C3): decide the fate of live goals descending from an expiring untrusted root.
+
+        Such goals reach here only when their owner is protected (any other owner's goal was
+        already wiped by the owner-tier filter). The owner's tier no longer exempts them. A goal
+        is kept, as a redacted stub, only while an independent clean commitment still refers to
+        it: an executed, unredacted action, a reminder or a watch item that is live, not being
+        wiped, and not itself derived from the expiring untrusted lineage. Any other such goal
+        is wiped.
+
+        Returns `(wipe_goal_ids, redact_goal_ids)`.
+        """
+        if not goal_ids:
+            return set(), set()
+        live = await self._select_ids(
+            conn,
+            "SELECT goal_id FROM goals WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL",
+            goal_ids,
+        )
+        if not live:
+            return set(), set()
+        kept: set[str] = set()
+        for batch in _chunked(live):
+            ph = ",".join("?" for _ in batch)
+            async with conn.execute(
+                f"""
+                SELECT goal_id, action_id, state
+                FROM action_records
+                WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL AND redacted_reason IS NULL
+                """,
+                batch,
+            ) as cur:
+                for gid, aid, state in await cur.fetchall():
+                    aid_s = str(aid)
+                    if (
+                        str(state) not in _UNEXECUTED_ACTION_STATES
+                        and aid_s not in wipe_action_ids
+                        and aid_s not in untrusted_nodes
+                    ):
+                        kept.add(str(gid))
+            async with conn.execute(
+                f"""
+                SELECT goal_id, reminder_id
+                FROM reminders
+                WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                batch,
+            ) as cur:
+                for gid, rid in await cur.fetchall():
+                    rid_s = str(rid)
+                    if rid_s not in wipe_reminder_ids and rid_s not in untrusted_nodes:
+                        kept.add(str(gid))
+            async with conn.execute(
+                f"""
+                SELECT source_goal_id, watch_id
+                FROM watch_items
+                WHERE source_goal_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                batch,
+            ) as cur:
+                for gid, wid in await cur.fetchall():
+                    wid_s = str(wid)
+                    if wid_s not in wipe_watch_ids and wid_s not in untrusted_nodes:
+                        kept.add(str(gid))
+        return live - kept, live & kept
+
     async def untrusted_root_stage(
         self,
         conn: aiosqlite.Connection,
@@ -296,13 +393,19 @@ class _CommitmentRetentionPhase:
         direct_expired_anchor_confs: set[str],
         wipe_action_ids: set[str],
         wipe_conf_ids: set[str],
-    ) -> tuple[set[str], set[str], set[str], set[str]]:
+        wipe_goal_ids: set[str],
+        wipe_watch_ids: set[str],
+        wipe_reminder_ids: set[str],
+    ) -> _UntrustedStageResult:
         """
         M2-P2 (C10.3): untrusted / guest / expired-anchor action and confirmation sweep, plus
-        unconditional cleanup of expired pending confirmations.
+        unconditional cleanup of expired pending confirmations. H1-P3 (C3): the same lineage
+        decides untrusted-derived goals (`untrusted_goal_stage`). Every goal wiped or redacted
+        here also loses its pending confirmations, its unexecuted actions and its non-LTM
+        efference copies: the context they were proposed or said in has expired, so they no
+        longer evidence authority.
 
-        Returns `(wipe_action_ids, wipe_conf_ids, redact_action_ids, extra_trace_ids)`, the
-        first two being supersets of the sets passed in.
+        The returned action and confirmation wipe sets are supersets of those passed in.
         """
         wipe_action_ids = set(wipe_action_ids)
         wipe_conf_ids = set(wipe_conf_ids)
@@ -354,12 +457,57 @@ class _CommitmentRetentionPhase:
 
         untrusted_cand_actions: set[str] = set()
         untrusted_cand_confs: set[str] = set()
+        untrusted_cand_goals: set[str] = set()
         extra_trace_ids: set[str] = set()
+        untrusted_nodes: set[str] = set(untrusted_expiring_roots)
         if untrusted_expiring_roots:
             untrusted_desc = await self._collect_descendants(list(untrusted_expiring_roots))
             untrusted_cand_actions = set(untrusted_desc.get("action_record", set()))
             untrusted_cand_confs = set(untrusted_desc.get("pending_confirmation", set()))
+            untrusted_cand_goals = set(untrusted_desc.get("goal", set()))
             extra_trace_ids = set(untrusted_desc.get("cognitive_trace", set()))
+            for ids in untrusted_desc.values():
+                untrusted_nodes |= ids
+
+        # H1-P3 (C3): untrusted-derived goals that survived the owner-tier filter.
+        new_wipe_goals, redact_goal_ids = await self.untrusted_goal_stage(
+            conn,
+            untrusted_cand_goals - wipe_goal_ids,
+            untrusted_nodes=untrusted_nodes,
+            wipe_action_ids=wipe_action_ids,
+            wipe_watch_ids=wipe_watch_ids,
+            wipe_reminder_ids=wipe_reminder_ids,
+        )
+        affected_goals = new_wipe_goals | redact_goal_ids
+        goal_conf_cands: set[str] = set()
+        wipe_efference_ids: set[str] = set()
+        if affected_goals:
+            for batch in _chunked(affected_goals):
+                ph = ",".join("?" for _ in batch)
+                async with conn.execute(
+                    f"""
+                    SELECT action_id, state
+                    FROM action_records
+                    WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
+                    """,
+                    batch,
+                ) as cur:
+                    for aid, state in await cur.fetchall():
+                        if str(state) in _UNEXECUTED_ACTION_STATES:
+                            wipe_action_ids.add(str(aid))
+            goal_conf_cands = await self._select_ids(
+                conn,
+                "SELECT confirmation_id FROM pending_confirmations WHERE goal_id IN ({ph})",
+                affected_goals,
+            )
+            wipe_efference_ids = await self._select_ids(
+                conn,
+                "SELECT event_id FROM short_term_events "
+                "WHERE goal_id IN ({ph}) AND is_efference_copy = 1 "
+                "AND tombstoned_at IS NULL "
+                "AND COALESCE(retention_class, 'derived') != 'approved_ltm'",
+                affected_goals,
+            )
 
         redact_action_ids: set[str] = set()
         eval_action_ids = (
@@ -397,7 +545,10 @@ class _CommitmentRetentionPhase:
                 wipe_action_ids,
             )
         unconditional_conf_cands = (
-            direct_expired_confs | untrusted_cand_confs | direct_expired_anchor_confs
+            direct_expired_confs
+            | untrusted_cand_confs
+            | direct_expired_anchor_confs
+            | goal_conf_cands
         ) - wipe_conf_ids
         if unconditional_conf_cands:
             wipe_conf_ids |= await self._select_ids(
@@ -408,7 +559,16 @@ class _CommitmentRetentionPhase:
         remaining_conf_cands = cand_conf_ids - wipe_conf_ids
         if remaining_conf_cands:
             wipe_conf_ids |= await self.unprotected_confirmations(conn, remaining_conf_cands)
-        return wipe_action_ids, wipe_conf_ids, redact_action_ids, extra_trace_ids
+        return _UntrustedStageResult(
+            wipe_action_ids=wipe_action_ids,
+            wipe_conf_ids=wipe_conf_ids,
+            redact_action_ids=redact_action_ids,
+            extra_trace_ids=extra_trace_ids,
+            wipe_goal_ids=new_wipe_goals,
+            redact_goal_ids=redact_goal_ids,
+            wipe_efference_ids=wipe_efference_ids,
+            untrusted_nodes=untrusted_nodes,
+        )
 
 
 class PrivacyManager:
@@ -421,6 +581,7 @@ class PrivacyManager:
         security_cfg: SecurityConfig | None = None,
         on_ram_evict: Callable[[set[str]], None] | None = None,
         on_retention_ram_evict: Callable[[set[str]], None] | None = None,
+        on_retention_goals_changed: Callable[[set[str]], Awaitable[None]] | None = None,
     ) -> None:
         self._store = store
         self._security_cfg = security_cfg
@@ -441,6 +602,7 @@ class PrivacyManager:
         )
         self._on_ram_evict = on_ram_evict
         self._on_retention_ram_evict = on_retention_ram_evict
+        self._on_retention_goals_changed = on_retention_goals_changed
         self._purge_fence: set[str] = set()
         self._retention_anchor_fence_suppress: set[str] = set()
         self._store.set_purge_fence_checker(self.any_parent_fenced)
@@ -1371,6 +1533,113 @@ class PrivacyManager:
                     queue.append(pid_s)
         return sources
 
+    async def _redact_untrusted_goals_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        goal_ids: set[str],
+        *,
+        untrusted_nodes: set[str],
+        wiped_ids: set[str],
+        now_iso: str,
+    ) -> int:
+        """
+        H1-P3 (C3): redact live goals derived from expiring untrusted material that an
+        independent clean commitment still refers to. The summary, preapproved actions and
+        frozen grants are removed and the lineage edges from the untrusted material severed.
+        The label keeps its taint and expiry, minus source ids wiped by this sweep. The version
+        is bumped, so a writer holding the old copy cannot CAS the summary back and grants
+        bound to the old version stay unusable; an `awaiting_worker` goal returns to `active`
+        (R-WK1), since its worker's completion can no longer match the version.
+        """
+        redacted = 0
+        for gid in sorted(goal_ids):
+            async with conn.execute(
+                "SELECT label_json FROM goals WHERE goal_id = ? AND tombstoned_at IS NULL",
+                (gid,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                continue
+            label_json = row[0]
+            if label_json is not None:
+                try:
+                    label_data = json.loads(label_json)
+                except (json.JSONDecodeError, TypeError):
+                    label_data = None
+                if isinstance(label_data, dict) and isinstance(label_data.get("source_ids"), list):
+                    label_data["source_ids"] = [
+                        sid for sid in label_data["source_ids"] if str(sid) not in wiped_ids
+                    ]
+                    label_json = json.dumps(label_data, default=str)
+            async with conn.execute(
+                """
+                UPDATE goals
+                SET summary = '', preapproved_actions_json = '[]', label_json = ?,
+                    goal_version = goal_version + 1,
+                    status = CASE WHEN status = 'awaiting_worker' THEN 'active' ELSE status END,
+                    updated_at = ?
+                WHERE goal_id = ? AND tombstoned_at IS NULL
+                """,
+                (label_json, now_iso, gid),
+            ) as cur:
+                redacted += max(cur.rowcount, 0)
+        await self._wipe(
+            conn, "DELETE FROM preapproved_grants WHERE goal_id IN ({ph})", goal_ids, []
+        )
+        if untrusted_nodes:
+            half_chunk = _SQL_CHUNK_SIZE // 2
+            for p_batch in _chunked(untrusted_nodes, size=half_chunk):
+                ph_p = ",".join("?" for _ in p_batch)
+                for c_batch in _chunked(goal_ids, size=half_chunk):
+                    ph_c = ",".join("?" for _ in c_batch)
+                    await conn.execute(
+                        f"""
+                        DELETE FROM derivation_edges
+                        WHERE parent_id IN ({ph_p})
+                          AND child_id IN ({ph_c})
+                          AND child_kind = 'goal'
+                        """,
+                        [*p_batch, *c_batch],
+                    )
+        return redacted
+
+    async def _cancel_orphaned_confirmation_goals_in_tx(
+        self, conn: aiosqlite.Connection, goal_ids: set[str], *, now_iso: str
+    ) -> set[str]:
+        """
+        H1-P3 (C3): a live `awaiting_confirmation` goal whose pending confirmations this sweep
+        deleted, leaving none, is cancelled with a version bump. This matches the runtime
+        confirmation-expiry rule (`GoalManager.sweep_expired_confirmations`): the authority the
+        goal was waiting on is no longer evidenced, and nothing is reopened automatically.
+        """
+        waiting = await self._select_ids(
+            conn,
+            "SELECT goal_id FROM goals WHERE goal_id IN ({ph}) "
+            "AND status = 'awaiting_confirmation' AND tombstoned_at IS NULL",
+            goal_ids,
+        )
+        if not waiting:
+            return set()
+        orphaned = waiting - await self._select_ids(
+            conn,
+            "SELECT goal_id FROM pending_confirmations WHERE goal_id IN ({ph})",
+            waiting,
+        )
+        if orphaned:
+            await self._wipe(
+                conn,
+                """
+                UPDATE goals
+                SET status = 'cancelled', goal_version = goal_version + 1, updated_at = ?
+                WHERE goal_id IN ({ph})
+                  AND status = 'awaiting_confirmation'
+                  AND tombstoned_at IS NULL
+                """,
+                orphaned,
+                [now_iso],
+            )
+        return orphaned
+
     async def sweep_expired_retention(self, *, now: datetime | None = None) -> PurgeReport:
         """
         Run a retention-scoped TTL expiry sweep implementing Locked Decision 1 (HIGH-3, P5):
@@ -1378,7 +1647,10 @@ class PrivacyManager:
           directly referencing `cognitive_traces`, and `raw`/`derived` efference copies
           inheriting `min(E(x))` across contributing sources (including 7d guest efference).
         - Protects `goals`, `reminders`, `action_records`, and `watch_items` owned by
-          `OWNER` or `HOUSEHOLD` users from automatic raw STM expiry.
+          `OWNER` or `HOUSEHOLD` users from automatic raw STM expiry, except that goals
+          descending from expiring untrusted material are wiped or redacted regardless of the
+          owner (H1-P3, C3), and `awaiting_confirmation` goals left without confirmations
+          are cancelled.
         - Protects `belief_assertions` and `ltm_episodes` with `retention_class == 'approved_ltm'`
           ONLY while within their authorized LTM deadline (anchored to original source event time,
           never reset by consolidation/recall, and strictly capped for GUEST/UNTRUSTED even if
@@ -1406,6 +1678,9 @@ class PrivacyManager:
         beliefs_purged = 0
         episodes_purged = 0
         traces_purged = 0
+        goals_redacted = 0
+        goals_reconciled = 0
+        changed_goal_ids: set[str] = set()
         anchors_removed = 0
         edges_deleted = 0
         ltm_fts_deleted = 0
@@ -2226,12 +2501,8 @@ class PrivacyManager:
 
                     # M2-P2 (C10.3): Untrusted/guest/expired-anchor action & confirmation sweep,
                     # plus unconditional cleanup of expired pending_confirmations (expires_at <= now).
-                    (
-                        wipe_action_ids,
-                        wipe_conf_ids,
-                        redact_action_ids,
-                        untrusted_trace_ids,
-                    ) = await commitment_phase.untrusted_root_stage(
+                    # H1-P3 (C3): untrusted-derived goals are wiped or redacted in the same stage.
+                    untrusted_stage = await commitment_phase.untrusted_root_stage(
                         conn,
                         expired_stm_rows=expired_stm_rows,
                         expired_set=expired_set,
@@ -2246,8 +2517,18 @@ class PrivacyManager:
                         direct_expired_anchor_confs=direct_expired_anchor_confs,
                         wipe_action_ids=wipe_action_ids,
                         wipe_conf_ids=wipe_conf_ids,
+                        wipe_goal_ids=wipe_goal_ids,
+                        wipe_watch_ids=wipe_watch_ids,
+                        wipe_reminder_ids=wipe_reminder_ids,
                     )
-                    cand_trace_ids |= untrusted_trace_ids
+                    wipe_action_ids = untrusted_stage.wipe_action_ids
+                    wipe_conf_ids = untrusted_stage.wipe_conf_ids
+                    redact_action_ids = untrusted_stage.redact_action_ids
+                    cand_trace_ids |= untrusted_stage.extra_trace_ids
+                    wipe_goal_ids |= untrusted_stage.wipe_goal_ids
+                    redact_goal_ids = untrusted_stage.redact_goal_ids
+                    untrusted_nodes = untrusted_stage.untrusted_nodes
+                    wipe_stm_ids |= untrusted_stage.wipe_efference_ids
 
                     # Prune any anchors/edges that pointed to LTM/commitment children later wiped
                     # by the LTM expiry cascade, and refresh wipe_nodes for trace evaluation.
@@ -2343,10 +2624,19 @@ class PrivacyManager:
                                 ) as cur:
                                     for pid, cid in await cur.fetchall():
                                         pid_s = str(pid)
-                                        if pid_s in wipe_stm_ids:
-                                            anchors_needed.setdefault(pid_s, []).append(
-                                                (str(cid), child_kind, None)
-                                            )
+                                        if pid_s not in wipe_stm_ids:
+                                            continue
+                                        # H1-P3 (C3): a redacted goal keeps no lineage to the
+                                        # expiring untrusted material it was redacted for.
+                                        if (
+                                            child_kind == "goal"
+                                            and str(cid) in redact_goal_ids
+                                            and pid_s in untrusted_nodes
+                                        ):
+                                            continue
+                                        anchors_needed.setdefault(pid_s, []).append(
+                                            (str(cid), child_kind, None)
+                                        )
 
                     for anc_id, anc_kind, child_id, child_kind in direct_surviving_edges:
                         await conn.execute(
@@ -2588,6 +2878,16 @@ class PrivacyManager:
                             wipe_goal_ids,
                             [],
                         )
+                    redact_goal_ids -= wipe_goal_ids
+                    if redact_goal_ids:
+                        goals_redacted = await self._redact_untrusted_goals_in_tx(
+                            conn,
+                            redact_goal_ids,
+                            untrusted_nodes=untrusted_nodes,
+                            wiped_ids=all_wiped,
+                            now_iso=now_iso,
+                        )
+                        changed_goal_ids |= redact_goal_ids
                     if wipe_action_ids:
                         await self._wipe(
                             conn,
@@ -2642,12 +2942,27 @@ class PrivacyManager:
                                         [*p_batch, *c_batch],
                                     ) as cur_re:
                                         edges_deleted += cur_re.rowcount
+                    conf_goal_ids: set[str] = set()
+                    if wipe_conf_ids:
+                        conf_goal_ids = await self._select_ids(
+                            conn,
+                            "SELECT goal_id FROM pending_confirmations "
+                            "WHERE confirmation_id IN ({ph})",
+                            wipe_conf_ids,
+                        )
                     confs_del = await self._wipe(
                         conn,
                         "DELETE FROM pending_confirmations WHERE confirmation_id IN ({ph})",
                         wipe_conf_ids,
                         [],
                     )
+                    reconcile_goal_ids = conf_goal_ids - wipe_goal_ids
+                    if reconcile_goal_ids:
+                        reconciled = await self._cancel_orphaned_confirmation_goals_in_tx(
+                            conn, reconcile_goal_ids, now_iso=now_iso
+                        )
+                        goals_reconciled = len(reconciled)
+                        changed_goal_ids |= reconciled
                     watch_purged = await self._wipe(
                         conn,
                         """
@@ -2790,6 +3105,10 @@ class PrivacyManager:
                 evictor(evict_ids)
             finally:
                 self._retention_anchor_fence_suppress = prev_suppress
+        # H1-P3 (C3): goals redacted or reconciled in place are reloaded, not evicted.
+        changed_goal_ids -= evict_ids
+        if self._on_retention_goals_changed is not None and changed_goal_ids:
+            await self._on_retention_goals_changed(changed_goal_ids)
 
         wal_truncated = await self._store.checkpoint_wal_truncate()
 
@@ -2813,4 +3132,6 @@ class PrivacyManager:
             ltm_fts_deleted=ltm_fts_deleted,
             episode_vecs_deleted=episode_vecs_deleted,
             belief_vecs_deleted=belief_vecs_deleted,
+            goals_redacted=goals_redacted,
+            goals_reconciled=goals_reconciled,
         )

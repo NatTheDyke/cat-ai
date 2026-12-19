@@ -633,6 +633,7 @@ class CognitiveEngine:
             security_cfg=self.config.security,
             on_ram_evict=self._evict_ram_ids,
             on_retention_ram_evict=self._evict_retention_ram_ids,
+            on_retention_goals_changed=self._resync_retention_goals,
         )
         self.output = OutputCoordinator(
             store=self.store,
@@ -1092,6 +1093,18 @@ class CognitiveEngine:
         self._evict_belief_conflicts(wiped_ids)
         for sid, evs in self._last_event_by_stream.items():
             self._last_event_by_stream[sid] = [e for e in evs if e not in wiped_ids]
+
+    async def _resync_retention_goals(self, goal_ids: set[str]) -> None:
+        """
+        H1-P3 (C3): the retention sweep redacted these goals or cancelled them as orphaned
+        `awaiting_confirmation` goals, bumping their version. Reload them into RAM and abort
+        any in-flight turn bound to one, since its prompt may hold the old summary.
+        """
+        for gid in await self.goals.resync_goals_from_store(goal_ids):
+            self._abort_goal_turns(gid)
+            goal = self.goals.get_goal(gid)
+            if goal is None or goal.status != "awaiting_worker":
+                self._goal_handoff_confidence.pop(gid, None)
 
     async def start(self) -> None:
         """Open SQLite, seed RBAC, sweep expired records, restore state, and recover stuck actions/reminders."""

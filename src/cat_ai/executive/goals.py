@@ -933,6 +933,40 @@ class GoalManager:
             self._goals[goal_id] = db_goal
             return db_goal
 
+    async def resync_goals_from_store(self, goal_ids: Collection[str]) -> set[UUID]:
+        """
+        H1-P3 (C3): reload goals the retention sweep changed in place (redacted, or cancelled
+        as orphaned awaiting_confirmation goals) so RAM never keeps a redacted summary, a stale
+        label or a version the store has moved past. Only goals already held in RAM are
+        reloaded: the sweep must not add a goal to RAM. Returns the goals reloaded.
+        """
+        reloaded: set[UUID] = set()
+        for raw in goal_ids:
+            try:
+                gid = UUID(str(raw))
+            except ValueError:
+                continue
+            async with self._state_lock:
+                if gid not in self._goals or gid in self._ephemeral_goal_ids:
+                    continue
+            refreshed = await self.refresh_goal_from_store(gid)
+            reloaded.add(gid)
+            if refreshed is None:
+                continue
+            async with self._state_lock:
+                if refreshed.label is not None:
+                    self._goal_labels[gid] = refreshed.label
+                else:
+                    self._goal_labels.pop(gid, None)
+                if refreshed.status != "awaiting_worker":
+                    self._goal_active_worker_job_ids.pop(gid, None)
+                    current = self._goals.get(gid)
+                    if current is not None and current.active_worker_job_ids:
+                        self._goals[gid] = current.model_copy(
+                            update={"active_worker_job_ids": ()}
+                        )
+        return reloaded
+
     async def release_stranded_worker_goal(
         self,
         goal_id: UUID,

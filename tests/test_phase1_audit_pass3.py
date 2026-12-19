@@ -1164,20 +1164,20 @@ async def test_h4_public_watch_and_window_derivative_purge_vs_guest_retention_pr
         # Owner Alice's reminder, active goal, and WatchItem ALL SURVIVE in RAM AND SQLite!
         assert any(owner_rem_text in r.text for r in engine.personal_mcp._reminders.values())
         assert any(owner_rem_text in r.text for r in await engine.store.list_reminders(owner_person_id="alice"))
-        living_goals = engine.goals.active_goals_for_stream("room:living_room")
+        assert owner_watch.watch_id in engine.agenda._items
         # C2 commitment provenance: Charlie (guest) is in Alice's window and the model's summary
         # "ALICE_SURVIVING_GOAL_909" is not grounded in her request, so the goal is stored with
-        # her request as its summary; it stays clean and owner-owned, and survives the sweep.
-        surviving_marker = "start tracking my ongoing project"
-        assert any(surviving_marker in g.summary for g in living_goals)
-        assert owner_watch.watch_id in engine.agenda._items
-
-        # Surviving owner goal can STILL be updated in SQLite (expired guest ID scrubbed from _goal_source_events!)
-        surviving_goal = next(g for g in living_goals if surviving_marker in g.summary)
-        done_goal = await engine.goals.update_status(surviving_goal.goal_id, "completed", now=future)
-        assert done_goal is not None
-        persisted_done = await engine.store.get_goal(surviving_goal.goal_id)
-        assert persisted_done is not None and persisted_done.status == "completed"
+        # her request as its summary, owner-owned, but labelled with Charlie's message among its
+        # sources (tainted, expiring with his 7-day retention). C3 (H1-P3): no independent
+        # commitment refers to it, so the sweep wipes it with his message rather than exempting
+        # it for Alice's tier (it was already hidden from prompts once its label expired).
+        goal_marker = "start tracking my ongoing project"
+        living_goals = engine.goals.active_goals_for_stream("room:living_room")
+        assert not any(goal_marker in g.summary for g in living_goals)
+        async with engine.store.read_conn.execute(
+            "SELECT COUNT(*) FROM goals WHERE summary LIKE ?", (f"%{goal_marker}%",)
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0
 
 
 # ---------------------------------------------------------------------------

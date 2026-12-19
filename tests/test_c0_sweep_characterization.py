@@ -23,10 +23,13 @@ Fixture: one expired raw STM root event. Hanging off it, directly or through goa
 - a second expired root spoken by an OWNER, with actions and confirmations linked to it;
 - a two-hop chain (root -> efference STM -> goal), and unrelated controls.
 
-Baseline semantics pinned here (not endorsed): protection follows the *owner's tier* only, so a
-protected owner's goal survives even though it derives from an expiring guest turn. That is the
-H1-P3 defect C3 fixes (see the D1/D2 sweep xfails in `test_c0_known_defects.py`); C3 is expected
-to change the `PROTECTED_*` rows below deliberately, after C12a has landed against this test.
+Baseline semantics pinned in C0 (not endorsed): protection followed the *owner's tier* only, so
+a protected owner's goal survived even though it derived from an expiring guest turn (H1-P3).
+C3 changed those rows deliberately, after C12a landed against this test: a protected owner's
+goal derived from the expiring untrusted root is now redacted in place (summary cleared, version
+bumped) while an independent watch, reminder or executed action still refers to it, and wiped
+otherwise. Either way it loses its pending confirmations, unexecuted actions and efference rows
+(`REDACTED_GOALS`; `two_hop_owner` moved to `WIPED_GOALS`).
 """
 
 from __future__ import annotations
@@ -326,13 +329,20 @@ def _alive_goal(name: str) -> tuple[str, str, str, int]:
     return (name, "active", f"G_{name}", 0)
 
 
+def _redacted_goal(name: str) -> tuple[str, str, str, int]:
+    return (name, "active", "", 0)
+
+
 def _wiped_goal(name: str) -> tuple[str, str, str, int]:
     return (name, "cancelled", "", 1)
 
 
 def _stm_rows() -> list[tuple[str, int, int]]:
-    """(event, has content, tombstoned). Efference rows of wiped goals and of the root expire."""
-    alive = {"unrelated_live", "eff_owner", "eff_household"}
+    """
+    (event, has content, tombstoned). Efference rows of wiped or redacted goals and of the root
+    expire.
+    """
+    alive = {"unrelated_live"}
     names = [
         "root",
         "trusted_root",
@@ -344,26 +354,36 @@ def _stm_rows() -> list[tuple[str, int, int]]:
     return sorted((n, 1, 0) if n in alive else (n, 0, 1) for n in names)
 
 
-# PROTECTED_*: survives only because the owner tier is OWNER/HOUSEHOLD, although every one of
-# these derives from the expiring guest root (H1-P3; C3 changes these deliberately).
-PROTECTED_GOALS = ["owner", "household", "owner_x", "two_hop_owner"]
-WIPED_GOALS = ["guest", "untrusted", "unregistered", "none", "guest_x", "two_hop_guest"]
+# REDACTED_*: a protected owner's goal derived from the expiring guest root keeps only a redacted
+# stub, because an independent watch and reminder still refer to it (H1-P3, changed in C3; in C0
+# these survived intact). `two_hop_owner` has no such commitment, so it is wiped.
+REDACTED_GOALS = ["owner", "household", "owner_x"]
+WIPED_GOALS = [
+    "guest",
+    "untrusted",
+    "unregistered",
+    "none",
+    "guest_x",
+    "two_hop_guest",
+    "two_hop_owner",
+]
 UNTOUCHED_GOALS = ["free_guest", "free_owner", "control_guest"]
 
 # Actions: (state, has arguments, redacted_reason, tombstoned).
 _WIPED_ACTION = ("cancelled", 0, None, 1)
 _ALIVE_ACTION = ("proposed", 1, None, 0)
 EXPECTED_ACTIONS = {
-    # Attached only through a goal: follow the goal owner's tier (PROTECTED_* rule).
-    "owner": _ALIVE_ACTION,
-    "household": _ALIVE_ACTION,
+    # Attached only through a goal: follow the goal owner's tier, except that an unexecuted
+    # action on an untrusted-derived goal is wiped with the goal's authority (C3).
+    "owner": _WIPED_ACTION,
+    "household": _WIPED_ACTION,
     "guest": _WIPED_ACTION,
     "untrusted": _WIPED_ACTION,
     "unregistered": _WIPED_ACTION,
     "none": _WIPED_ACTION,
     # Directly derived from the untrusted (guest-spoken) root: unexecuted actions are wiped even
     # under a protected goal, and executed ones keep their row with arguments redacted
-    # (`privacy.py:2074–2158`). Goals have no equivalent rule (H1-P3 asymmetry).
+    # (`untrusted_root_stage`). Since C3 goals follow the same lineage (`untrusted_goal_stage`).
     "edge_on_guest_goal": _WIPED_ACTION,
     "edge_on_owner_goal": _WIPED_ACTION,
     "executed_on_owner_goal": ("succeeded", 0, "retention_expired_untrusted_args", 0),
@@ -371,7 +391,7 @@ EXPECTED_ACTIONS = {
     "trusted_edge_on_guest_goal": _WIPED_ACTION,
     "trusted_edge_on_owner_goal": _ALIVE_ACTION,
 }
-EXPECTED_CONFIRMATIONS = ["owner", "household", "trusted_edge_on_owner_goal"]
+EXPECTED_CONFIRMATIONS = ["trusted_edge_on_owner_goal"]
 
 # Watches/reminders survive if either their own owner or their goal's owner is protected.
 SURVIVING_WATCH_REMINDER = [
@@ -385,11 +405,13 @@ SURVIVING_WATCH_REMINDER = [
 WIPED_WATCH_REMINDER = ["guest", "untrusted", "unregistered", "none", "src_untrusted"]
 
 EXPECTED_REPORT = {
-    "stm_purged": 8,
-    "goals_purged": 6,
-    "actions_purged": 7,
+    "stm_purged": 10,
+    "goals_purged": 7,
+    "goals_redacted": 3,
+    "goals_reconciled": 0,
+    "actions_purged": 9,
     "actions_redacted_stubs": 1,
-    "confirmations_deleted": 7,
+    "confirmations_deleted": 9,
     "watch_items_purged": 5,
     "reminders_purged": 5,
     "traces_purged": 0,
@@ -401,7 +423,8 @@ def _expected() -> dict[str, Any]:
     return {
         "stm": _stm_rows(),
         "goals": sorted(
-            [_alive_goal(g) for g in PROTECTED_GOALS + UNTOUCHED_GOALS]
+            [_alive_goal(g) for g in UNTOUCHED_GOALS]
+            + [_redacted_goal(g) for g in REDACTED_GOALS]
             + [_wiped_goal(g) for g in WIPED_GOALS]
         ),
         "actions": sorted((a, *v) for a, v in EXPECTED_ACTIONS.items()),
@@ -432,5 +455,10 @@ async def test_c0_sweep_goal_commitment_filtering(tmp_path: Path) -> None:
 
         # Idempotent: a second sweep at the same instant finds nothing more to do.
         again = await privacy.sweep_expired_retention(now=SWEEP_AT)
-        assert (again.goals_purged, again.stm_purged, again.reminders_purged) == (0, 0, 0)
+        assert (
+            again.goals_purged,
+            again.goals_redacted,
+            again.stm_purged,
+            again.reminders_purged,
+        ) == (0, 0, 0, 0)
         assert await _snapshot(fx) == _expected()

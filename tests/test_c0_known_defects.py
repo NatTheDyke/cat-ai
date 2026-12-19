@@ -4,7 +4,8 @@ C0 known-defect regressions (docs/phase2_runtime_refactor_plan.md §4, C0).
 Each test asserts the CORRECT behavior. Open defects are marked `xfail(strict=True)`; the
 fix commit named in each marker must remove it, and an unexpected pass fails the suite so a
 fix can never land silently. Tests whose defect is fixed stay here as plain regressions
-(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4, R-ISO1, R-IF1 and R-IF2, fixed in C2).
+(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4, R-ISO1, R-IF1 and R-IF2, fixed in C2;
+H1-P3 D3, fixed in C3).
 """
 
 from __future__ import annotations
@@ -572,19 +573,13 @@ async def test_m1_p3_fixed_repeat_pattern_completes_or_rejects_fast(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# H1-P3 (OUTSTANDING_ISSUES.md §2.1) reproductions D1-D4. Since C2 (remediation 1, verified
-# ownership floor), D1, D2 and D4 pass as regressions; D3 stays an xfail for C3.
+# H1-P3 (OUTSTANDING_ISSUES.md §2.1) reproductions D1-D4, all regressions now: D1, D2 and D4
+# since C2 (remediation 1, verified ownership floor), D3 since C3 (untrusted-derived goals are
+# wiped or redacted by the retention sweep regardless of the owner's tier).
 #   D1 / D2: unverified speaker (0.60 / 0.78) claiming OWNER -> goal survives Day+2 sweep
 #   D3:      clean OWNER goal echoing a recalled, expiring external_untrusted belief
 #   D4:      post-restart reload of the D2 goal into a clean, untainted prompt
 # ---------------------------------------------------------------------------
-
-_H1_REASON = (
-    "H1-P3: untrusted-derived goals of a verified protected owner are exempt from the "
-    "retention sweep via _is_protected_owner and omitted from untrusted descendants "
-    "(memory/privacy.py:1378-1394, 2120-2131, 2260-2293), and reloaded goals carry no label "
-    "(executive/goals.py:254-307). Remove in C3."
-)
 
 
 async def _indefinite_anchor_ids(engine: CognitiveEngine) -> set[str]:
@@ -677,14 +672,15 @@ async def test_h1_p3_d1_d2_unverified_owner_goal_expires_with_source(
         await engine.close()
 
 
-@pytest.mark.xfail(strict=True, reason=_H1_REASON)
 async def test_h1_p3_d3_clean_owner_goal_echoing_expiring_untrusted_belief(
     tmp_path: Path,
 ) -> None:
     canary = "CANARY_H1P3_D3_BELIEF"
+    # The recall query must not itself carry the canary: it is parsed from Alice's own (clean)
+    # turn, whose STM and parse trace legitimately outlive the untrusted belief.
     t0 = utc_now() - timedelta(minutes=5)
     harness = _SlotRoutedMockHarness(
-        slot0=[{"json": _stage2(topic_summary="Ferry plan", memory_queries=[canary])}],
+        slot0=[{"json": _stage2(topic_summary="Ferry plan", memory_queries=["ferry"])}],
         slot1=[
             {
                 "assert_prompt_contains": canary,  # precondition: the belief was recalled
