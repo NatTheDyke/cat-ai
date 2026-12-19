@@ -270,7 +270,7 @@ async def test_c0_ack_cancel_before_submit_skips_worker(tmp_path: Path) -> None:
 
 
 async def test_c0_ack_roster_change_before_submit_strands_goal(tmp_path: Path) -> None:
-    """R-WK1 (inventory §3): no job is submitted, yet the goal stays awaiting_worker."""
+    """R-WK1 (inventory §3; reversed in C3 per D-I): no job is submitted, yet the goal stays awaiting_worker."""
     rig = _GuardRig(
         tmp_path,
         turns=[("alice", "@cat look at calc.py")],

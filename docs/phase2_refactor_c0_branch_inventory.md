@@ -47,7 +47,7 @@ Both cases are reproduced as strict xfails (`test_r_iso1_*` in `tests/test_c0_kn
 - an audience-revision change while the worker runs: `_handle_worker_completed` returns at `4944`;
 - an audience-revision change during the re-entry executive call: `_goal_still_active_for_reentry()` aborts.
 
-In each case the goal stays `awaiting_worker` with no active job. No code path moves a goal out of `awaiting_worker` without a `worker_completed` event: no sweep, no timeout, and no restart recovery (`goal_overdue` is declared in `schemas/perception.py` but has no producer). The person heard "On it." and nothing follows. The goal also stays in `ACTIVE_GOAL_STATUSES`, so it keeps appearing in `active_goals_block`. Cancellation and purge on the same paths do end the goal correctly (`cancelled`). Pinned as baseline by `test_c0_ack_roster_change_before_submit_strands_goal` and `test_c0_worker_roster_change_during_{job,reentry}_strands_goal`. **Proposed disposition:** add R-WK1 to plan §4. The intended end state (return to `active` with an audience-change notice, or cancel) is an architect decision. Fix it in C10, where the worker re-entry exits are unified, and reverse the three pins into regressions.
+In each case the goal stays `awaiting_worker` with no active job. No code path moves a goal out of `awaiting_worker` without a `worker_completed` event: no sweep, no timeout, and no restart recovery (`goal_overdue` is declared in `schemas/perception.py` but has no producer). The person heard "On it." and nothing follows. The goal also stays in `ACTIVE_GOAL_STATUSES`, so it keeps appearing in `active_goals_block`. Cancellation and purge on the same paths do end the goal correctly (`cancelled`). Pinned as baseline by `test_c0_ack_roster_change_before_submit_strands_goal` and `test_c0_worker_roster_change_during_{job,reentry}_strands_goal`. **Disposition:** recorded in plan §4; fixed in C3 per decision D-I: CAS back to `active` with a version bump at each exit and on load, no notification this phase (private owner notice deferred to `REMAINING_WORK.md` §4). C3 reverses the three pins into regressions.
 
 ## 4. Difference table
 
@@ -116,6 +116,7 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 - R-IF1 goal-block labelling: Pass-1 prompt (`2451`), B1 and B2 (which reuse `goals_block`), isolation re-deliberation (`3613`), receipt (`3132`), worker re-entry (`goals_block` and `5358`).
 - R-IF2 efference label: C1 (`3226`), ack (`3297`), C2 (`3389`).
 - R-ISO1: A1, A2 and A3 isolation call sites.
+- R-WK1 (C3): pre-submit re-check (`3329`), worker-completion audience checks (`4944`, `4946–4950`), re-entry liveness abort (`_goal_still_active_for_reentry`), and goal load on restart. **The list of goal-preserving exits in `_handle_worker_completed` is not complete.** Its other fail-closed returns after the claim (owner mismatch `4917–4922`, admission and visibility `4979–4990`, bundle checks `5056–5062`, fence `5164`) may also strand the goal. C3 must classify each of them as goal-ending, goal-releasing or unreachable.
 
 ## 6. Residual C0 gaps (next C0 increment)
 

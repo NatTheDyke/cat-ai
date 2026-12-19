@@ -7,9 +7,9 @@ prompt layouts for every re-entry stance and for cancellation, purge and audienc
 before and during re-entry. Cancellation is always issued from the test task (the control
 lane), never from inside the task being cancelled.
 
-Pinned values characterize baseline behavior. Rows flagged in
-docs/phase2_refactor_c0_branch_inventory.md §4.3 (re-entry stance handling) and R-WK1 (§3:
-stranded awaiting_worker goals) await an architect decision; they are not endorsed here.
+Pinned values characterize baseline behavior and are not endorsed here. Rows flagged in
+docs/phase2_refactor_c0_branch_inventory.md §4.3 (re-entry stance handling) await an architect
+decision. The R-WK1 pins (§3: stranded awaiting_worker goals) are reversed in C3 per D-I.
 """
 
 from __future__ import annotations
@@ -352,7 +352,7 @@ async def test_c0_worker_purge_during_reentry_emits_nothing(tmp_path: Path) -> N
 
 
 async def test_c0_worker_roster_change_during_job_strands_goal(tmp_path: Path) -> None:
-    """R-WK1 (inventory §3): the dropped result leaves an awaiting_worker goal with no job."""
+    """R-WK1 (inventory §3; reversed in C3 per D-I): the dropped result leaves an awaiting_worker goal with no job."""
     rig = _WorkerRig(tmp_path, _LATE)
     rig.pause_worker()
     effects = await rig.run(while_paused=rig.change_roster)
@@ -366,7 +366,7 @@ async def test_c0_worker_roster_change_during_job_strands_goal(tmp_path: Path) -
 
 
 async def test_c0_worker_roster_change_during_reentry_strands_goal(tmp_path: Path) -> None:
-    """R-WK1 (inventory §3): the aborted re-entry leaves an awaiting_worker goal with no job."""
+    """R-WK1 (inventory §3; reversed in C3 per D-I): the aborted re-entry leaves an awaiting_worker goal with no job."""
     rig = _WorkerRig(tmp_path, _LATE)
     rig.pause_reentry()
     effects = await rig.run(while_paused=rig.change_roster)
