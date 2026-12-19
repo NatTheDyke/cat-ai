@@ -45,7 +45,7 @@ from cat_ai.security.context_assembler import (
     label_permits_persistence,
     label_permitted_for_audience,
 )
-from cat_ai.state.world_state import WindowTurn, WorldStateManager
+from cat_ai.state.world_state import InheritedRestriction, WindowTurn, WorldStateManager
 
 logger = logging.getLogger(__name__)
 
@@ -469,6 +469,7 @@ class OutputCoordinator:
         allowed_scopes: tuple[str, ...] | None = None,
         now: datetime | None = None,
         abort_event: asyncio.Event | None = None,
+        efference_restrictions: tuple[InheritedRestriction, ...] = (),
     ) -> OutgoingAction | None:
         """
         Emit an OutgoingAction with audience/label/expiry/fence revalidation, playback vs. reminder
@@ -479,6 +480,9 @@ class OutputCoordinator:
         sink, together with `abort_event` (the caller's turn or goal lifecycle handle, if any).
         Once any check fails, no further sink receives the action and no Efference Copy is
         recorded; sinks that already received it are not retracted (plan §5.3).
+
+        `efference_restrictions` (D-G) are attached to the recorded Efference Copy so later
+        replies can bound what they inherit from it; leave empty when not tracked.
         """
         effective_now = now or utc_now()
 
@@ -675,6 +679,7 @@ class OutputCoordinator:
                     is_efference_copy=True,
                     timestamp=effective_now,
                     label=eff_label,
+                    restrictions=efference_restrictions,
                 )
             )
             self._world_state.mark_ai_utterance_mono(target_stream_id)

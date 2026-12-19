@@ -46,6 +46,18 @@ from cat_ai.security.policy import is_sender_admitted_to_stream, visibility_scop
 
 
 @dataclass(frozen=True)
+class InheritedRestriction:
+    """
+    A label an efference copy inherited, with the stream turn sequence number (`WindowTurn.seq`)
+    of the turn that introduced it (decision D-G, R-IF2). Later replies inherit it
+    unconditionally while that turn is among the stream's last `EFFERENCE_HORIZON_TURNS` turns.
+    """
+
+    label: InformationLabel
+    introduced_seq: int
+
+
+@dataclass(frozen=True)
 class WindowTurn:
     event_id: str
     stream_id: str
@@ -57,6 +69,11 @@ class WindowTurn:
     is_efference_copy: bool
     timestamp: datetime
     label: InformationLabel | None = None
+    # Per-stream turn sequence number, assigned by `WorldStateManager.record_turn` (D-G).
+    seq: int = 0
+    # Efference copies only: the restrictions the reply inherited, each with its introducing
+    # turn (D-G). Empty means untracked: treated as one restriction introduced at `seq`.
+    restrictions: tuple[InheritedRestriction, ...] = ()
 
     @property
     def effective_label(self) -> InformationLabel:
@@ -83,6 +100,10 @@ class WorldStateManager:
         self._global_entities: dict[str, ObservedEntityState] = {}
         self._last_ai_utterance_mono: dict[str, float] = {}
         self._ai_turn_mono: dict[str, float] = {}
+        # Monotonic per-stream turn counters (D-G). RAM windows are not restored on restart,
+        # so the counters restart with them; a restriction can only re-enter a post-restart
+        # reply through recall, which reintroduces it.
+        self._turn_seq: dict[str, int] = {}
 
     async def load_from_store(self) -> None:
         """Restore persisted stream situations and checkpointed OBSERVED_ENTITIES on startup/restart (HIGH-5)."""
@@ -357,12 +378,22 @@ class WorldStateManager:
             source_ids=source_ids,
         )
 
+    def latest_turn_seq(self, stream_id: str) -> int:
+        """Sequence number of the most recently recorded turn in `stream_id` (0 if none)."""
+        return self._turn_seq.get(stream_id, 0)
+
     def record_turn(self, turn: WindowTurn) -> SituationalState:
         sit = self.ensure_stream(turn.stream_id)
-        stamped = (
-            turn
-            if turn.label is not None
-            else replace(turn, label=self._default_label_for_turn(sit, turn))
+        seq = self._turn_seq.get(turn.stream_id, 0) + 1
+        self._turn_seq[turn.stream_id] = seq
+        stamped = replace(
+            turn,
+            seq=seq,
+            label=(
+                turn.label
+                if turn.label is not None
+                else self._default_label_for_turn(sit, turn)
+            ),
         )
         self._windows[turn.stream_id].append(stamped)
 

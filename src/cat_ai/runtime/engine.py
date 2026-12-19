@@ -143,7 +143,7 @@ from cat_ai.security.policy import (
     visibility_scope_for_capture,
 )
 from cat_ai.state.attention_agenda import AttentionAgendaManager
-from cat_ai.state.world_state import WindowTurn, WorldStateManager
+from cat_ai.state.world_state import InheritedRestriction, WindowTurn, WorldStateManager
 from cat_ai.workers import (
     CodingWorker,
     ResearchWorker,
@@ -516,6 +516,29 @@ def _has_ungrounded_durable_args(
             if val_tokens and not (val_tokens <= bundle_tokens):
                 return True
     return False
+
+
+# D-G (R-IF2): a reply inherits a prior reply's restrictions unconditionally while the turn
+# that introduced them is among the stream's last EFFERENCE_HORIZON_TURNS turns.
+EFFERENCE_HORIZON_TURNS = 8
+
+
+def _merge_restrictions(
+    parts: Sequence[InheritedRestriction],
+) -> tuple[InheritedRestriction, ...]:
+    """Combine restrictions sharing an introducing turn, so a reply carries at most one per turn."""
+    by_seq: dict[int, list[InformationLabel]] = {}
+    for part in parts:
+        by_seq.setdefault(part.introduced_seq, []).append(part.label)
+    return tuple(
+        InheritedRestriction(
+            label=labels[0]
+            if len(labels) == 1
+            else combine_labels(labels, retention_class="derived"),
+            introduced_seq=seq,
+        )
+        for seq, labels in sorted(by_seq.items())
+    )
 
 
 def _goal_context_fragments_of(bundle: ContextBundle) -> tuple[ContextFragment, ...]:
@@ -3334,13 +3357,14 @@ class CognitiveEngine:
             ):
                 return None
 
-            eff_receipt_label = (
-                receipt_label
+            eff_receipt_label, eff_receipt_restrictions = (
+                (receipt_label, ())
                 if commitment_isolated
-                else self._compute_efference_label(
+                else self._efference_for_reply(
                     reply_text=reply_text,
-                    percept_content=percept.content,
+                    percept=percept,
                     percept_label=percept_label,
+                    stream_target=stream_target,
                     broad_bundle=broad_bundle,
                     recalled_fragments=recalled_fragments,
                     public_watch_fragments=public_watch_fragments,
@@ -3365,6 +3389,7 @@ class CognitiveEngine:
                 allowed_scopes=output_allowed_scopes,
                 now=percept.timestamp,
                 abort_event=turn_abort,
+                efference_restrictions=eff_receipt_restrictions,
             )
 
         # Async Slot 2 Worker Dispatch (`AckAndWorkOutput`): CAS awaiting_worker, emit safe ack,
@@ -3410,10 +3435,11 @@ class CognitiveEngine:
             if reply_text is not None and exec_res.ungrounded_claim_detected is not None:
                 reply_text = build_receipt_grounded_fallback(())
             if reply_text:
-                eff_label = self._compute_efference_label(
+                eff_label, eff_restrictions = self._efference_for_reply(
                     reply_text=reply_text,
-                    percept_content=percept.content,
+                    percept=percept,
                     percept_label=percept_label,
+                    stream_target=stream_target,
                     broad_bundle=broad_bundle,
                     recalled_fragments=recalled_fragments,
                     public_watch_fragments=public_watch_fragments,
@@ -3436,6 +3462,7 @@ class CognitiveEngine:
                     allowed_scopes=output_allowed_scopes,
                     now=percept.timestamp,
                     abort_event=turn_abort,
+                    efference_restrictions=eff_restrictions,
                 )
 
             # M3: Re-verify live goal status/version & abort_ev right before spawning Slot 2 workers!
@@ -3504,10 +3531,11 @@ class CognitiveEngine:
             return None
 
         if reply_text:
-            eff_label = self._compute_efference_label(
+            eff_label, eff_restrictions = self._efference_for_reply(
                 reply_text=reply_text,
-                percept_content=percept.content,
+                percept=percept,
                 percept_label=percept_label,
+                stream_target=stream_target,
                 broad_bundle=broad_bundle,
                 recalled_fragments=recalled_fragments,
                 public_watch_fragments=public_watch_fragments,
@@ -3530,12 +3558,44 @@ class CognitiveEngine:
                 allowed_scopes=output_allowed_scopes,
                 now=percept.timestamp,
                 abort_event=turn_abort,
+                efference_restrictions=eff_restrictions,
             )
         return None
 
     # ------------------------------------------------------------------
     # Restricted Commitment Context & Anti-Rewrap Isolation (A2 / P2 / P3)
     # ------------------------------------------------------------------
+
+    def _efference_for_reply(
+        self,
+        *,
+        reply_text: str,
+        percept: Percept,
+        percept_label: InformationLabel,
+        stream_target: str,
+        broad_bundle: ContextBundle,
+        recalled_fragments: Sequence[ContextFragment],
+        public_watch_fragments: Sequence[ContextFragment],
+        admitted_window_turns: Sequence[WindowTurn],
+        goal_fragments: Sequence[ContextFragment],
+    ) -> tuple[InformationLabel, tuple[InheritedRestriction, ...]]:
+        """
+        `_compute_efference` for a foreground reply, measured against the percept stream's
+        current turn. Restriction turn numbers are per stream, so a reply redirected to another
+        stream (private DM redirect) records none and counts as introduced at its own turn.
+        """
+        label, restrictions = self._compute_efference(
+            reply_text=reply_text,
+            percept_content=percept.content,
+            percept_label=percept_label,
+            broad_bundle=broad_bundle,
+            recalled_fragments=recalled_fragments,
+            public_watch_fragments=public_watch_fragments,
+            admitted_window_turns=admitted_window_turns,
+            goal_fragments=goal_fragments,
+            current_seq=self.world_state.latest_turn_seq(percept.stream_id),
+        )
+        return label, (restrictions if stream_target == percept.stream_id else ())
 
     @staticmethod
     def _compute_efference_label(
@@ -3548,37 +3608,94 @@ class CognitiveEngine:
         public_watch_fragments: Sequence[ContextFragment],
         admitted_window_turns: Sequence[WindowTurn],
         goal_fragments: Sequence[ContextFragment] = (),
+        current_seq: int | None = None,
     ) -> InformationLabel:
+        """The label half of `_compute_efference` (kept for helper-level callers)."""
+        label, _ = CognitiveEngine._compute_efference(
+            reply_text=reply_text,
+            percept_content=percept_content,
+            percept_label=percept_label,
+            broad_bundle=broad_bundle,
+            recalled_fragments=recalled_fragments,
+            public_watch_fragments=public_watch_fragments,
+            admitted_window_turns=admitted_window_turns,
+            goal_fragments=goal_fragments,
+            current_seq=current_seq,
+        )
+        return label
+
+    @staticmethod
+    def _compute_efference(
+        *,
+        reply_text: str,
+        percept_content: str,
+        percept_label: InformationLabel,
+        broad_bundle: ContextBundle,
+        recalled_fragments: Sequence[ContextFragment],
+        public_watch_fragments: Sequence[ContextFragment],
+        admitted_window_turns: Sequence[WindowTurn],
+        goal_fragments: Sequence[ContextFragment] = (),
+        current_seq: int | None = None,
+    ) -> tuple[InformationLabel, tuple[InheritedRestriction, ...]]:
         """
-        Compute the outgoing InformationLabel for a conversational efference copy (`is_efference_copy=True`):
+        Compute the outgoing InformationLabel for a conversational efference copy
+        (`is_efference_copy=True`) and the restrictions it carries forward (decision D-G):
         - ALWAYS inherits `percept_label`, `recalled_fragments`, `public_watch_fragments`, the
           admitted goal / pending-confirmation fragments rendered into the prompt (R-IF1), and all
           direct human window turns (`not t.is_efference_copy`) for conservative 1-hop quote/paraphrase
-          erasure (`P4`) and guest/untrusted expiry (`P5`).
+          erasure (`P4`) and guest/untrusted expiry (`P5`). Those are introduced at the current
+          turn (`current_seq`), or at the human turn's own `seq`.
+        - Inherits every restriction a prior efference copy in the window carries, unconditionally,
+          while the turn that introduced it is among the stream's last `EFFERENCE_HORIZON_TURNS`
+          turns, including a paraphrase that shares no words with it (R-IF2). After the horizon a
+          restriction is inherited only if `reply_text` shares novel content tokens with the
+          carrying copy, and is then reintroduced at the current turn: overlap can add a
+          restriction, never prove independence. An untracked copy (no `restrictions`) counts as
+          one restriction introduced at its own turn.
         - ALWAYS preserves `broad_bundle.effective_label`'s `capture_policy` (`NO_STORE` dominance, `ADD-3`)
           and `visibility_constraints` (audience conjunction, `A1`).
-        - Inherits a prior `is_efference_copy=True` window turn's taint/expiry/source_ids ONLY when
-          `reply_text` genuinely shares novel content tokens with that prior efference turn, preventing
-          unbounded recursive taint/expiry/lineage snowballs across >8 turns of unrelated dialogue (`P3`)
-          while preserving multi-hop quotes (`P4`).
+        Stored labels are never relaxed; the horizon only bounds what new replies inherit.
+        `current_seq` defaults to the latest `seq` in the window.
         """
-        labels: list[InformationLabel] = [
-            percept_label,
-            *(f.label for f in recalled_fragments),
-            *(f.label for f in public_watch_fragments),
-            *(f.label for f in goal_fragments),
+        seq_now = (
+            current_seq
+            if current_seq is not None
+            else max((t.seq for t in admitted_window_turns), default=0)
+        )
+        parts: list[InheritedRestriction] = [
+            InheritedRestriction(label=lbl, introduced_seq=seq_now)
+            for lbl in (
+                percept_label,
+                *(f.label for f in recalled_fragments),
+                *(f.label for f in public_watch_fragments),
+                *(f.label for f in goal_fragments),
+            )
         ]
         reply_tokens = _extract_content_tokens(reply_text)
         percept_tokens = _extract_content_tokens(percept_content)
         novel_reply_tokens = reply_tokens - percept_tokens
 
         for turn in admitted_window_turns:
-            if not turn.is_efference_copy or (
+            if not turn.is_efference_copy:
+                parts.append(
+                    InheritedRestriction(label=turn.effective_label, introduced_seq=turn.seq)
+                )
+                continue
+            carried = turn.restrictions or (
+                InheritedRestriction(label=turn.effective_label, introduced_seq=turn.seq),
+            )
+            shares_tokens = bool(
                 novel_reply_tokens and (novel_reply_tokens & _extract_content_tokens(turn.content))
-            ):
-                labels.append(turn.effective_label)
+            )
+            for restriction in carried:
+                if seq_now - restriction.introduced_seq < EFFERENCE_HORIZON_TURNS:
+                    parts.append(restriction)
+                elif shares_tokens:
+                    parts.append(
+                        InheritedRestriction(label=restriction.label, introduced_seq=seq_now)
+                    )
 
-        eff = combine_labels(labels, retention_class="derived")
+        eff = combine_labels([p.label for p in parts], retention_class="derived")
 
         # Always preserve broad_bundle's strictest capture_policy and visibility_constraints (ADD-3, A1)
         capture_rank = {
@@ -3606,7 +3723,7 @@ class CognitiveEngine:
                     "visibility_constraints": strictest_vis,
                 }
             )
-        return eff
+        return eff, _merge_restrictions(parts)
 
     def _has_durable_commitment(self, out: object) -> bool:
         if isinstance(out, ExecuteToolsOutput) and any(

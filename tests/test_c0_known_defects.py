@@ -4,7 +4,7 @@ C0 known-defect regressions (docs/phase2_runtime_refactor_plan.md §4, C0).
 Each test asserts the CORRECT behavior. Open defects are marked `xfail(strict=True)`; the
 fix commit named in each marker must remove it, and an unexpected pass fails the suite so a
 fix can never land silently. Tests whose defect is fixed stay here as plain regressions
-(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4, R-ISO1 and R-IF1, fixed in C2).
+(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4, R-ISO1, R-IF1 and R-IF2, fixed in C2).
 """
 
 from __future__ import annotations
@@ -486,18 +486,10 @@ async def test_r_if1_tainted_goal_summary_cannot_enter_clean_prompt(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# R-IF2: paraphrase without token overlap sheds a prior efference copy's restrictions
+# R-IF2 (fixed in C2): a paraphrase keeps a prior efference copy's restrictions
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "R-IF2: _compute_efference_label inherits a prior efference turn's label only on "
-        "lexical overlap (engine.py:3446-3453). Expected outcome holds under every D-G option "
-        "except keeping the overlap rule. Remove in C2."
-    ),
-)
 async def test_r_if2_paraphrase_retains_prior_efference_taint_and_expiry() -> None:
     now = utc_now()
     expiry = now + timedelta(hours=20)
