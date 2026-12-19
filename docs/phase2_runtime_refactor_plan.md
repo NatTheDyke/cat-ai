@@ -1,0 +1,313 @@
+# Cat-AI — Phase 2 Runtime and Privacy Refactor Plan
+
+**Date:** December 18, 2026  
+**Status:** Proposed for architectural approval; not an implementation or a Phase 2 sign-off  
+**Baseline:** `cat-ai-main (6).zip`, archive revision `a41093902c46015ff007570c36d73126d8cb5e5d`  
+**Scope:** Runtime decomposition, information-flow correctness, output authorization, privacy retention sweep, and remaining Phase 2 close-out gates.
+
+## 1. Executive decision
+
+Approve a bounded refactor before starting Phase 3. The goal is to align the implementation's boundaries with the already-established cognitive architecture, not to introduce a different cognitive architecture.
+
+The current implementation has a 6,067-line `CognitiveEngine`, including a 1,587-line foreground perception/executive method and a roughly 766-line worker re-entry method. The 1,659-line retention-sweep method in `PrivacyManager` combines policy decisions, dependency traversal, transactional mutation and cleanup. Both are difficult to audit and extend safely. The previous independent review ran the baseline suite with Python 3.12.16: **462 tests passed under `pytest -W error -q`; Ruff was clean.** The same result (462 passed, Ruff clean) was reproduced in the repository's local `.venv` on Python 3.14.10. `pyproject.toml` declares `requires-python = ">=3.12"`, so every supported interpreter from 3.12 through 3.14 is in scope for gates and dependency checks. Live hardware measurements were not independently reproduced.
+
+The proposed division into runtime lanes, turn state, domain services and transactional sweep phases is appropriate. The amendments are:
+
+1. Correct and characterize information-flow and delivery defects **before** merging duplicated security-sensitive logic.
+2. Treat behavior-preserving changes and explicitly approved semantic corrections as different commits.
+3. Give each extracted service narrow dependencies and clear authority; do not distribute a monolithic engine reference among new files.
+4. Make the privacy sweep an auditable planning/application operation within a single write transaction.
+5. Finish the existing Phase 2 exit process. Refactoring is not a substitute for remediation, independent audit, or hardware validation.
+
+## 2. Sources and contractual authority
+
+| Source | Role in this plan |
+|---|---|
+| `docs/ARCHITECTURE.md` (normative v2.3) | Binding behavior and security specification. Especially §§5, 6.1–6.4, 7.3, 8, 9, 13 and 14. |
+| `docs/SUBSYSTEM_ARCHITECTURE.md` | As-built topology, package ownership and lifecycle description. Especially §§1, 4–5, 7–11. |
+| `docs/OUTSTANDING_ISSUES.md` | Pass 3 findings H1-P3, M1-P3, L1-P3 and L2-P3; resolved findings remain regression requirements. |
+| `docs/REMAINING_WORK.md` | Phase 2 close-out order, P2-10 live probe and exit rule. |
+| `docs/README.md` | Documentation index and milestone status. |
+| Proposed refactor screenshot | Original steps 0–7; superseded by this plan once approved. |
+| Independent review of archive revision above | Three additional reproduced failure modes; added characterization and acceptance tests below. |
+
+Where this plan conflicts with normative v2.3, stop and request architectural approval rather than changing behavior under the guise of refactoring. The plan's proposed clarifications reinforce existing §6.1 and §7.3 requirements. Exact paths and line ranges cited here refer to the baseline, not future locations.
+
+## 3. Scope, non-goals and invariants
+
+### 3.1 In scope
+
+- Decompose the runtime's wiring, event routing, foreground processing, private watch matching, control lane, worker re-entry, commitment dispatch, goal operations and forgetting orchestration.
+- Extract coherent information-label and audience-resolution policies into the appropriate existing subsystem.
+- Correct H1-P3 and the additional live-context/efference provenance defects.
+- Correct L1-P3 and extend protection to per-adapter output delivery.
+- Extract the retention sweep, preserving its atomicity and privacy guarantees.
+- Resolve M1-P3 in an independent commit and refresh L2-P3 when the GPU is available.
+- Update docs, execute regression gates and hand off for Pass 4.
+
+### 3.2 Out of scope
+
+- Phase 3 features, model replacement, new cognitive tiers or background agents, extra inference slots, new bridges or modalities, and changes to existing hardware budgets.
+- General rewrites of `sqlite_store.py`, the consolidator, MemoryMerger or the inference scheduler. Targeted storage changes needed for goal-label durability and sweep correctness are in scope.
+- Unrequested API, tool schema, prompt-format, model parameter, data-retention-policy or authorization-threshold changes.
+- Cosmetic decomposition of every large file; a line-count target is not an architectural invariant.
+
+Preserve the documented `CognitiveEngine` construction and public interface, including publicly accessed components (e.g. `engine.store`, `engine.goals`, `engine.output`), lifecycle hooks, event contracts and compatibility of existing databases. Private forwarding methods may temporarily remain where existing tests or internal callers require them. Do not expose new public APIs simply to preserve accidental private coupling.
+
+### 3.3 Architectural invariants (mandatory in every relevant subsystem)
+
+| ID | Requirement | Normative basis |
+|---|---|---|
+| I-01 | Every dynamic content-bearing input admitted to a model, worker, RAM window, persistence or output sink is code-labelled; unknown labels fail closed. | §6.1 |
+| I-02 | Visibility intersects, capture policy only tightens, taint is monotone, and expiry inherits the earliest applicable deadline. A clean restricted context or explicitly permitted retention transition is required to establish independence or relax a deadline. | §§6.1, 6.3, 7.3 |
+| I-03 | Prompt exposure, content dependency and control ownership remain separate. A content edge is not authority to cancel or approve an unrelated goal. | §7.3 |
+| I-04 | Stream admission, visibility and control authority remain separate predicates. Private watch parsing, traces, model context and delivery do not leak into the shared stream. | §§6.4, 8 |
+| I-05 | MCP dispatch is serialized with cancellation and purge through the existing atomic claim, goal-version check, exact grant/confirmation consumption and write-ahead accounting. A failed claim never dispatches. | §§6.2–6.3, 9 |
+| I-06 | Every delivery, including stream deltas and receipt replies, uses current authority. Obsolete audience revisions, aborts, purge fences and expired content prevent subsequent dispatch. Already released content cannot be recalled. | §§6.1, 9 |
+| I-07 | Goal, reminder, watch, action and worker lifecycle ownership remains authoritative and durable where policy permits. Late completions cannot resurrect cancelled, erased or superseded state. | §§5, 6.2, 7.3, 9 |
+| I-08 | Purge closure, content redaction, safe stubs, source-anchor eligibility, secure deletion and no-resurrection fences remain transactionally correct. NO_STORE leaves no durable content or stubs. | §7.3 |
+| I-09 | Maintain fixed prompt prefixes, Slot 0 responsiveness, Slot 2 preemption, strict worker/tool isolation and existing token/batch budgets. No model or network calls while holding a DB write transaction. | §§4, 6.3, 8–9 |
+| I-10 | Preserve receipt-grounded outputs and truthful uncertain outcomes. Playback cancellation remains distinct from cancellation of a reminder or durable commitment. | §9 |
+
+The architectural decision record for this refactor should explicitly apply I-01/I-02 to **goal summaries, pending confirmations, receipt text, watch metadata and worker handoffs**, not only STM/LTM fragments. I-06 applies to each dispatch to each adapter, not merely to the beginning of an engine output operation.
+
+## 4. Findings to remediate and characterize
+
+Use stable provisional IDs below until incorporated into the existing audit ledger. These are not a claim that Pass 4 has occurred or a reclassification of all previous findings.
+
+| ID | Evidence and baseline locations | Disposition |
+|---|---|---|
+| H1-P3 | Existing ledger: protected-owner exemption, untrusted goal descendants omitted from expiry wipe, orphan anchors, low-confidence owner assignment and missing labels on restart. | Blocking; fix in C2/C3. |
+| R-IF1 | Reproduced live: a tainted, expiring goal appeared in a clean executive prompt while the `executive_plan` trace reported `context_tainted=False`. Goal text is appended after the bundle's label calculation in `runtime/engine.py:2350–2478`; `executive/goals.py:1119–1141` exposes handles without corresponding labels. | Treat as an extension of H1-P3; fix in C2. |
+| R-IF2 | Deterministic helper-level reproduction: `_compute_efference_label` (`engine.py:3421–3487`) dropped taint, expiry and lineage of a previous tainted response when its new paraphrase had no meaningful token overlap. Full production-model generation was not tested. The token-overlap rule is a deliberate design (its docstring cites preventing unbounded taint/expiry/lineage "snowballs" across unrelated dialogue), so the correction changes conversational retention and approval behavior. | Invariant-touching; fix in C2 per decision D-G and cover integration paths. |
+| L1-P3 | Existing post-trace receipt reply cancellation window, `engine.py:3174–3252`. | Fix in C1. |
+| R-OUT1 | Reproduced with two test sinks: the first sink changed the audience roster while an emission was in progress; the second still received the old private content. `output/coordinator.py:403–560`. A check only at engine call sites is insufficient. | Invariant-touching; fix in C1. |
+| M1-P3 | Existing fixed-repeat backtracking defect in `mcp/builtin_servers/dev_readonly.py`; documented 6.67–8+ second stalls. | Fix in C4. |
+| L2-P3 | Earlier P2-10 GPU pass predates R6 probe improvements. | Operational gate in C14. |
+
+## 5. Target module ownership
+
+Paths below are proposed within `src/cat_ai/`. Existing package boundaries should be retained when they already own the domain. Final naming may vary without changing the ownership contract.
+
+| Owner / module | Responsibilities | Must not own |
+|---|---|---|
+| `runtime/engine.py` | Facade, composition integration, start/stop, event routing, existing public component access. | Individual stance behavior, persistence semantics, model-context assembly or per-adapter delivery policy. |
+| `runtime/wiring.py` | Construct and connect an `EngineComponents` object from configuration and explicit external dependencies. | Turn execution, a global mutable service locator, starting duplicate background loops. |
+| `runtime/turn_control.py` | Stream locks; task tracking; stream and goal abort registration, invalidation and cleanup; idle/shutdown coordination. | Domain authorization, changing durable goal status, swallowing cancellation. |
+| `runtime/turn_types.py` | Immutable turn identity/context snapshots and bounded phase-result types. | Hidden I/O or a general mutable engine-shaped object. |
+| `runtime/control_lane.py` | Verified Stage 0 shortcuts, cancellation and confirmation orchestration. | Unverified admission bypass; replacing registry claims or goal CAS. |
+| `runtime/perception_turn.py` | Foreground perception, allowed context request, STM/WM integration and perception-to-executive transition. | Direct write-tool authorization. |
+| `runtime/private_watch_lane.py` | Isolated owner-authorized watch context, matching and DM nudge orchestration. | Passing raw private prompts, reasoning or KV suffixes into ambient turns. |
+| `runtime/executive_turn.py` | Executive first pass, recall/thinking escalation orchestration, commitment isolation and stance routing. | Direct unaccounted tool calls, policy ownership. |
+| `runtime/stance_handlers.py` | Narrow shared stance/dispatch and receipt-result orchestration, used by foreground and eligible worker re-entry. | Implicit new goals or grants; pretending worker results are user instructions. |
+| `runtime/worker_reentry.py` | Validate asynchronous completion, fenced IDs, goal/version, job identity, provenance and audience revision; invoke appropriately constrained stance flow. | Worker execution or credential sharing; bypassing authoritative claims. |
+| `runtime/goal_ops.py` | Bridge model-proposed goal operations to `GoalManager` with verified identity, commitment and version checks. | Duplicating the goal state machine or storage logic. |
+| `runtime/forget_flow.py` | Ephemeral forget-command routing, authentication and orchestration of `PrivacyManager`. | Duplicating closure, transaction or erasure policy. |
+| `security/context_assembler.py` + focused `security/commitment_labels.py` if useful | Code-assigned fragment labels and aggregate label, provenance and restricted commitment-context policy. | Inferring provable independence from token matching; arbitrary new retention rules. |
+| Existing `security/policy.py` / audience resolver | Separate audience snapshot retrieval from pure admission/scope decisions. | Treating an identity claim as authorization without verification. |
+| Existing `executive/goals.py`, `executive/actions.py`, MCP registry | Authoritative goal/action lifecycle, CAS, exact grant usage and tool claims. | Delegating authority to model output or runtime routing. |
+| Existing `output/coordinator.py` | Authoritative release boundary for text, streaming, reminders and receipts. | Assuming an earlier engine check is still valid. |
+| `memory/privacy.py` + focused `memory/retention_sweep.py` | Public privacy orchestration and transaction-scoped sweep planning/application. | Network/model calls during a sweep; changing the meaning of explicit forget. |
+
+Dependency direction: facade → runtime lane/orchestrator → explicit domain services → infrastructure. Wiring constructs the graph but is not used as a runtime service locator. No extracted module imports `CognitiveEngine` solely to access its internals, receives the engine itself as a universal dependency, or requires a circular import. Public properties of the facade may delegate to the same underlying instances.
+
+### 5.1 Turn-state contract
+
+- `TurnContext`: frozen snapshot of percept, resolved identity, stream/situation, authorized scope snapshot, audience revision, immutable IDs and cancellation handle. The handle may be signalled externally; a frozen snapshot is not continuing authorization.
+- Phase result types: e.g. `PerceptionResult`, `ExecutiveContext`, `DeliberationResult`, `CommitmentResult`, `DispatchResult` (names illustrative). Carry explicit labels, provenance, scope and validity where relevant.
+- If `TurnState` is necessary, it is a small turn-local mutable carrier for genuine cross-phase changes, not a bag containing engine services, unrelated state or stale authority.
+- A fresh authorization/cancellation/fence check is required after the appropriate await points and at each external effect boundary; no phase result changes that requirement.
+
+### 5.2 Model invocation contract
+
+Use existing context abstractions where possible. A labelled fragment includes content, source/dependency IDs, the code-assigned `InformationLabel`, and an explicit logical origin. Assemble **the exact dynamic content rendered into the model invocation** plus the corresponding label, expiry, dependency/exposure IDs and audience revision as one result. Static trusted prefixes are separately classified, not unlabelled dynamic content.
+
+Apply the contract to foreground executive and perception, recalled memory, private watch calls, restricted commitment calls, worker re-entry and receipt-grounded calls. Exclude unauthorized or expired content before invocation; do not include it under a restrictive label as a substitute for read authorization. No ad hoc content-bearing block may be appended after assembly without recomputing the bundle and recording its exposure. Avoid duplicating prompt text or leaking raw content into traces when capture policy prohibits it.
+
+Conservative attribution does not mean every prompt exposure automatically grants a control relationship or that restricted commitments inherit irrelevant broad context. Unrestricted generation conservatively attributes all admitted fragments; durable commitments use a separately authorized restricted context or deterministic validation/construction proving independence.
+
+### 5.3 Delivery-authorization contract
+
+Introduce a typed internal authorization snapshot (e.g. `DeliveryAuthorization`) or extend the existing output request contract without breaking public callers. It carries destination and purpose, expected audience revision, effective label/expiry, explicit dependency IDs and applicable abort/lifecycle handles. This is a **claim to validate**, not a capability that stays valid indefinitely.
+
+The coordinator rechecks current policy/fences/expiry and applicable abort state before each actual adapter send, before each chunk and after awaited operations before further delivery or persistence. The adapter must validate at dispatch or atomically accept a guarded enqueue where supported. Document the linearization boundary: in-flight data already released to an external adapter may be irreversible; do not claim retroactive cancellation. Use cancellation-aware adapters and ensure invalidated requests never release subsequent chunks/sinks. Cancellation acknowledgements and reminders use appropriate lifecycle tokens rather than inheriting an already-aborted foreground turn's token. Delivery status changes require appropriate adapter acknowledgement.
+
+## 6. Approved implementation sequence (proposed commit series)
+
+Each C-number is an independently reviewable commit or a small named series when a single commit would be too large. The order is deliberate: failing invariants are first captured, corrected separately, and then protected through mechanical decomposition. Record the baseline and actual commit IDs in the audit evidence. Run the full warning-as-error suite and Ruff after **each** commit. A temporary strict xfail is acceptable only for an explicit, reproducible open defect with an issue ID and scheduled removal in its fix commit; unexpected passes fail CI. Never silently weaken an assertion or hide unrelated failures.
+
+### C0 — Freeze baseline and characterization tests [tests only]
+
+- Capture repository revision, dependency/Python versions, test results, public facade signatures/attributes, baseline prompt layouts, inference-call counts/budgets, storage effects, output routing, trace stages and worker/control lifecycles.
+- Cover the unexecuted early returns highlighted in the screenshot: foreground (~81 uncovered statements), worker completion (~65), observe-only after thinking escalation and recall escalation guards. Treat these counts as original coverage observations, not acceptance targets; re-measure with branch coverage.
+- Add deterministic characterization tests for all eight executive stances and both second-pass pathways, isolated commitment, normal/private/unknown audiences, no-store, goal/worker version changes and cancellation at relevant await points.
+- Add regression cases R-IF1, R-IF2, R-OUT1 and Pass 3 D1–D4, L1-P3 and M1-P3. Use controlled clocks, fake models/sinks and async barriers, not real sleeps for ordering. Characterization of known defective behavior is not an assertion that it is desirable.
+- Establish a comparison harness for unaffected behavior (ordered event/DB/trace/output effects and prompts with nondeterministic IDs/timestamps normalized). Avoid logging sensitive content from real conversations.
+- Produce the **branch-difference inventory** (moved here from C8) before any semantic fix. At baseline, the post-deliberation observe-only/escalate/commitment-isolation block exists in three copies (Pass 1 at `engine.py:2512–2631`, after thinking escalation at `2676–2784`, after recall escalation at `2920–3027`). The second-pass orchestration exists in two copies (thinking and recall escalation), and the comparable commitment/dispatch/receipt logic exists again in `_handle_worker_completed` (`4809–5574`). For each copy, record its location, the differences from the other copies (at minimum input labels/sources, active goal/version, summary defaults, recall/decision budgets, watch writes, receipt generation, capture policy, trace stages, abort and grant checks), and a provisional classification: intentional, suspected defect, or architect decision required. Known examples: only the first two copies update `safe_default_summary`; Pass 1 passes `active_goal_id=None` while later copies pass the active goal.
+- Use the inventory as a patch-site checklist: every C1–C3 semantic fix that touches a duplicated region must name every copy it changes (or justify why a copy is unaffected), and its tests must exercise each copy.
+
+**Exit:** baseline green except explicit strict xfails, every new defect independently reproduced, and branch/behavior inventory plus branch-difference inventory available. Existing resolved audit cases remain intact.
+
+### C1 — Correct guarded output and receipt cancellation [semantic fix; L1-P3 + R-OUT1]
+
+- Fix the immediate post-`record_trace` receipt-cancellation window, including purge-fenced receipt and goal IDs and successful/appropriate goal transition.
+- Implement §5.3 in the coordinator and adapters as applicable. Route all relevant engine output sites through the updated contract; inventory direct emissions, streaming, worker receipts, private watches, reminders and control replies, including bypass paths. The originally counted 19 `output.emit` sites are not the only release paths.
+- Preserve deterministic receipt validation and playback/reminder distinctions; prevent late durable efference from reintroducing erased information.
+
+**Exit:** cancellation during receipt trace produces no late reply and cannot resurrect goal state. Two-sink barrier test confirms a roster/capture change between sink sends blocks the second; test pre-dispatch purge, expiry, mid-stream change, authorized delivery/ack, stopped speech and cancellation acknowledgement. A sink already sent data is not counted as retroactively revoked. Remove corresponding xfails.
+
+### C2 — Correct labelled context and commitment provenance [semantic fix; R-IF1/R-IF2 + H1-P3]
+
+- Extend context assembly to include every dynamic fragment, notably active goal summaries/handles and pending confirmation text, worker results and receipts. Implement the §5.2 contract before extracting lane code.
+- Filter visibility, identity, fences, expiration and unclassifiable labels at entry. Apply the same result to prompt construction, aggregate label, dependency attribution and permissible traces.
+- Remove lexical-overlap-based label relaxation from `_compute_efference_label` **as decided under D-G**; conservative dependencies include all admitted content for unrestricted generation. Retain lexical detection only as a diagnostic or optimization trigger, never as a proof that content is independent. Because each efference copy inherits the prior efference copy still in the 8-turn window, this chains indefinitely: one tainted reply keeps the stream tainted (writes need confirmation) and keeps every later efference copy on the earliest inherited expiry (e.g. 1 day) for as long as the conversation continues. Add a measured test of this propagation and implement whichever bound D-G approves.
+- For durable commitments, ensure the resulting summary, arguments, watches, reminders and proposed grants are formed or deterministically validated within the authorized restricted context; do not relabel an unrestricted original. Any fallback summary must be freshly derived from eligible content or generic. A broad NO_STORE/tainted turn must not be granted an exemption merely because words differ.
+- Maintain authoritative owner guard: below the verified 0.80 identity floor, do not assign a claimed protected owner to the goal. Keep existing risk-specific tool floors intact.
+
+**Exit:** tainted live goal canary cannot enter a clean-labelled prompt; label and dependency checks cover each dynamic source; no expired goal rendered even before sweep. Paraphrased efference retains restrictions and lineage. Mixed visibility/capture/retention, clean isolated commitments, and worker/private/receipt re-entry tests pass. Measure prompt growth, additional model calls and retention reach without weakening I-01/I-02. Remove applicable xfails.
+
+### C3 — Correct durable goal retention and restart semantics [semantic fix; H1-P3]
+
+- Make active goal security metadata durable or conservatively reconstruct it on load. Preferred approach: persist the complete label needed for enforcement, linked to existing lineage, rather than only a boolean taint. A minimal schema migration is permissible with architect approval; if reconstruction is selected, demonstrate complete coverage of STM, LTM, anchor and derived-parent cases, including missing parents and mixed deadlines. Never map unknown metadata to a clean indefinite label.
+- If persistence changes, increment schema version as appropriate, implement atomic idempotent migration/backfill, update the normative schema diagram and test real legacy v3 databases. Document what happens to unclassifiable legacy active goals: fail closed/quarantine rather than guessing labels. No blanket deletion or automatic granting of renewed authority.
+- Include untrusted-derived goals in retention closure. An owner's tier alone cannot exempt content dependent on expiring untrusted sources. Follow the ledger: tombstone/wipe goals without independent surviving clean commitments; redact restricted summaries and sever expired dependencies on goals whose clean independent commitments survive.
+- Preserve authorized content-free anchors only for legitimate retained descendants; never mint indefinite anchors for expired untrusted material and remove orphaned anchors/edges. Reconcile orphaned awaiting-confirmation goals; cancel by default where authority is no longer evidenced, reopen only if a separately valid active commitment remains under existing policy. Rehydrate labels before making goal text available to rendering.
+- Synchronize RAM/in-flight state with committed sweep effects. Explicit forget remains distinct from ordinary expiration; preserve clean pre-existing owner goals that are parents of an expiring worker result, not descendants.
+- **Ordering exception (C12a before C3's sweep change):** C3 would otherwise add new goal-retention logic to the 1,659-line `sweep_expired_retention`, the function C12 exists to split. Before changing sweep behavior here, extract only the sweep's goal/commitment filtering phase (baseline `privacy.py:1378–1511`, including `_is_protected_owner` and the descendant collection at `2120–2131`) into a named phase function as a behavior-preserving commit, **C12a**, within the same transaction and with the C12 transaction contract. Then make the H1-P3 sweep fix in that phase. The rest of C12 follows later as planned. If C12a proves not to be separable without broader changes, record the trade-off in the audit evidence and make the fix in place.
+
+**Exit:** all D1–D4 cases plus R-IF1 pass both before restart and after restart. Day+2 untrusted canaries leave zero content-bearing bytes in isolated test DB/WAL/SHM after verified checkpoint, zero newly unauthorized permanent anchors, zero orphan anchors and zero untainted re-entry. Control-case clean goals, independently valid reminders/watches and correct grants survive. Test migration/rollback/reopen and late writers. Remove H1-P3 xfails. A label-storage migration is the only proposed durable schema change; adapt tests and docs if chosen.
+
+### C4 — Bound regex search [semantic fix; M1-P3; independent]
+
+- Recommended decision: use `google-re2` for non-literal code search. Verify availability for every supported Python/platform target: the ledger verified only the `cp314` Linux x86_64 wheel, while `requires-python = ">=3.12"` also requires prebuilt wheels (or an approved build path) for CPython 3.12 and 3.13, or an approved narrowing of `requires-python`, pin or constrain via project dependency policy, and disclose incompatibilities in tool documentation. For unsupported regex constructs return a clear validation error; do not silently fall back to CPython backtracking.
+- Keep literal search semantics; retain bounded input, file/byte counts, line length, pattern length, result caps and overall search budget. Account for pattern compilation and cumulative corpus work; a non-backtracking engine is not itself a total wall-time bound.
+- If dependency approval is declined, use the ledger's explicit AST-tightening option as an alternative only after empirical worst-case tests; do not combine both approaches by default.
+
+**Exit:** existing pathological patterns and repeated-chain variants terminate within the documented 2-second search budget on the supported test profile, cancellation does not leave runaway background work, normal literal/regex semantics and sandbox/path checks remain correct, invalid/unsupported expressions fail predictably. Record platform and measured latency; remove M1-P3 xfails.
+
+### C5 — Extract pure policies and audience resolution [mechanical]
+
+Move genuine pure label helpers and deterministic decisions into appropriate security modules. Split asynchronous scope retrieval (`_allowed_scopes_for_stream`) from pure evaluation; avoid placing database access in a supposedly pure helper library. Centralize read-entity checks without broadening them. Keep compatibility delegates for existing direct callers/tests as needed.
+
+**Exit:** identical corrected outputs, labels, source IDs, checks, errors and ordering; unit tests establish policy contracts. No engine import from domain services.
+
+### C6 — Extract wiring and turn control [mechanical]
+
+- Move the constructor's composition logic into `wiring.py` with explicit dependency injection. Preserve configuration defaults, injectable fakes, existing component identity, initialization and startup recovery order, and one-time callback registration.
+- Move stream locks, turn/goal abort registries, task tracking and `wait_idle` into `turn_control.py`. Keep a single authoritative lock/registry instance. Preserve unregister-in-finally behavior, cancellation propagation and shutdown semantics.
+
+**Exit:** identical public construction/property contracts, no lost tasks or orphan registrations at cancellation/shutdown, no duplicate startup, no changed lifecycle/lock ordering or scheduler admission. Test exception cleanup and concurrent streams/goals.
+
+### C7 — Introduce explicit phases inside the engine [mechanical]
+
+- Introduce §5.1 types and split the 1,587-line foreground function into perception, first executive pass, optional second pass, restricted commitment resolution and dispatch/receipt processing.
+- Preserve the exact timing of context snapshots and authorization refreshes, prompt suffix inputs, trace writes, goal association, abort registration, fences, error paths and resource budgets. Do not combine differing branches yet.
+- Extract comparable boundaries in worker re-entry without changing its authoritative job/goal validation.
+
+**Exit:** phase tests plus baseline comparison demonstrate identical unaffected behavior, including early returns; new tests cover all intermediate failure/cancel paths.
+
+### C8 — Consolidate repeated executive and stance policies [mechanical or separately approved fix]
+
+Start from the C0 branch-difference inventory, updated for C1–C3. Before merging, show that the semantic fixes landed in every copy, and give each remaining difference a final classification: intentional, an accidental defect already corrected, or an architect decision required.
+
+| Decision | Proposed resolution |
+|---|---|
+| Thinking vs. recall escalation | Share orchestration; recall rebuilds the bundle and recalculates visibility, label, budgets and exposure/dependency IDs. Thinking increases reasoning allocation with its existing allowed inputs. Preserve the specified one-step escalation and slot limits. |
+| Repeated post-deliberation / observe-only blocks | Share policy only after preserving distinct input semantics. No implicit creation, attachment or mutation of a goal from passive observation. |
+| Default summary after isolation | Derive from the isolated eligible request/context or an approved generic summary; never reuse restricted text from the discarded pass. |
+| `active_goal_id=None` vs. an existing goal | Explicitly distinguish no-goal, authorized existing-goal, and goal-created-this-turn cases. Preserve intentional lifecycle transitions; a worker cannot invent a new association. |
+| Worker vs. foreground handling | Share narrow commitment/dispatch/receipt helpers, not identity, admission or job lifecycle. Worker result is an untrusted or separately labelled observation, not a fresh instruction. |
+
+Do not change intentional branch differences just to reduce duplication. Any additional behavioral change discovered during this step receives a separate issue, test and semantic commit before the mechanical merge.
+
+**Exit:** exhaustive stance/second-pass matrix, prompt and effects comparison, no unauthorized new side effects/grants, both foreground and worker cases pass, architect approval for unresolved semantic choices.
+
+### C9–C11 — Move phases into runtime modules [mechanical series]
+
+- **C9:** extract control, perception and private watch lanes. Maintain verified control priority, audience separation and private-only inference boundaries.
+- **C10:** extract executive turn and narrow stance handlers; use explicit services for authorization, commitment resolution, claims and output. Keep fixed prefixes and calls to the existing inference queue.
+- **C11:** extract worker re-entry, goal operation bridge and forget orchestration. Preserve job identity/version and source checks, taint/expiry and verbatim coding output; defer goal status authority to `GoalManager`. Preserve exact grant semantics, write-ahead ledger and ephemeral forget behavior.
+
+**Exit (each):** green suite and comparison harness, no service locator/circular import or private access to another module's internals that bypasses its contract. All cancellation, recall, private-watch, worker and forget cross-lane tests pass. `engine.py` should become predominantly a front door; ~600 lines is an aspiration, not a gate.
+
+### C12 — Extract retention sweep planning and application [mechanical after C3]
+
+The goal/commitment filtering phase may already have been extracted as C12a (see C3). C12 extracts the remaining phases and must not reorder or change C12a's behavior.
+
+Retain `PrivacyManager.sweep_expired_retention` as public entry. Map existing read/write ordering and side effects before moving code. The new plan is a transaction-bound, typed description of IDs and dispositions (not copies of sensitive summaries). Where the existing algorithm depends on earlier modifications, represent those dependencies explicitly and prove equivalence or retain staged transactional application; do not move all reads ahead of writes blindly.
+
+Proposed phases:
+
+1. Capture the sweep clock and identify expired roots, retention classes and eligible descendants.
+2. Compute full transaction-aware dependency closure; distinguish content dependence from mere exposure and control ownership.
+3. Resolve dispositions: preserve, redact, tombstone/purge, minimal safety-stub transition, anchor create/update/removal, edge cleanup and affected RAM/lifecycle IDs. Handle overlapping roots and surviving clean/approved LTM without indiscriminate cancellation.
+4. Validate the `SweepPlan` (or ordered subplans) against the transactional snapshot. Apply all durable mutations, install/coordinate purge fences before a writer can repopulate affected IDs, and commit under the existing secure-deletion settings.
+5. After successful commit, synchronize RAM and notifications, then execute/verify WAL checkpoint per policy. If checkpoint is busy, retry/report incomplete rather than asserting forensic deletion. Never hold the transaction over model/network calls.
+
+**Transaction contract:** planning and application use the same connection and `BEGIN IMMEDIATE` write transaction or equivalent existing transaction ownership. No nested independent transactions, stale plan execution or interleaving writers. Rollback clears only newly installed provisional fences when safe under the same synchronization; preserve prior fences and any concurrent purge authority. No committed counters or RAM eviction from uncommitted plans. Handle cancellation/exception paths and failure after DB commit with explicit cleanup/recovery. Coordinate writer fence checks atomically with writes; an early RAM check alone is not sufficient.
+
+**Exit:** original corrected retention outcomes preserved for identical clocks/data, including SQL batching, NO_STORE, explicit forgetting and safety stubs. New tests cover empty/no-op, overlapping roots, partial redaction, surviving authorized LTM anchors, orphan cleanup, in-flight writers, duplicate sweeps, rollback fault injection before/after fence registration, post-commit cleanup failure and WAL busy behavior. Test actual storage contents and restart, not only row counts.
+
+### C13 — Documentation and architecture reconciliation [documentation/verification]
+
+- Update `ARCHITECTURE.md` §§6.1, 7.3, 9 and §12 as needed to clarify exact context admission, per-adapter release, and committed sweep contract; update schema only if C3 chose a migration. No revised retention durations, authority thresholds or cognitive model.
+- Update `SUBSYSTEM_ARCHITECTURE.md` diagrams, responsibilities, module/line references and dependency topology; document composition, phase boundaries, output and privacy transaction ownership.
+- Update `OUTSTANDING_ISSUES.md` with implementation commit IDs, evidence, test names and dispositions; keep audit status distinct from implementation status. Include the newly reproduced scenarios and any approved deviations.
+- Update `REMAINING_WORK.md` and README status; synchronize baseline revision and actual test count. Keep Phase 2 in close-out until all gates below pass.
+
+**Exit:** signed architectural diff with no unapproved normative drift or §14 scope creep; all pointers and documented responsibilities match code. Full tests, linter and reproducible regression evidence clean.
+
+### C14 — Live gate, Pass 4 and milestone [verification; not a refactor commit]
+
+Complete §8. Do not tag or push Phase 2 until the required evidence and user's explicit go-ahead, as stated in the existing close-out tracker.
+
+## 7. Minimum acceptance matrix
+
+The full existing suite is required; this matrix specifies the additional high-value tests, not a replacement for it. Name tests by behavior and record issue/commit IDs in the ledger.
+
+| Area | Required additional evidence |
+|---|---|
+| Context completeness | Inject each goal/confirmation/watch/worker/receipt fragment with unique taint/expiry/source ID; verify exact prompt exposure and aggregate label. Unauthorized/expired/unknown-label fragments cannot be rendered. |
+| Paraphrase and independence | No-overlap paraphrase retains prior dependencies; restricted clean invocation independently produces valid durable commitment; fallback cannot echo discarded broad context. Visibility conjunction and NO_STORE preserved. |
+| Goal retention and migration | D1–D4; live/restart, clean owner recalling untrusted belief, 0.60/0.78 impersonation, mixed dependencies, protected clean pre-existing goal, orphan confirmation and anchor; v3 DB compatibility if migration selected. |
+| Atomic output | Abort after trace; roster/capture revision between sinks and between chunks; source purge or deadline before dispatch; ack semantics; stale delivery cannot persist forbidden efference. |
+| Control and claim | Cancel before claim (zero tool invocations); cancel after claim (no further batch calls; uncertain external outcome accounted for); exact-once grant consumption; version mismatch; bounded eight-call batch. |
+| Workers | Out-of-order or stale job/result, cancel/purge/roster change before or during re-entry, multiple pending jobs, research taint, coding verbatim output, no credential or grant escalation. |
+| Turn phases | Early-return branch tests, observe-only after deeper reasoning, recall guard exits, each stance, exception cleanup, shutdown/idle and concurrent stream isolation. |
+| Privacy transaction | Expired root closure, independent survivors, anchor eligibility, safety-stub content, fault injection/rollback, late writer, checkpoint busy, restart and repeat sweep; zero raw canary bytes after successful verified test checkpoint. |
+| Tool boundedness | Documented fixed-repeat regressions plus ordinary code queries, unsupported syntax, literal mode, limits and cancellation. |
+| Structural contracts | Facade API/attribute compatibility, no engine-as-dependency, correct instances and ownership, no circular imports, no uncontrolled prompt growth or unexpected extra inference on unaffected paths. |
+
+Use deterministic fixtures with fake model responses, controllable clocks and barrier-controlled races; use real supported SQLite storage for transactional, migration and forensic tests. Keep live hardware and performance tests distinct from unit/integration proof. Collect actual branch coverage for moved guards; prioritize security and side-effect assertions over a single global coverage percentage.
+
+## 8. Definition of done and Phase 2 exit
+
+1. All original 462 tests (or justified explicit replacements preserving their claims) plus new regressions pass. Run from repo root in supported environment:
+   ```sh
+   .venv/bin/pytest -W error -q
+   .venv/bin/ruff check src tests
+   ```
+   No skipped safety tests, unresolved strict xfails, unexpected warnings or silent test weakening.
+2. H1-P3, M1-P3, L1-P3 and added invariant defects have reproducible closure evidence; docs reflect actual results, not merely planned fixes. Structural refactor preserves corrected baseline and leaves no unapproved schema/API/behavior drift.
+3. Refresh L2-P3 **only on the user's available idle RTX 4090**, with desktop VRAM below the documented threshold (~3,000 MiB) and no running `llama-server`. Use the existing trap-guarded harness and current R6-aware `cat-ai-probes --probe vram slot2_contention`; preserve held-out eval requirements. Record model, launch config, versions, commit, raw probe JSON, peak VRAM, slot contention, server-confirmed preemption, Slot 0 p50/p95 and VRAM after teardown. Require `passes_23_gib_gate`, `concurrent_slots_ok`, `preemption_server_confirmed` and `passes_500ms_p95_gate` to be true, plus restoration to desktop baseline. Earlier Wave 4A numbers (21.51 GiB, 15.38 ms, 36.83 ms p95) are historical evidence, not a fresh pass.
+4. Fresh-eyes **read-only Pass 4** audit against normative architecture, corrected behavior, prior ledgers and phase gates: required verdict **EXIT RECOMMENDED** with 0 Critical, 0 High, 0 invariant-touching Medium and at most 3 minor hygiene Medium findings under existing rule. Do not invent a pass verdict. Reopen only concrete failures/invariant violations with reproduction; unrelated cosmetic improvements go to later backlog.
+5. After user approval, commit/push/tag Phase 2 per project release process. Phase 3 entry begins only after the close-out record is complete.
+
+## 9. Decision register (approval requested, not assumed)
+
+| Decision | Recommendation | Consequence / alternative |
+|---|---|---|
+| D-A: ordering | Approved semantic corrections before sensitive deduplication, then mechanical extraction. | Reduces compounded regressions; adds several small commits vs. screenshot's one per step. |
+| D-B: durable goal labels | Persist complete enforceable label with an explicit minimal migration if needed. | Schema version/legacy compatibility work is necessary. Reconstruction may avoid migration but must meet the same conservative guarantees; unknown labels fail closed. |
+| D-C: broad vs. restricted generation | Conservative lineage for unrestricted outputs; use genuinely independent restricted context for durable commitments. | Potential additional context/model work or shorter retention; measure against existing budgets, never weaken labels for speed. |
+| D-D: second pass and goal association | Preserve semantic distinctions as in C8. | Do not merge mismatches until documented and approved. |
+| D-E: regex engine | Adopt RE2 subject to dependency/platform compatibility check. | Introduces a dependency and rejects unsupported constructs; AST alternative only with measured proof. |
+| D-F: target size/module names | ~600-line engine is non-binding; domain ownership is binding. | A larger cohesive facade is acceptable; avoid artificial thin-wrapper proliferation. |
+| D-G: efference taint propagation (R-IF2) | Adopt conservative inheritance for unrestricted efference (consistent with `ARCHITECTURE.md` §7.3 `min(E(x))`), with an explicit, approved bound on transitive propagation rather than token-overlap relaxation. | Without a bound, one tainted reply keeps a stream tainted and short-lived indefinitely: more confirmation prompts for owner writes and shorter retention of ordinary dialogue. This changes retention and approval behavior, so it is an exception to §3.2's "no data-retention-policy changes" and needs explicit approval. Any bound must not let content still in the window shed its restrictions. Alternative: keep the current overlap rule as a documented deviation and close R-IF2 another way. |
+| D-H: C12a before C3 sweep fix | Extract the sweep's goal/commitment filtering phase (behavior-preserving) before adding H1-P3 retention logic to it. | Small ordering exception to D-A; the H1-P3 change is then reviewable in isolation. Alternative: fix in place and accept a harder C3 review. |
+
+## 10. Implementation handoff
+
+Begin with C0 and the issue/test inventory. Report the baseline/test results, decision register and semantic diffs at review boundaries. Stop for user/architect approval if a contract conflict, schema decision, newly discovered intentional branch difference, unsupported dependency or live-hardware blocker arises. Continue independent mechanical work only when it cannot prejudge the unresolved decision.
+
+This plan intentionally leaves the cognitive architecture, Phase 3 scope and current external contracts intact. It changes runtime ownership and makes the existing security/retention requirements enforceable at their true boundaries. It is based on a static review plus the prior independently reproduced scenarios and test run; no source code has been modified, implementation choices are proposals, and live GPU results have not been revalidated.

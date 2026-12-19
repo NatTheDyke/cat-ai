@@ -1,0 +1,116 @@
+# Phase 2 Refactor — C0 Baseline Record & Branch-Difference Inventory
+
+**Plan:** [phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md), step C0 (tests only)  
+**Status:** In progress. This inventory and the tests listed in §5 are done; residual gaps are listed in §6.  
+**Line numbers** refer to the baseline revision below, not to later locations.
+
+## 1. Baseline record
+
+| Item | Value |
+| :--- | :--- |
+| Revision | `a41093902c46015ff007570c36d73126d8cb5e5d` (`main`, clean) |
+| Interpreter / platform | CPython 3.14.10, Linux x86_64, SQLite 3.55.0 |
+| Key dependencies | pydantic 2.14.4, httpx 0.29.0, httpcore 1.0.9, aiosqlite 0.22.1, sqlite-vec 0.1.9, fastembed 0.10.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.8 |
+| Baseline suite | `462 passed` under `.venv/bin/pytest -W error -q`; `ruff check src tests` clean |
+| With C0 tests | `487 passed, 13 xfailed` (all xfails strict); `ruff check src tests` clean |
+| Line coverage (statements) | `engine.py` 1625/2012 (81%) at baseline → 1642/2012 with C0 tests; `privacy.py` 899/1015 (89%) |
+| Branch coverage (arms, `sys.monitoring` BRANCH_LEFT/RIGHT + `co_branches()`) | `engine.py` 1827/2984 (61%; ~64% excluding compiler-generated `__annotate__`); `privacy.py` 752/1118 (67%) |
+
+Line coverage overstates protection of the guard paths: most untaken branch arms are individual disjuncts of fail-closed `or` chains (`aborted or turn_abort.is_set() or any_parent_fenced(...)`). The largest gaps are `_handle_worker_completed` (259 untaken arms), `_handle_perception_and_executive` (194) and `sweep_expired_retention` (223).
+
+## 2. Duplicated regions
+
+| Region | Copies (baseline lines) |
+| :--- | :--- |
+| **A. Post-deliberation block** (observe-only → escalate/recall deferral → commitment isolation → `_apply_goal_ops` → watch proposals) | A1 Pass 1 `engine.py:2512–2631`; A2 after thinking escalation `2680–2783`; A3 after recall escalation `2924–3026` |
+| **B. Second-pass orchestration** (deliberate → abort/fence check → trace → block A) | B1 thinking escalation `2633–2783`; B2 recall escalation `2787–3026` |
+| **C. Commitment / dispatch / receipt** | C1 foreground `ExecuteToolsOutput` `3056–3252`; C2 foreground tool-free reply `3367–3414`; C3 worker re-entry tools `5305–5501`; C4 worker re-entry tool-free reply `5503–5567` |
+| **D. Entity read filter** `_can_read_entity` (nested closure) | D1 `engine.py:2427`; D2 `5094` |
+
+## 3. Reachability finding: goal-bearing branches of A2/A3
+
+Pass 1 defers goal creation for `escalate_think` / `request_more_memory` (H4). B1 runs only when the current output is `EscalateThinkOutput`, and B2 only when it is `RequestMoreMemoryOutput`. So in the normal flow, **`active_goal` is always `None` and `goal_created_here` is `False` inside A2 and A3**, which makes every branch there that reads them unreachable:
+
+- A2/A3 observe-only: `active_goal_id=active_goal.goal_id if active_goal is not None else None` always yields `None`; the "complete goal created here" block (`2698–2705`, `2942–2949`) never runs.
+- B1/B2 fence sets `esc_fence_ids` / `mem_fence_ids` reduce to `broad_source_ids`; `existing_goal=active_goal` passes `None`.
+
+**Exception — new defect R-ISO1.** `_isolate_durable_commitment_if_needed` (`3571–3648`) returns the restricted re-deliberation's output **without re-dispatching its stance**. If the restricted pass returns:
+
+- `observe_only`: A1 continues into `_apply_goal_ops` and creates a goal, contradicting A1's own rule "Never create a new GoalRecord on ObserveOnlyOutput". No later branch completes it, so an **orphaned `active` goal** (with summary) stays in RAM and SQLite and appears in later `active_goals_block`s.
+- `escalate_think` / `request_more_memory`: a goal is created **before** the second pass (contrary to H4), and A2/A3's goal-bearing branches become reachable. With a deeper `observe_only`, the goal is created and then marked `completed`.
+
+Both cases are reproduced as strict xfails (`test_r_iso1_*` in `tests/test_c0_known_defects.py`). The duplicate `if clean_res.aborted:` branch at `3638–3641` returns the same value on both arms (harmless). **Proposed disposition:** add R-ISO1 to plan §4; fix in C2 (commitment provenance) by dispatching the restricted pass's stance through the same block A as a fresh Pass-1 output.
+
+## 4. Difference table
+
+Classification: **I** intentional · **U** unobservable (dead or no effect; safe to merge) · **D** suspected defect · **A** architect decision required.
+
+### 4.1 Block A copies (A1 / A2 / A3)
+
+| Dimension | A1 | A2 | A3 | Class | Evidence / note |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| `safe_default_summary` update in escalate/recall branch | yes | yes | **no** | U | The A3 value only feeds the fallback clarify, which never reads it. Pinned: `esc_then_respond` / `esc_then_rmm_then_respond` keep "C0 esc summary"; `rmm_then_respond` keeps "C0 rmm summary". |
+| Observe-only `active_goal_id` | `None` | goal-or-`None` | goal-or-`None` | U (R-ISO1 aside) | §3. |
+| Observe-only completes a goal created this turn | n/a | yes | yes | U (R-ISO1 aside) | §3. |
+| `commitment_ephemeral` before isolation | computed with `broad_is_ephemeral` | inherited from A1 | inherited | I | Recomputed after isolation in all copies with `broad_is_ephemeral and not commitment_isolated`. |
+| `_apply_goal_ops(existing_goal=...)` | omitted | `active_goal` | `active_goal` | U | Always `None` outside R-ISO1. |
+| Isolation `budget` argument | `budget` | `deep_budget` | `reentry_budget` | I | Restricted pass reuses the active pass's thinking budget. |
+| Fence set after isolation | `broad_source_ids` | `esc_fence_ids` | `mem_fence_ids` | U | Equal to `broad_source_ids` outside R-ISO1; A3's `broad_source_ids` are the *recomputed* post-recall IDs. |
+| Inputs to isolation (`broad_bundle`, `commitment_bundle`) | Pass-1 bundles | Pass-1 bundles | **rebuilt** post-recall bundles | I | Recall adds fragments; the bundles must be rebuilt. |
+
+### 4.2 Second-pass copies (B1 thinking / B2 recall)
+
+| Dimension | B1 | B2 | Class | Note |
+| :--- | :--- | :--- | :---: | :--- |
+| Context bundles | reused | rebuilt (`purpose="executive_reentry_memory"`), then label permitted/not-expired check | I | B2's new fragments need fresh labels, taint and exposure IDs. |
+| Taint recomputation | no | yes (`compute_turn_taint` + labelled taint) | I | B1 adds no inputs. |
+| Audience-revision checks | none before deliberation (relies on stream abort via `configure_stream`) | before and after `escalate_recall` | A | B1 depends on `_abort_stream_turns` firing on every revision bump; B2 checks explicitly. A merged helper should keep the explicit check (fail-closed either way). |
+| Thinking budget | `thinking_budgets["complex"]` (768) | `select_thinking_budget(..., is_reentry=True)` | I | |
+| `recalled_snippets` cap | `[:8]` | `[:14]` | I | B2 adds up to 6 fragments. |
+| `extra_note` | "Deeper pass requested (...)" | none | I | |
+| Trace stage / payload | `executive_escalated_think`; **no** `context_tainted` / `taint_sources` | `executive_reentry_memory`; includes both | D (minor) | Trace schema drift; harmless to enforcement. Decide in C8 whether B1's trace gains the fields (trace content change, not a merge prerequisite). |
+| Pass-1 trace extra field `input_trimmed` | — | — | D (minor) | Only `executive_plan` records `input_trimmed`. Same C8 trace-schema decision. |
+| Chaining | B1 may be followed by B2 (escalate → request_more_memory → final) | B2 never followed by B1 | I | One turn can make three executive calls (plus restricted passes); each escalation kind is still single-step. Plan wording "one-step escalation" should say "one step per kind". Pinned: `esc_then_rmm_then_*`. |
+| Repeated escalation after the second pass | fallback clarify | fallback clarify | I | Pinned: `esc_then_esc_fallback`, `rmm_then_rmm_fallback`, `rmm_then_esc_fallback`, `esc_then_rmm_then_rmm_fallback`. |
+
+### 4.3 Commitment / dispatch / receipt (foreground C1–C2 vs worker C3–C4)
+
+| Dimension | Foreground | Worker re-entry | Class | Note |
+| :--- | :--- | :--- | :---: | :--- |
+| Goal operations | `_apply_goal_ops`, cancel handles, watch proposals, isolation | none | I | A worker cannot create, continue or cancel goals. |
+| Stances handled | all eight | `observe_only`, `execute_tools`, else tool-free | A | `ack_and_work` / `escalate_think` / `request_more_memory` on re-entry fall into the tool-free branch: a streamable reply is emitted, no new worker is dispatched, and with no reply the worker `summary` is used. Confirm intended before C10 shares handlers. |
+| Per-call liveness check | `refresh_goal_from_store` only when not `commitment_ephemeral`; status + version | `_goal_still_active_for_reentry()` every call | I | Ephemeral foreground goals have no store row to refresh. |
+| Tool-call label | writes: `commitment_label`; reads: broad label | `combine(effective_label, resume_bundle)` for all | I | Workers are untrusted re-entry. |
+| Pre-emit re-check (`turn_abort`, fences, audience revision) | **missing** on C1 receipt (L1-P3); C2 checks abort + fence but not revision before emit | present on C3 and C4 | D | L1-P3 (C1); revision is also checked inside `OutputCoordinator.emit`, which R-OUT1 shows is checked only once per emission (C1). |
+| Efference label | C1: `receipt_label` if isolated else `_compute_efference_label`; C2: `_compute_efference_label` | `combine(effective_label, resume_bundle)` | D | Foreground uses the lexical-overlap rule (R-IF2, D-G). |
+| Goal status after tools | completed if any SUCCEEDED and none UNKNOWN; **cancelled only if `goal_created_here`** and all DENIED/FAILED/CANCELLED; no explicit `awaiting_confirmation` | `awaiting_confirmation` on open confirmations; else completed / cancelled (regardless of origin) / active | A | Foreground `awaiting_confirmation` is set by `MCPRegistry` → `GoalManager.register_confirmation` (`goals.py:1256`), not by the engine; the cancel rule is asymmetric. Record in C8 before sharing. |
+| Receipt context | isolated receipt history/recall when `commitment_isolated` | worker block + window | I | |
+
+### 4.4 Entity read filter (D1 / D2)
+
+Both closures call `self.policy.can_read_resource(entity_id, permission_tier=..., speaker_person_id=...)`; D1 computes `_effective_read_tier(...)` for the current speaker, D2 for the goal owner's resolved identity. **I**: centralize in C5 with the tier as an explicit argument, without broadening either.
+
+## 5. C0 tests added (tests only, no `src/` changes)
+
+| File | Contents |
+| :--- | :--- |
+| `tests/test_c0_known_defects.py` | 13 strict xfails asserting correct behavior: R-ISO1 (×2), L1-P3, R-OUT1, R-IF1, R-IF2, M1-P3, H1-P3 D1/D2 owner guard (×2), D1/D2 sweep (×2), D3, D4. Each was run with `--runxfail` to confirm it fails at its defect assertion, not in setup. |
+| `tests/test_c0_facade_contract.py` | `CognitiveEngine.__init__` signature, public methods, public component attributes, shared-instance wiring, single bus subscriptions, and private members existing tests use (compat delegates). |
+| `tests/test_c0_turn_characterization.py` | 15 stance / second-pass scenarios with pinned ordered effects and golden prompts; 6 fail-closed guard exits (purge during Pass 1, during the deep pass, during and after `escalate_recall`; roster change during the deep pass and during `escalate_recall`). |
+| `tests/c0_effects.py` | Comparison harness: ID-normalized ordered effects (traces + stance, goals, RAM goals, actions, confirmations, watches, emitted text, executive call count) and normalized prompt capture. |
+| `tests/golden/c0_turn_prompts.json` | Normalized slot 0 / slot 1 prompts per scenario (system prompts stored once by digest). Regenerate only with `C0_UPDATE_GOLDEN=1` and review the diff. |
+
+**Patch-site checklist for C1–C3.** Any semantic fix to a duplicated region must change, or justify skipping, every copy in §2:
+
+- L1-P3 / guarded emit: C1 receipt emit (`3238`), C2 reply emit (`3400`), the fallback clarify emit (`3037`), the ack emit (`3308`), and C3/C4 (already re-checked; move them to the shared contract).
+- R-IF1 goal-block labelling: Pass-1 prompt (`2451`), B1 and B2 (which reuse `goals_block`), isolation re-deliberation (`3613`), receipt (`3132`), worker re-entry (`goals_block` and `5358`).
+- R-IF2 efference label: C1 (`3226`), ack (`3297`), C2 (`3389`).
+- R-ISO1: A1, A2 and A3 isolation call sites.
+
+## 6. Residual C0 gaps (next C0 increment)
+
+- Worker re-entry characterization: per-stance effects and guard exits (claim rejection, goal/version change, audience change, fence during deliberation, tool batch, receipt).
+- Foreground `ExecuteToolsOutput` mid-batch guards (goal version change and fence between calls), `AckAndWorkOutput` pre-submit re-verification, `_apply_goal_ops` `continue` / narrowing paths.
+- Audience matrix for one representative stance: `private_dm`, `complete_member_list`, `partial_unknown`, `NO_STORE`, PRIVATE_ONLY redirect to `dm:<speaker>`, and isolation success (`execute_tools` restricted pass).
+- `sweep_expired_retention` characterization ahead of C12a (goal/commitment filtering phase).
+- Branch-coverage tooling is a scratch `sys.monitoring` plugin, not yet in the repository.
