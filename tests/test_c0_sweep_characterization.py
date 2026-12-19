@@ -29,7 +29,9 @@ C3 changed those rows deliberately, after C12a landed against this test: a prote
 goal derived from the expiring untrusted root is now redacted in place (summary cleared, version
 bumped) while an independent watch, reminder or executed action still refers to it, and wiped
 otherwise. Either way it loses its pending confirmations, unexecuted actions and efference rows
-(`REDACTED_GOALS`; `two_hop_owner` moved to `WIPED_GOALS`).
+(`REDACTED_GOALS`; `two_hop_owner` moved to `WIPED_GOALS`). The C3 follow-up wipes watches and
+reminders derived from the untrusted root whoever owns them (`src_household` moved to
+`WIPED_WATCH_REMINDER`); those attached to a goal only by its id are not derived from the root.
 """
 
 from __future__ import annotations
@@ -393,16 +395,23 @@ EXPECTED_ACTIONS = {
 }
 EXPECTED_CONFIRMATIONS = ["trusted_edge_on_owner_goal"]
 
-# Watches/reminders survive if either their own owner or their goal's owner is protected.
+# Watches/reminders survive if either their own owner or their goal's owner is protected,
+# unless they derive from the untrusted root itself (C3 follow-up: `src_household`).
 SURVIVING_WATCH_REMINDER = [
     "owner",
     "household",
     "own_owner_on_guest_goal",
     "own_untrusted_on_owner_goal",
-    "src_household",
     "control",
 ]
-WIPED_WATCH_REMINDER = ["guest", "untrusted", "unregistered", "none", "src_untrusted"]
+WIPED_WATCH_REMINDER = [
+    "guest",
+    "untrusted",
+    "unregistered",
+    "none",
+    "src_untrusted",
+    "src_household",
+]
 
 EXPECTED_REPORT = {
     "stm_purged": 10,
@@ -412,8 +421,8 @@ EXPECTED_REPORT = {
     "actions_purged": 9,
     "actions_redacted_stubs": 1,
     "confirmations_deleted": 9,
-    "watch_items_purged": 5,
-    "reminders_purged": 5,
+    "watch_items_purged": 6,
+    "reminders_purged": 6,
     "traces_purged": 0,
     "anchors_removed": 0,
 }

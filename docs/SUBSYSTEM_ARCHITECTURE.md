@@ -1,7 +1,7 @@
 # `cat-ai` — As-Built Subsystem Architecture, Layouts & Behavioral Reference
 
 > **Specification Baseline:** Normative v2.3 ([ARCHITECTURE.md](ARCHITECTURE.md))  
-> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 4` since Phase 2 refactor C3, 38 Python source modules across 13 packages, 19 test suites / `462` tests)  
+> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 5` since the Phase 2 refactor C3 follow-up, 38 Python source modules across 13 packages, 19 test suites / `462` tests)  
 > **Hardware Target:** Profile A Default — Single NVIDIA RTX 4090 (`24.00 GiB`) running `Qwen3-30B-A3B-Q4_K_M` on `/usr/bin/llama-server` across 3 pinned unified-KV slots (`id_slot = 0, 1, 2`) + CPU-only `BAAI/bge-small-en-v1.5` ONNX embeddings (`0.00 GiB` VRAM)  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
@@ -114,7 +114,7 @@ flowchart TB
 
 ### 1.2 Startup Recovery & Graceful Shutdown (`main.py`, `engine.py`)
 - **Startup (`CognitiveEngine.start()`):**
-  1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 4`.
+  1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 5`.
   2. Bootstraps static personas (`config/security.yaml`) into `persons` / `person_identities`.
   3. Restores `WorldStateManager` (`stream_situations` + `observed_entities`), `AttentionAgendaManager` (`watch_items`), `GoalManager` (`goals`, `preapproved_grants`, `pending_confirmations`), and `PersonalMcpServer` (`reminders`, recovering `due` / overdue timers with fence & visibility revalidation).
   4. Runs `MCPRegistry.reconcile_startup_unknowns()` to transition crashed `EXECUTING` actions to `OUTCOME_UNKNOWN` and execute read-only `reconciliation_hint` probes where permitted.
@@ -391,7 +391,7 @@ flowchart TB
     STM2 & BEL & EP --> EXP2
 ```
 
-### 9.2 SQLite `SCHEMA_VERSION = 4` Physical Store (`memory/sqlite_store.py`, `5,069` lines)
+### 9.2 SQLite `SCHEMA_VERSION = 5` Physical Store (`memory/sqlite_store.py`, `5,069` lines)
 All durable state lives in **one** transactional SQLite WAL database (`16` relational tables + `2` `FTS5` virtual tables with `secure-delete=1` + `2` `sqlite-vec` `vec0` 384-dim cosine virtual tables):
 - **Core Relational Tables:** `persons`, `person_identities`, `person_relationships`, `short_term_events`, `belief_assertions`, `ltm_episodes`, `source_anchors`, `derivation_edges`, `goals`, `preapproved_grants`, `action_grant_claims`, `action_records`, `pending_confirmations`, `watch_items`, `observed_entities`, `stream_situations`, `reminders`, `cognitive_traces`, `trace_context_events`.
 - **`sqlite-vec` Transaction Discipline:** `vec0` tables with `TEXT PRIMARY KEY` use explicit `DELETE` + `INSERT` inside `BEGIN IMMEDIATE` transactions (avoiding `sqlite-vec 0.1.9` `INSERT OR REPLACE` constraint errors), progressive KNN oversampling (`max(limit*8, 64) -> 512 -> 4096`), and deterministic `None -> distance=1.0, score=0.0` sorting.
@@ -410,7 +410,7 @@ All durable state lives in **one** transactional SQLite WAL database (`16` relat
 ### 9.5 `PrivacyManager` — Ephemeral Forget, Fixed-Point Purge & Retention Sweeps (`memory/privacy.py`, `2,759` lines)
 - **Always-Ephemeral Forget Ingress:** `FORGET_REQUEST` utterances stay in RAM during resolution and are RAM-evicted on every branch (matched, unmatched, low-confidence, denied), never writing raw forget-command secrets to SQLite.
 - **Direct-Authorship Root Authorization & Fixed-Point Closure:** `authorize_forget_roots` checks direct `speaker_person_id` / `author_person_id` / `owner_person_id` (never transitive ancestry). `purge_events` installs in-RAM **Purge Fences**, computes fixed-point closure across `derivation_edges` and FK relations (`<= 500` SQL parameter chunking), wipes/tombstones STM, FTS5, `belief_assertions`, `ltm_episodes`, `ltm_episodes_fts`, `belief_assertions_vec`, `ltm_episodes_vec`, goals, watches, reminders, confirmations, and exposed `cognitive_traces` (`trace_context_events`), converts executed allowlisted actions into content-free **Decision 2 safety stubs** (`redacted_reason="erased_source"`, exact `safe_stub_verified_resources` only when `state != FAILED`), deletes obsolete edges + orphan `source_anchors`, and verifies **`PRAGMA wal_checkpoint(TRUNCATE)` (`busy == 0`)**—leaving `0` leaked text or float32 vector bytes in `.db`, `.db-wal`, and `.db-shm`.
-- **Retention Expiration (`sweep_expired_retention`):** Expires raw STM on tier clocks while preserving authorized surviving LTM + content-free `source_anchors`; cascades expiring LTM into derived STM efference copies (`H3`); sweeps ephemeral worker trace anchors (`R8`) and unexecuted untrusted proposals/confirmations (`M2-P2`). Since Phase 2 refactor C3 (`H1-P3`), goals descending from an expiring untrusted, tainted or guest root are wiped regardless of the owner's tier, or redacted in place while an independent clean commitment still refers to them; `awaiting_confirmation` goals left without confirmations are cancelled.
+- **Retention Expiration (`sweep_expired_retention`):** Expires raw STM on tier clocks while preserving authorized surviving LTM + content-free `source_anchors`; cascades expiring LTM into derived STM efference copies (`H3`); sweeps ephemeral worker trace anchors (`R8`) and unexecuted untrusted proposals/confirmations (`M2-P2`). Since Phase 2 refactor C3 (`H1-P3`), goals descending from an expiring untrusted, tainted or guest root are wiped regardless of the owner's tier, or redacted in place while an independent clean commitment still refers to them; reminders and watch items descending from such a root are wiped whoever owns them; `awaiting_confirmation` goals left without confirmations are cancelled. Expired anchors of untrusted authors are processed even when their only descendants are commitments (the v5 migration marks pre-fix leftovers expired once).
 
 ---
 

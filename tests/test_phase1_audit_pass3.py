@@ -1161,10 +1161,26 @@ async def test_h4_public_watch_and_window_derivative_purge_vs_guest_retention_pr
             for t in engine.world_state.get_recent_turns("room:living_room", limit=20)
         )
 
-        # Owner Alice's reminder, active goal, and WatchItem ALL SURVIVE in RAM AND SQLite!
-        assert any(owner_rem_text in r.text for r in engine.personal_mcp._reminders.values())
-        assert any(owner_rem_text in r.text for r in await engine.store.list_reminders(owner_person_id="alice"))
-        assert owner_watch.watch_id in engine.agenda._items
+        # C3 follow-up: Alice's reminder and WatchItem are derived from Charlie's expiring message,
+        # so the sweep wipes them from RAM and SQLite rather than exempting them for her tier.
+        # The WatchItem names his message as its source event. The reminder hangs off the goal
+        # below (and its creating action was labelled with his message: `delay_sec` was not
+        # grounded in her request while he was in the window), so it is in the same lineage.
+        assert not any(owner_rem_text in r.text for r in engine.personal_mcp._reminders.values())
+        assert not any(
+            owner_rem_text in r.text
+            for r in await engine.store.list_reminders(owner_person_id="alice")
+        )
+        assert owner_watch.watch_id not in engine.agenda._items
+        async with engine.store.read_conn.execute(
+            "SELECT COUNT(*) FROM watch_items WHERE description = ? AND tombstoned_at IS NULL",
+            (owner_watch_text,),
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0
+        async with engine.store.read_conn.execute(
+            "SELECT COUNT(*) FROM source_anchors WHERE source_id = ?", (str(p_guest.percept_id),)
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0  # nothing anchors his message any more
         # C2 commitment provenance: Charlie (guest) is in Alice's window and the model's summary
         # "ALICE_SURVIVING_GOAL_909" is not grounded in her request, so the goal is stored with
         # her request as its summary, owner-owned, but labelled with Charlie's message among its

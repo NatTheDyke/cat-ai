@@ -153,6 +153,9 @@ class _UntrustedStageResult:
     redact_goal_ids: set[str]
     # Non-approved_ltm efference copies attached to those goals by goal_id.
     wipe_efference_ids: set[str]
+    # C3 follow-up: untrusted-derived reminders and watch items (supersets of those passed in).
+    wipe_watch_ids: set[str]
+    wipe_reminder_ids: set[str]
     # Expiring untrusted roots and every descendant reached from them.
     untrusted_nodes: set[str]
 
@@ -171,8 +174,8 @@ class _CommitmentRetentionPhase:
     - The untrusted-root stage (`untrusted_root_stage`): actions and confirmations descending
       from an expiring untrusted, tainted or guest root are wiped (unexecuted) or redacted
       (executed) even on a protected owner's goal. Since C3 (H1-P3) goals descending from such
-      a root are handled there too (`untrusted_goal_stage`): an owner's tier no longer exempts
-      them.
+      a root are handled there too (`untrusted_goal_stage`), and reminders and watch items
+      descending from one are wiped: an owner's tier no longer exempts them.
 
     Every query runs on the sweep's own connection, inside its single transaction.
     """
@@ -313,12 +316,12 @@ class _CommitmentRetentionPhase:
         """
         H1-P3 (C3): decide the fate of live goals descending from an expiring untrusted root.
 
-        Such goals reach here only when their owner is protected (any other owner's goal was
-        already wiped by the owner-tier filter). The owner's tier no longer exempts them. A goal
-        is kept, as a redacted stub, only while an independent clean commitment still refers to
-        it: an executed, unredacted action, a reminder or a watch item that is live, not being
-        wiped, and not itself derived from the expiring untrusted lineage. Any other such goal
-        is wiped.
+        Such goals usually reach here only when their owner is protected (any other owner's
+        goal was already wiped by the owner-tier filter). The owner's tier no longer exempts
+        them. A goal is kept, as a redacted stub, only while an independent clean commitment
+        still refers to it: an executed, unredacted action, a reminder or a watch item that is
+        live, not being wiped, and not itself derived from the expiring untrusted lineage. Any
+        other such goal is wiped.
 
         Returns `(wipe_goal_ids, redact_goal_ids)`.
         """
@@ -405,10 +408,18 @@ class _CommitmentRetentionPhase:
         efference copies: the context they were proposed or said in has expired, so they no
         longer evidence authority.
 
-        The returned action and confirmation wipe sets are supersets of those passed in.
+        Reminders and watch items derived from that lineage are wiped whoever owns them: those
+        reached by derivation edges, and those whose `source_event_id` is an expiring root or
+        one of its descendants. A wiped goal's reminders and watch items go with it. They are
+        decided before the goals, so an untrusted-derived reminder or watch never keeps a goal.
+
+        The returned action, confirmation, watch and reminder wipe sets are supersets of those
+        passed in.
         """
         wipe_action_ids = set(wipe_action_ids)
         wipe_conf_ids = set(wipe_conf_ids)
+        wipe_watch_ids = set(wipe_watch_ids)
+        wipe_reminder_ids = set(wipe_reminder_ids)
         untrusted_expiring_roots: set[str] = set()
         for r in expired_stm_rows:
             eid = str(r[0])
@@ -458,6 +469,8 @@ class _CommitmentRetentionPhase:
         untrusted_cand_actions: set[str] = set()
         untrusted_cand_confs: set[str] = set()
         untrusted_cand_goals: set[str] = set()
+        untrusted_cand_watches: set[str] = set()
+        untrusted_cand_reminders: set[str] = set()
         extra_trace_ids: set[str] = set()
         untrusted_nodes: set[str] = set(untrusted_expiring_roots)
         if untrusted_expiring_roots:
@@ -465,9 +478,40 @@ class _CommitmentRetentionPhase:
             untrusted_cand_actions = set(untrusted_desc.get("action_record", set()))
             untrusted_cand_confs = set(untrusted_desc.get("pending_confirmation", set()))
             untrusted_cand_goals = set(untrusted_desc.get("goal", set()))
+            untrusted_cand_watches = set(untrusted_desc.get("watch_item", set()))
+            untrusted_cand_reminders = set(untrusted_desc.get("reminder", set()))
             extra_trace_ids = set(untrusted_desc.get("cognitive_trace", set()))
             for ids in untrusted_desc.values():
                 untrusted_nodes |= ids
+
+        # C3 follow-up: untrusted-derived reminders and watch items, whoever owns them.
+        if untrusted_cand_watches:
+            wipe_watch_ids |= await self._select_ids(
+                conn,
+                "SELECT watch_id FROM watch_items "
+                "WHERE watch_id IN ({ph}) AND tombstoned_at IS NULL",
+                untrusted_cand_watches,
+            )
+        if untrusted_cand_reminders:
+            wipe_reminder_ids |= await self._select_ids(
+                conn,
+                "SELECT reminder_id FROM reminders "
+                "WHERE reminder_id IN ({ph}) AND tombstoned_at IS NULL",
+                untrusted_cand_reminders,
+            )
+        if untrusted_nodes:
+            wipe_watch_ids |= await self._select_ids(
+                conn,
+                "SELECT watch_id FROM watch_items "
+                "WHERE source_event_id IN ({ph}) AND tombstoned_at IS NULL",
+                untrusted_nodes,
+            )
+            wipe_reminder_ids |= await self._select_ids(
+                conn,
+                "SELECT reminder_id FROM reminders "
+                "WHERE source_event_id IN ({ph}) AND tombstoned_at IS NULL",
+                untrusted_nodes,
+            )
 
         # H1-P3 (C3): untrusted-derived goals that survived the owner-tier filter.
         new_wipe_goals, redact_goal_ids = await self.untrusted_goal_stage(
@@ -478,6 +522,19 @@ class _CommitmentRetentionPhase:
             wipe_watch_ids=wipe_watch_ids,
             wipe_reminder_ids=wipe_reminder_ids,
         )
+        if new_wipe_goals:
+            wipe_watch_ids |= await self._select_ids(
+                conn,
+                "SELECT watch_id FROM watch_items "
+                "WHERE source_goal_id IN ({ph}) AND tombstoned_at IS NULL",
+                new_wipe_goals,
+            )
+            wipe_reminder_ids |= await self._select_ids(
+                conn,
+                "SELECT reminder_id FROM reminders "
+                "WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL",
+                new_wipe_goals,
+            )
         affected_goals = new_wipe_goals | redact_goal_ids
         goal_conf_cands: set[str] = set()
         wipe_efference_ids: set[str] = set()
@@ -567,6 +624,8 @@ class _CommitmentRetentionPhase:
             wipe_goal_ids=new_wipe_goals,
             redact_goal_ids=redact_goal_ids,
             wipe_efference_ids=wipe_efference_ids,
+            wipe_watch_ids=wipe_watch_ids,
+            wipe_reminder_ids=wipe_reminder_ids,
             untrusted_nodes=untrusted_nodes,
         )
 
@@ -1533,6 +1592,59 @@ class PrivacyManager:
                     queue.append(pid_s)
         return sources
 
+    async def _untrusted_anchor_commitments_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        expired_anchor_authors: dict[str, str | None],
+    ) -> set[str]:
+        """
+        Live goals, reminders and watch items descending from expired source anchors whose
+        author is a guest, untrusted or unregistered person, or unrecorded (C3 follow-up).
+
+        The untrusted-root stage treats those anchors as expiring roots, but the sweep only
+        reaches it when something else expires; an anchor whose only live descendants are
+        commitments would otherwise never be processed. Anchors authored by `self` (efference)
+        are left out: an anchor records no taint, so an AI reply's anchor is not evidence of
+        untrusted lineage.
+        """
+        authors = {a for a in expired_anchor_authors.values() if a is not None and a != "self"}
+        tiers: dict[str, PermissionTier] = {}
+        for batch in _chunked(authors):
+            ph = ",".join("?" for _ in batch)
+            async with conn.execute(
+                f"SELECT person_id, permission_tier FROM persons WHERE person_id IN ({ph})",
+                batch,
+            ) as cur:
+                for pid, tier in await cur.fetchall():
+                    tiers[str(pid)] = PermissionTier(str(tier))
+        untrusted_anchor_ids = [
+            aid
+            for aid, author in expired_anchor_authors.items()
+            if author != "self"
+            and (
+                author is None
+                or tiers.get(author, PermissionTier.UNTRUSTED) in _UNTRUSTED_OR_GUEST_TIERS
+            )
+        ]
+        if not untrusted_anchor_ids:
+            return set()
+        desc = await self._store.collect_descendants(untrusted_anchor_ids)
+        out: set[str] = set()
+        for kind, table, pk_col in (
+            ("goal", "goals", "goal_id"),
+            ("reminder", "reminders", "reminder_id"),
+            ("watch_item", "watch_items", "watch_id"),
+        ):
+            ids = desc.get(kind, set())
+            if ids:
+                out |= await self._select_ids(
+                    conn,
+                    f"SELECT {pk_col} FROM {table} "
+                    f"WHERE {pk_col} IN ({{ph}}) AND tombstoned_at IS NULL",
+                    ids,
+                )
+        return out
+
     async def _redact_untrusted_goals_in_tx(
         self,
         conn: aiosqlite.Connection,
@@ -1649,8 +1761,11 @@ class PrivacyManager:
         - Protects `goals`, `reminders`, `action_records`, and `watch_items` owned by
           `OWNER` or `HOUSEHOLD` users from automatic raw STM expiry, except that goals
           descending from expiring untrusted material are wiped or redacted regardless of the
-          owner (H1-P3, C3), and `awaiting_confirmation` goals left without confirmations
-          are cancelled.
+          owner (H1-P3, C3), reminders and watch items descending from it are wiped, and
+          `awaiting_confirmation` goals left without confirmations are cancelled.
+        - Treats an expired source anchor authored by a guest, untrusted, unknown or unrecorded
+          speaker as an expiring untrusted root even when its only live descendants are goals,
+          reminders or watch items (the v5 legacy cleanup marks such leftovers expired).
         - Protects `belief_assertions` and `ltm_episodes` with `retention_class == 'approved_ltm'`
           ONLY while within their authorized LTM deadline (anchored to original source event time,
           never reset by consolidation/recall, and strictly capped for GUEST/UNTRUSTED even if
@@ -1761,6 +1876,7 @@ class PrivacyManager:
                 direct_expired_anchor_traces: set[str] = set()
                 direct_expired_anchor_actions: set[str] = set()
                 direct_expired_anchor_confs: set[str] = set()
+                direct_expired_anchor_commitments: set[str] = set()
                 if expired_anchor_ids:
                     anchor_desc = await self._store.collect_descendants(expired_anchor_ids)
                     cand_ab = anchor_desc.get("belief_assertion", set()) - direct_expired_beliefs
@@ -1822,6 +1938,11 @@ class PrivacyManager:
                             "WHERE confirmation_id IN ({ph})",
                             cand_ac,
                         )
+                    direct_expired_anchor_commitments = (
+                        await self._untrusted_anchor_commitments_in_tx(
+                            conn, expired_anchor_authors
+                        )
+                    )
 
                 if (
                     not expired_stm_rows
@@ -1832,6 +1953,7 @@ class PrivacyManager:
                     and not direct_expired_confs
                     and not direct_expired_anchor_actions
                     and not direct_expired_anchor_confs
+                    and not direct_expired_anchor_commitments
                 ):
                     async with conn.execute("SELECT 1 FROM source_anchors LIMIT 1") as cur_a:
                         has_anchors = (await cur_a.fetchone()) is not None
@@ -2529,6 +2651,8 @@ class PrivacyManager:
                     redact_goal_ids = untrusted_stage.redact_goal_ids
                     untrusted_nodes = untrusted_stage.untrusted_nodes
                     wipe_stm_ids |= untrusted_stage.wipe_efference_ids
+                    wipe_watch_ids = untrusted_stage.wipe_watch_ids
+                    wipe_reminder_ids = untrusted_stage.wipe_reminder_ids
 
                     # Prune any anchors/edges that pointed to LTM/commitment children later wiped
                     # by the LTM expiry cascade, and refresh wipe_nodes for trace evaluation.

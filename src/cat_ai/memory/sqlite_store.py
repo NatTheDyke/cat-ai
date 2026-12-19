@@ -47,7 +47,7 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.state import ObservedEntityState, SituationalState, WatchItem
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 EMBEDDING_DIMENSIONS = 384
 _SQL_CHUNK_SIZE = 500
 _TERMINAL_GOAL_STATUSES = frozenset({"cancelled", "superseded", "completed"})
@@ -994,7 +994,7 @@ class SqliteCognitiveStore:
         return False
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
-        """Idempotently migrate v0/v1/v2/v3 databases to SCHEMA_VERSION = 4."""
+        """Idempotently migrate v0-v4 databases to SCHEMA_VERSION = 5."""
         async with conn.execute("PRAGMA user_version;") as cur:
             row = await cur.fetchone()
         current_version = int(row[0]) if row is not None else 0
@@ -1192,6 +1192,35 @@ class SqliteCognitiveStore:
                         """,
                         (ep_id, st_id, vis_scope, summary_txt),
                     )
+
+            # v5 (C3 follow-up, data only, one-time): H1-P3 leftovers. A sweep before the fix
+            # kept goals, reminders and watch items derived from an expired untrusted root and
+            # anchored that root indefinitely; only such commitments give an anchor no expiry.
+            # Mark the anchors of guest, untrusted, unregistered or unrecorded authors (never
+            # `self`) expired at their source's own time, so the next sweep treats them as
+            # expired untrusted roots. Anchors record no taint, so a tainted root authored by a
+            # protected speaker cannot be recognised here.
+            if current_version < 5:
+                await conn.execute(
+                    """
+                    UPDATE source_anchors
+                    SET content_expires_at = created_at
+                    WHERE content_expires_at IS NULL
+                      AND (
+                          author_person_id IS NULL
+                          OR (
+                              author_person_id != 'self'
+                              AND COALESCE(
+                                  (
+                                      SELECT p.permission_tier FROM persons p
+                                      WHERE p.person_id = source_anchors.author_person_id
+                                  ),
+                                  'untrusted'
+                              ) IN ('guest', 'untrusted')
+                          )
+                      )
+                    """
+                )
 
             await conn.execute("COMMIT")
         except BaseException:
