@@ -41,7 +41,12 @@ import httpx
 from cat_ai.bus.event_bus import CancelGoalSignal, EventBus, SpeechStopSignal
 from cat_ai.config import AppConfig, RoleModelConfig, SecurityConfig, load_config
 from cat_ai.executive.actions import ActionLedger
-from cat_ai.executive.goals import ACTIVE_GOAL_STATUSES, GoalManager
+from cat_ai.executive.goals import (
+    ACTIVE_GOAL_STATUSES,
+    CONFIRMATION_FRAGMENT_KIND,
+    GOAL_FRAGMENT_KIND,
+    GoalManager,
+)
 from cat_ai.executive.planner import (
     ExecutiveCallResult,
     ExecutiveFunction,
@@ -511,6 +516,15 @@ def _has_ungrounded_durable_args(
             if val_tokens and not (val_tokens <= bundle_tokens):
                 return True
     return False
+
+
+def _goal_context_fragments_of(bundle: ContextBundle) -> tuple[ContextFragment, ...]:
+    """The admitted `active_goal` / `pending_confirmation` fragments of `bundle` (R-IF1)."""
+    return tuple(
+        f
+        for f in bundle.fragments
+        if f.kind in (GOAL_FRAGMENT_KIND, CONFIRMATION_FRAGMENT_KIND)
+    )
 
 
 class CognitiveEngine:
@@ -2351,8 +2365,14 @@ class CognitiveEngine:
             for w in public_watches
         )
 
+        # R-IF1: the goal and pending-confirmation text the Executive sees is labelled context.
+        goal_context_frags = self.goals.context_fragments(
+            stream_target, allowed_scopes=output_allowed_scopes, now=percept.timestamp
+        )
+
         # Assemble BOTH:
-        # 1. `broad_bundle` (conversational context: current request + admitted window + explicit recalls + public watches)
+        # 1. `broad_bundle` (conversational context: current request + admitted window + explicit
+        #    recalls + public watches + active goals / pending confirmations)
         # 2. `commitment_bundle` (restricted commitment context: ONLY current request + explicit refs, ZERO window!)
         broad_bundle, _dropped_broad = assemble_context_bundle(
             purpose="executive_broad",
@@ -2363,10 +2383,18 @@ class CognitiveEngine:
                 *window_fragments,
                 *recalled_fragments,
                 *public_watch_fragments,
+                *goal_context_frags,
             ],
             allow_no_store=True,
             now=percept.timestamp,
         )
+        handle_map, goals_block, pending_conf_block = self._render_goal_context(
+            stream_target,
+            bundle=broad_bundle,
+            allowed_scopes=output_allowed_scopes,
+            now=percept.timestamp,
+        )
+        admitted_goal_frags = _goal_context_fragments_of(broad_bundle)
         commitment_bundle = build_restricted_commitment_bundle(
             situation=output_sit,
             allowed_scopes=output_allowed_scopes,
@@ -2448,9 +2476,6 @@ class CognitiveEngine:
             else public_parsed.topic_summary
         )
 
-        handle_map, goals_block = self.goals.assign_handles(
-            stream_target, allowed_scopes=output_allowed_scopes
-        )
         # Exposure IDs (TRACE_CONTEXT_EVENTS) vs. Content Dependency IDs (DERIVATION_EDGES)
         exec_ctx_ids = list(
             dict.fromkeys(
@@ -2464,10 +2489,6 @@ class CognitiveEngine:
                 ]
             )
         )
-        pending_conf_block = self.goals.format_pending_confirmations(
-            stream_target, now=percept.timestamp, allowed_scopes=output_allowed_scopes
-        )
-
         exec_res = await self._deliberate_with_optional_stream(
             stream_target=stream_target,
             target_sit=output_sit,
@@ -2518,6 +2539,7 @@ class CognitiveEngine:
                 commitment_bundle=commitment_bundle,
                 admitted_window_turns=admitted_window_turns,
                 speaker_person_id=ident.person_id,
+                goal_fragments=admitted_goal_frags,
             )
             await self._register_watch_proposals(
                 out=out,
@@ -2594,6 +2616,7 @@ class CognitiveEngine:
                     broad_bundle=broad_bundle,
                     commitment_bundle=commitment_bundle,
                     admitted_window_turns=admitted_window_turns,
+                    goal_fragments=admitted_goal_frags,
                     stream_target=stream_target,
                     output_sit=output_sit,
                     output_allowed_scopes=output_allowed_scopes,
@@ -2726,6 +2749,7 @@ class CognitiveEngine:
                     commitment_bundle=commitment_bundle,
                     admitted_window_turns=admitted_window_turns,
                     speaker_person_id=ident.person_id,
+                    goal_fragments=admitted_goal_frags,
                 )
                 await self._register_watch_proposals(
                     out=out,
@@ -2758,6 +2782,7 @@ class CognitiveEngine:
                         broad_bundle=broad_bundle,
                         commitment_bundle=commitment_bundle,
                         admitted_window_turns=admitted_window_turns,
+                        goal_fragments=admitted_goal_frags,
                         stream_target=stream_target,
                         output_sit=output_sit,
                         output_allowed_scopes=output_allowed_scopes,
@@ -2869,6 +2894,7 @@ class CognitiveEngine:
                     *window_fragments,
                     *recalled_fragments,
                     *public_watch_fragments,
+                    *admitted_goal_frags,
                 ],
                 allow_no_store=True,
                 now=percept.timestamp,
@@ -2982,6 +3008,7 @@ class CognitiveEngine:
                     commitment_bundle=commitment_bundle,
                     admitted_window_turns=admitted_window_turns,
                     speaker_person_id=ident.person_id,
+                    goal_fragments=admitted_goal_frags,
                 )
                 await self._register_watch_proposals(
                     out=out,
@@ -3013,6 +3040,7 @@ class CognitiveEngine:
                         broad_bundle=broad_bundle,
                         commitment_bundle=commitment_bundle,
                         admitted_window_turns=admitted_window_turns,
+                        goal_fragments=admitted_goal_frags,
                         stream_target=stream_target,
                         output_sit=output_sit,
                         output_allowed_scopes=output_allowed_scopes,
@@ -3190,15 +3218,26 @@ class CognitiveEngine:
                 if commitment_isolated
                 else tuple(admitted_recalled_lines[:4])
             )
-            receipt_label = commitment_label if commitment_isolated else broad_bundle.effective_label
+            # R-IF1: the receipt prompt re-renders the goal block, so its label covers it.
+            receipt_handle_map, receipt_goals_block, receipt_label, receipt_goal_frags = (
+                self._goal_context_with_label(
+                    stream_target,
+                    situation=output_sit,
+                    allowed_scopes=output_allowed_scopes,
+                    base_label=(
+                        commitment_label if commitment_isolated else broad_bundle.effective_label
+                    ),
+                    now=percept.timestamp,
+                )
+            )
             receipt_source_ids = list(
                 dict.fromkeys([event_id, *receipt_label.source_ids])
             )
             receipt_ephemeral = is_ephemeral or not label_permits_persistence(receipt_label)
-
-            receipt_handle_map, receipt_goals_block = self.goals.assign_handles(
-                stream_target, allowed_scopes=output_allowed_scopes
-            )
+            receipt_tainted, receipt_taint_sources = context_tainted, taint_sources
+            if receipt_label.context_tainted and not receipt_tainted:
+                receipt_tainted = True
+                receipt_taint_sources = (*taint_sources, "labelled_context_taint")
             final_res = await self._deliberate_with_optional_stream(
                 stream_target=stream_target,
                 target_sit=output_sit,
@@ -3216,8 +3255,8 @@ class CognitiveEngine:
                 speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
                 utterance=percept.content,
                 thinking_budget=0,
-                context_tainted=context_tainted,
-                taint_sources=taint_sources,
+                context_tainted=receipt_tainted,
+                taint_sources=receipt_taint_sources,
                 receipts=tuple(outcomes),
                 owner_person_id=ident.person_id,
                 turn_abort=turn_abort,
@@ -3306,6 +3345,7 @@ class CognitiveEngine:
                     recalled_fragments=recalled_fragments,
                     public_watch_fragments=public_watch_fragments,
                     admitted_window_turns=admitted_window_turns,
+                    goal_fragments=receipt_goal_frags,
                 )
             )
             eff_receipt_sources = list(dict.fromkeys([event_id, *eff_receipt_label.source_ids]))
@@ -3378,6 +3418,7 @@ class CognitiveEngine:
                     recalled_fragments=recalled_fragments,
                     public_watch_fragments=public_watch_fragments,
                     admitted_window_turns=admitted_window_turns,
+                    goal_fragments=admitted_goal_frags,
                 )
                 eff_sources = list(dict.fromkeys([event_id, *eff_label.source_ids]))
                 eff_ephemeral = is_ephemeral or not label_permits_persistence(eff_label)
@@ -3471,6 +3512,7 @@ class CognitiveEngine:
                 recalled_fragments=recalled_fragments,
                 public_watch_fragments=public_watch_fragments,
                 admitted_window_turns=admitted_window_turns,
+                goal_fragments=admitted_goal_frags,
             )
             eff_sources = list(dict.fromkeys([event_id, *eff_label.source_ids]))
             eff_ephemeral = is_ephemeral or not label_permits_persistence(eff_label)
@@ -3505,10 +3547,12 @@ class CognitiveEngine:
         recalled_fragments: Sequence[ContextFragment],
         public_watch_fragments: Sequence[ContextFragment],
         admitted_window_turns: Sequence[WindowTurn],
+        goal_fragments: Sequence[ContextFragment] = (),
     ) -> InformationLabel:
         """
         Compute the outgoing InformationLabel for a conversational efference copy (`is_efference_copy=True`):
-        - ALWAYS inherits `percept_label`, `recalled_fragments`, `public_watch_fragments`, and all
+        - ALWAYS inherits `percept_label`, `recalled_fragments`, `public_watch_fragments`, the
+          admitted goal / pending-confirmation fragments rendered into the prompt (R-IF1), and all
           direct human window turns (`not t.is_efference_copy`) for conservative 1-hop quote/paraphrase
           erasure (`P4`) and guest/untrusted expiry (`P5`).
         - ALWAYS preserves `broad_bundle.effective_label`'s `capture_policy` (`NO_STORE` dominance, `ADD-3`)
@@ -3522,6 +3566,7 @@ class CognitiveEngine:
             percept_label,
             *(f.label for f in recalled_fragments),
             *(f.label for f in public_watch_fragments),
+            *(f.label for f in goal_fragments),
         ]
         reply_tokens = _extract_content_tokens(reply_text)
         percept_tokens = _extract_content_tokens(percept_content)
@@ -3580,10 +3625,16 @@ class CognitiveEngine:
         commitment_bundle: ContextBundle,
         admitted_window_turns: tuple[WindowTurn, ...],
         speaker_person_id: str | None,
+        goal_fragments: tuple[ContextFragment, ...] = (),
     ) -> InformationLabel:
         """
         Deterministically validate whether `out`'s durable commitment depends on any broad
         window turns outside `commitment_bundle` (A2 / P3 / MEDIUM-2).
+        - R-IF1: the active-goal / pending-confirmation fragments the broad pass saw
+          (`goal_fragments`) are candidate contributors exactly like window turns: a goal's
+          label is combined when its text supplied novel tokens, or when durable arguments are
+          ungrounded while a tainted goal was in view. A commitment does not inherit every
+          goal in the stream merely because the broad prompt listed it.
         - If every distinctive token & tool/grant/watch argument value is grounded in
           `commitment_bundle`, returns `commitment_bundle.effective_label` (independent!).
         - If ANY broad window turn genuinely contributed novel tokens (including 1-2 digit
@@ -3595,7 +3646,7 @@ class CognitiveEngine:
           conservatively combines those other-speaker / lower-trust window turn labels
           (NEVER silently dropping guest/other-speaker dependencies, taint, or 7d expiry!).
         """
-        if not admitted_window_turns:
+        if not admitted_window_turns and not goal_fragments:
             return commitment_bundle.effective_label
 
         proposal_text = _extract_durable_proposal_text(out)
@@ -3615,6 +3666,10 @@ class CognitiveEngine:
                 if novel_tokens & turn_tokens:
                     contributing_labels.append(turn.effective_label)
                     seen_turn_ids.add(turn.event_id)
+            for frag in goal_fragments:
+                if novel_tokens & _extract_content_tokens(frag.content):
+                    contributing_labels.append(frag.label)
+                    seen_turn_ids.add(frag.fragment_id)
 
         if self._has_durable_commitment(out) and _has_ungrounded_durable_args(
             out,
@@ -3637,6 +3692,12 @@ class CognitiveEngine:
                 if is_other_or_lower_trust:
                     contributing_labels.append(turn.effective_label)
                     seen_turn_ids.add(turn.event_id)
+            for frag in goal_fragments:
+                if frag.fragment_id in seen_turn_ids:
+                    continue
+                if frag.label.context_tainted or frag.label.provenance == "external_untrusted":
+                    contributing_labels.append(frag.label)
+                    seen_turn_ids.add(frag.fragment_id)
 
         if not contributing_labels:
             return commitment_bundle.effective_label
@@ -3654,6 +3715,7 @@ class CognitiveEngine:
         broad_bundle: ContextBundle,
         commitment_bundle: ContextBundle,
         admitted_window_turns: tuple[WindowTurn, ...],
+        goal_fragments: tuple[ContextFragment, ...],
         stream_target: str,
         output_sit: SituationalState,
         output_allowed_scopes: tuple[str, ...],
@@ -3674,10 +3736,22 @@ class CognitiveEngine:
           re-run Executive strictly on `commitment_bundle` (ZERO window turns, ZERO NO_STORE text!)
           so the commitment is genuinely generated without broad-context laundering.
         - Otherwise run deterministic anti-rewrap validation (`_resolve_commitment_label`).
+
+        R-IF1: the restricted prompt renders the same goal and pending-confirmation blocks as
+        the broad pass, so the restricted label combines `goal_fragments` (the admitted
+        fragments those blocks were rendered from) with the commitment bundle.
         """
         has_durable = self._has_durable_commitment(out)
         broad_no_store = not label_permits_persistence(broad_bundle.effective_label)
-        commit_persistable = label_permits_persistence(commitment_bundle.effective_label)
+        restricted_label = (
+            combine_labels(
+                [commitment_bundle.effective_label, *(f.label for f in goal_fragments)],
+                retention_class="derived",
+            )
+            if goal_fragments
+            else commitment_bundle.effective_label
+        )
+        commit_persistable = label_permits_persistence(restricted_label)
 
         if has_durable and broad_no_store and commit_persistable and admitted_window_turns:
             clean_recalled = tuple(
@@ -3686,13 +3760,13 @@ class CognitiveEngine:
                 if f.kind == "recalled_memory"
             )
             clean_src_ids = list(
-                dict.fromkeys([str(percept.percept_id), *commitment_bundle.effective_label.source_ids])
+                dict.fromkeys([str(percept.percept_id), *restricted_label.source_ids])
             )
             clean_res = await self._deliberate_with_optional_stream(
                 stream_target=stream_target,
                 target_sit=output_sit,
                 target_allowed_scopes=output_allowed_scopes,
-                stream_label=commitment_bundle.effective_label,
+                stream_label=restricted_label,
                 source_event_ids=clean_src_ids,
                 present_snapshot=snapshot,
                 active_goals_block=goals_block,
@@ -3713,15 +3787,14 @@ class CognitiveEngine:
                 turn_abort=turn_abort,
                 now=percept.timestamp,
             )
-            if clean_res.aborted:
-                return clean_res.output, clean_res, commitment_bundle.effective_label, True
-            return clean_res.output, clean_res, commitment_bundle.effective_label, True
+            return clean_res.output, clean_res, restricted_label, True
 
         resolved_label = self._resolve_commitment_label(
             out=out,
             commitment_bundle=commitment_bundle,
             admitted_window_turns=admitted_window_turns,
             speaker_person_id=ident.person_id,
+            goal_fragments=goal_fragments,
         )
         return out, exec_res, resolved_label, False
 
@@ -3910,12 +3983,22 @@ class CognitiveEngine:
                 )
                 for w in owner_watches
             ]
+            # R-IF1: the DM prompt's goal / confirmation text is labelled context.
+            dm_goal_frags = self.goals.context_fragments(
+                dm_stream, allowed_scopes=dm_allowed_scopes, now=percept.timestamp
+            )
             dm_bundle, _ = assemble_context_bundle(
                 purpose="private_watch_nudge",
                 situation=dm_sit,
                 allowed_scopes=dm_allowed_scopes,
-                fragments=[obs_frag, *owner_window_frags, *owner_watch_frags],
+                fragments=[obs_frag, *owner_window_frags, *owner_watch_frags, *dm_goal_frags],
                 allow_no_store=True,
+                now=percept.timestamp,
+            )
+            dm_handle_map, dm_goals_block, dm_conf_block = self._render_goal_context(
+                dm_stream,
+                bundle=dm_bundle,
+                allowed_scopes=dm_allowed_scopes,
                 now=percept.timestamp,
             )
 
@@ -3940,9 +4023,6 @@ class CognitiveEngine:
                 has_untrusted_memory=dm_bundle.effective_label.context_tainted,
             )
 
-            dm_handle_map, dm_goals_block = self.goals.assign_handles(
-                dm_stream, allowed_scopes=dm_allowed_scopes
-            )
             dm_trace_ctx_ids = list(
                 dict.fromkeys(
                     [
@@ -3950,9 +4030,6 @@ class CognitiveEngine:
                         *(str(gid) for gid in dm_handle_map.values()),
                     ]
                 )
-            )
-            dm_conf_block = self.goals.format_pending_confirmations(
-                dm_stream, now=percept.timestamp, allowed_scopes=dm_allowed_scopes
             )
             watch_summary = "; ".join(w.description for w in owner_watches)
             extra_note = (
@@ -5123,13 +5200,20 @@ class CognitiveEngine:
                     or sit.capture_policy == CapturePolicy.NO_STORE
                     or not label_permits_persistence(effective_label)
                 )
+                # R-IF1: the re-entry prompt's goal / confirmation text is labelled context.
+                worker_goal_frags = self.goals.context_fragments(
+                    stream_id, allowed_scopes=allowed_scopes, now=now
+                )
                 resume_bundle, _ = assemble_context_bundle(
                     purpose="worker_completed_reentry",
                     situation=sit,
                     allowed_scopes=allowed_scopes,
-                    fragments=[worker_frag, *window_fragments],
+                    fragments=[worker_frag, *window_fragments, *worker_goal_frags],
                     allow_no_store=goal_allows_no_store,
                     now=now,
+                )
+                worker_handle_map, goals_block, pending_conf_block = self._render_goal_context(
+                    stream_id, bundle=resume_bundle, allowed_scopes=allowed_scopes, now=now
                 )
                 if not any(f.kind == "worker_result" for f in resume_bundle.fragments):
                     return
@@ -5179,9 +5263,6 @@ class CognitiveEngine:
                 snapshot = self.world_state.format_present_snapshot(
                     stream_id, now=now, entity_filter=_can_read_entity
                 )
-                worker_handle_map, goals_block = self.goals.assign_handles(
-                    stream_id, allowed_scopes=allowed_scopes
-                )
                 active_grants = [
                     g
                     for g in goal.preapproved_actions
@@ -5200,9 +5281,6 @@ class CognitiveEngine:
                         f"{goals_block}\nActive goal frozen PreApprovedActions:\n"
                         + "\n".join(grant_lines)
                     )
-                pending_conf_block = self.goals.format_pending_confirmations(
-                    stream_id, now=now, allowed_scopes=allowed_scopes
-                )
 
                 primary_source_event_id = goal_src_ids[0] if goal_src_ids else None
                 resume_source_ids = list(
@@ -5433,15 +5511,39 @@ class CognitiveEngine:
                         if await _goal_still_active_for_reentry() is None:
                             return
 
-                        worker_receipt_handle_map, worker_receipt_goals_block = (
-                            self.goals.assign_handles(stream_id, allowed_scopes=allowed_scopes)
+                        # R-IF1: the receipt prompt re-renders the goal block; label it.
+                        (
+                            worker_receipt_handle_map,
+                            worker_receipt_goals_block,
+                            worker_receipt_label,
+                            _,
+                        ) = self._goal_context_with_label(
+                            stream_id,
+                            situation=sit,
+                            allowed_scopes=allowed_scopes,
+                            base_label=resume_bundle.effective_label,
+                            now=now,
+                            allow_no_store=goal_allows_no_store,
+                        )
+                        worker_receipt_tainted, worker_receipt_taint_sources = (
+                            context_tainted,
+                            taint_sources,
+                        )
+                        if worker_receipt_label.context_tainted and not worker_receipt_tainted:
+                            worker_receipt_tainted = True
+                            worker_receipt_taint_sources = (
+                                *taint_sources,
+                                "labelled_context_taint",
+                            )
+                        worker_receipt_source_ids = list(
+                            dict.fromkeys([*fence_check_ids, *worker_receipt_label.source_ids])
                         )
                         final_res = await self._deliberate_with_optional_stream(
                             stream_target=stream_id,
                             target_sit=sit,
                             target_allowed_scopes=allowed_scopes,
-                            stream_label=resume_bundle.effective_label,
-                            source_event_ids=fence_check_ids,
+                            stream_label=worker_receipt_label,
+                            source_event_ids=worker_receipt_source_ids,
                             present_snapshot=self.world_state.format_present_snapshot(
                                 stream_id, now=now, entity_filter=_can_read_entity
                             ),
@@ -5451,8 +5553,8 @@ class CognitiveEngine:
                             speaker_header=speaker_header,
                             utterance=utterance,
                             thinking_budget=0,
-                            context_tainted=context_tainted,
-                            taint_sources=taint_sources,
+                            context_tainted=worker_receipt_tainted,
+                            taint_sources=worker_receipt_taint_sources,
                             receipts=tuple(outcomes),
                             worker_result_block=worker_result_block,
                             owner_person_id=owner_person_id,
@@ -5492,7 +5594,11 @@ class CognitiveEngine:
                                 "ungrounded_claim": final_res.ungrounded_claim_detected,
                                 "wall_ms": round(final_res.wall_ms, 1),
                             },
-                            capture_policy=resume_trace_capture,
+                            capture_policy=(
+                                CapturePolicy.NO_STORE
+                                if not label_permits_persistence(worker_receipt_label)
+                                else resume_trace_capture
+                            ),
                             ephemeral_source_anchor=worker_trace_anchor,
                         )
 
@@ -5546,14 +5652,14 @@ class CognitiveEngine:
                         if (
                             self._closing
                             or turn_abort.is_set()
-                            or self.privacy.any_parent_fenced(fence_check_ids)
+                            or self.privacy.any_parent_fenced(worker_receipt_source_ids)
                             or self.world_state.get_situation(stream_id).audience_revision
                             != handoff_audience_revision
                         ):
                             return
 
                         out_label = combine_labels(
-                            [effective_label, resume_bundle.effective_label],
+                            [effective_label, worker_receipt_label],
                             retention_class="derived",
                         )
                         out_sources = list(
@@ -5652,6 +5758,73 @@ class CognitiveEngine:
                 await self.goals.remove_active_worker_job(goal_id, job_uuid)
                 if self.goals.get_goal(goal_id) is None:
                     self._goal_handoff_confidence.pop(goal_id, None)
+
+    def _render_goal_context(
+        self,
+        stream_id: str,
+        *,
+        bundle: ContextBundle,
+        allowed_scopes: tuple[str, ...],
+        now: datetime,
+    ) -> tuple[dict[str, UUID], str, str]:
+        """
+        Render the active-goal and pending-confirmation blocks from exactly the `active_goal`
+        and `pending_confirmation` fragments `bundle` admitted (R-IF1), so prompt text and
+        bundle label agree. Call with no await between assembly and rendering.
+        """
+        goal_ids = [f.fragment_id for f in bundle.fragments if f.kind == GOAL_FRAGMENT_KIND]
+        conf_ids = [
+            f.fragment_id for f in bundle.fragments if f.kind == CONFIRMATION_FRAGMENT_KIND
+        ]
+        handle_map, goals_block = self.goals.assign_handles(
+            stream_id, allowed_scopes=allowed_scopes, admitted_ids=goal_ids
+        )
+        conf_block = self.goals.format_pending_confirmations(
+            stream_id, now=now, allowed_scopes=allowed_scopes, admitted_ids=conf_ids
+        )
+        return handle_map, goals_block, conf_block
+
+    def _goal_context_with_label(
+        self,
+        stream_id: str,
+        *,
+        situation: SituationalState,
+        allowed_scopes: tuple[str, ...],
+        base_label: InformationLabel,
+        now: datetime,
+        allow_no_store: bool = True,
+    ) -> tuple[dict[str, UUID], str, InformationLabel, tuple[ContextFragment, ...]]:
+        """
+        Goal block for a call whose other context is already labelled by `base_label` (the
+        receipt passes, R-IF1): admit the current goal fragments through the assembler, render
+        only those, and return `base_label` combined with their labels (unchanged when none is
+        admitted), plus the admitted fragments. Pending confirmations are not rendered in these
+        calls and add nothing.
+        """
+        frags = tuple(
+            f
+            for f in self.goals.context_fragments(
+                stream_id, allowed_scopes=allowed_scopes, now=now
+            )
+            if f.kind == GOAL_FRAGMENT_KIND
+        )
+        goal_bundle, _ = assemble_context_bundle(
+            purpose="goal_context",
+            situation=situation,
+            allowed_scopes=allowed_scopes,
+            fragments=frags,
+            allow_no_store=allow_no_store,
+            now=now,
+        )
+        handle_map, goals_block, _ = self._render_goal_context(
+            stream_id, bundle=goal_bundle, allowed_scopes=allowed_scopes, now=now
+        )
+        if not goal_bundle.fragments:
+            return handle_map, goals_block, base_label, ()
+        label = combine_labels(
+            [base_label, *(f.label for f in goal_bundle.fragments)], retention_class="derived"
+        )
+        return handle_map, goals_block, label, goal_bundle.fragments
 
     @staticmethod
     def _goal_visible_to_audience(goal: GoalRecord, allowed_scopes: Sequence[str]) -> bool:

@@ -13,7 +13,7 @@ Versioned CAS GoalManager & Persisted PendingConfirmation Registry
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -24,6 +24,7 @@ from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import (
     ActionState,
     CapturePolicy,
+    ContextFragment,
     InformationLabel,
     PermissionTier,
     to_utc_iso,
@@ -72,6 +73,11 @@ def _strictest_goal_visibility_scope(
     if stream_scopes:
         return stream_scopes[0]
     return clean[0]
+
+
+# R-IF1: kinds of the labelled ContextFragments that carry rendered goal / confirmation text.
+GOAL_FRAGMENT_KIND = "active_goal"
+CONFIRMATION_FRAGMENT_KIND = "pending_confirmation"
 
 
 def _goal_permitted_for_scopes(goal: GoalRecord, allowed_set: set[str]) -> bool:
@@ -1121,20 +1127,36 @@ class GoalManager:
         stream_id: str,
         *,
         allowed_scopes: tuple[str, ...] | None = None,
+        admitted_ids: Collection[str] | None = None,
     ) -> tuple[dict[str, UUID], str]:
-        """Map active stream goals to short handles ('g1', 'g2', ...) for Executive prompts (H2)."""
+        """
+        Map active stream goals to short handles ('g1', 'g2', ...) for Executive prompts (H2).
+
+        `admitted_ids` (R-IF1) restricts rendering to the goals whose `active_goal` fragments
+        the context assembler admitted, so the rendered block matches the bundle label. A goal
+        without a label has no fragment: it keeps its handle (so it can still be cancelled or
+        continued) but its summary is withheld, so no unlabelled text enters the prompt.
+        """
         goals = self.active_goals_for_stream(stream_id)
         if allowed_scopes is not None:
             allowed_set = set(allowed_scopes)
             goals = tuple(g for g in goals if _goal_permitted_for_scopes(g, allowed_set))
+        admitted = set(admitted_ids) if admitted_ids is not None else None
+        if admitted is not None:
+            goals = tuple(g for g in goals if str(g.goal_id) in admitted or g.label is None)
         mapping: dict[str, UUID] = {}
         lines: list[str] = []
         for idx, g in enumerate(goals, start=1):
             handle = f"g{idx}"
             mapping[handle] = g.goal_id
+            summary = (
+                "(summary withheld: unlabelled goal)"
+                if admitted is not None and str(g.goal_id) not in admitted
+                else g.summary
+            )
             lines.append(
                 f"  {handle}: [{g.status}] owner={g.owner_person_id or 'unknown'} "
-                f"v{g.goal_version} — {g.summary}"
+                f"v{g.goal_version} — {summary}"
             )
         block = "\n".join(lines) if lines else "  (none)"
         return mapping, block
@@ -1146,8 +1168,95 @@ class GoalManager:
         now: datetime | None = None,
         allowed_scopes: tuple[str, ...] | None = None,
         approver_person_id: str | None = None,
+        admitted_ids: Collection[str] | None = None,
     ) -> str:
-        """Render unexpired PendingConfirmations for Executive visibility (Review M5, Pass 3 H2, MEDIUM-3)."""
+        """
+        Render unexpired PendingConfirmations for Executive visibility (Review M5, Pass 3 H2,
+        MEDIUM-3). `admitted_ids` (R-IF1) restricts rendering to admitted
+        `pending_confirmation` fragments.
+        """
+        confs = self._visible_confirmations(
+            stream_id,
+            now=now,
+            allowed_scopes=allowed_scopes,
+            approver_person_id=approver_person_id,
+        )
+        if admitted_ids is not None:
+            admitted = set(admitted_ids)
+            confs = tuple(c for c in confs if str(c.confirmation_id) in admitted)
+        if not confs:
+            return ""
+        lines = ["Open PendingConfirmations (require exact allowlist approval by listed approver):"]
+        for idx, c in enumerate(confs, start=1):
+            approvers = ", ".join(c.required_approver_ids)
+            lines.append(
+                f"  c{idx}: {c.action_summary} | approvers=[{approvers}] | reason={c.reason}"
+            )
+        return "\n".join(lines)
+
+    def context_fragments(
+        self,
+        stream_id: str,
+        *,
+        allowed_scopes: tuple[str, ...],
+        now: datetime | None = None,
+        approver_person_id: str | None = None,
+    ) -> tuple[ContextFragment, ...]:
+        """
+        Labelled ContextFragments for the goal and confirmation text an Executive prompt
+        renders for `stream_id` (R-IF1, plan §5.2).
+
+        Each active goal yields an `active_goal` fragment (its summary under the goal's
+        label); each visible PendingConfirmation yields a `pending_confirmation` fragment (its
+        action summary under its parent goal's label). Callers pass these through the context
+        assembler with every other fragment, then render only what was admitted, so the
+        rendered blocks and the bundle's aggregate label, expiry and source IDs agree.
+
+        A goal without a label is unclassifiable: it yields no fragment and its confirmations
+        are excluded, rather than rendered under a guessed label (`assign_handles` lists it
+        with its summary withheld). Labels are held in RAM, so goals reloaded after a restart
+        stay unlabelled until C3 makes goal labels durable.
+        """
+        allowed_set = set(allowed_scopes)
+        frags: list[ContextFragment] = []
+        for g in self.active_goals_for_stream(stream_id):
+            if g.label is None or not _goal_permitted_for_scopes(g, allowed_set):
+                continue
+            frags.append(
+                ContextFragment(
+                    fragment_id=str(g.goal_id),
+                    kind=GOAL_FRAGMENT_KIND,
+                    content=g.summary,
+                    label=g.label,
+                )
+            )
+        for c in self._visible_confirmations(
+            stream_id,
+            now=now,
+            allowed_scopes=allowed_scopes,
+            approver_person_id=approver_person_id,
+        ):
+            parent = self._goals.get(c.goal_id)
+            if parent is None or parent.label is None:
+                continue
+            frags.append(
+                ContextFragment(
+                    fragment_id=str(c.confirmation_id),
+                    kind=CONFIRMATION_FRAGMENT_KIND,
+                    content=c.action_summary,
+                    label=parent.label,
+                )
+            )
+        return tuple(frags)
+
+    def _visible_confirmations(
+        self,
+        stream_id: str,
+        *,
+        now: datetime | None,
+        allowed_scopes: tuple[str, ...] | None,
+        approver_person_id: str | None,
+    ) -> tuple[PendingConfirmation, ...]:
         confs = self.pending_confirmations_for_stream(stream_id, now=now)
         if allowed_scopes is not None or approver_person_id is not None:
             allowed_set = set(allowed_scopes) if allowed_scopes is not None else None
@@ -1169,15 +1278,7 @@ class GoalManager:
                         continue
                 filtered.append(c)
             confs = tuple(filtered)
-        if not confs:
-            return ""
-        lines = ["Open PendingConfirmations (require exact allowlist approval by listed approver):"]
-        for idx, c in enumerate(confs, start=1):
-            approvers = ", ".join(c.required_approver_ids)
-            lines.append(
-                f"  c{idx}: {c.action_summary} | approvers=[{approvers}] | reason={c.reason}"
-            )
-        return "\n".join(lines)
+        return confs
 
     # ------------------------------------------------------------------
     # PendingConfirmations (Action-bound + Version-checked + TTL + Confidence)

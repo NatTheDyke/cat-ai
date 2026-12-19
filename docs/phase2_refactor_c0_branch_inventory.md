@@ -116,7 +116,7 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 **Patch-site checklist for C1–C3.** Any semantic fix to a duplicated region must change, or justify skipping, every copy in §2:
 
 - L1-P3 / guarded emit: C1 receipt emit (`3238`), C2 reply emit (`3400`), the fallback clarify emit (`3037`), the ack emit (`3308`), and C3/C4 (already re-checked; move them to the shared contract).
-- R-IF1 goal-block labelling: Pass-1 prompt (`2451`), B1 and B2 (which reuse `goals_block`), isolation re-deliberation (`3613`), receipt (`3132`), worker re-entry (`goals_block` and `5358`).
+- R-IF1 goal-block labelling: Pass-1 prompt (`2451`), B1 and B2 (which reuse `goals_block`), isolation re-deliberation (`3613`), receipt (`3132`), worker re-entry (`goals_block` and `5358`). **Done in C2**, plus two sites the list missed: the private-watch DM nudge prompt and the worker receipt prompt. The B2 recall reassembly carries the Pass-1 goal fragments.
 - R-IF2 efference label: C1 (`3226`), ack (`3297`), C2 (`3389`).
 - R-ISO1: A1, A2 and A3 isolation call sites.
 - R-WK1 (C3): pre-submit re-check (`3329`), worker-completion audience checks (`4944`, `4946–4950`), re-entry liveness abort (`_goal_still_active_for_reentry`), and goal load on restart. **The list of goal-preserving exits in `_handle_worker_completed` is not complete.** Its other fail-closed returns after the claim (owner mismatch `4917–4922`, admission and visibility `4979–4990`, bundle checks `5056–5062`, fence `5164`) may also strand the goal. C3 must classify each of them as goal-ending, goal-releasing or unreachable.

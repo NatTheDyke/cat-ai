@@ -4,7 +4,7 @@ C0 known-defect regressions (docs/phase2_runtime_refactor_plan.md §4, C0).
 Each test asserts the CORRECT behavior. Open defects are marked `xfail(strict=True)`; the
 fix commit named in each marker must remove it, and an unexpected pass fails the suite so a
 fix can never land silently. Tests whose defect is fixed stay here as plain regressions
-(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4 and R-ISO1, fixed in C2).
+(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4, R-ISO1 and R-IF1, fixed in C2).
 """
 
 from __future__ import annotations
@@ -389,17 +389,10 @@ async def test_r_out1_roster_change_between_sinks_blocks_second_sink(tmp_path: P
 
 
 # ---------------------------------------------------------------------------
-# R-IF1: tainted goal summary enters a clean-labelled executive prompt
+# R-IF1 (fixed in C2): a tainted goal summary cannot enter a clean-labelled prompt
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "R-IF1: active_goals_block is rendered after the bundle label and taint are computed "
-        "(engine.py:2406-2478); goal labels never reach the prompt label. Remove in C2."
-    ),
-)
 async def test_r_if1_tainted_goal_summary_cannot_enter_clean_prompt(tmp_path: Path) -> None:
     canary = "CANARY_RIF1_GOAL"
     t0 = utc_now() - timedelta(minutes=5)
