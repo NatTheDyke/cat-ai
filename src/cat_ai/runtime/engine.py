@@ -2011,28 +2011,6 @@ class CognitiveEngine:
         Foreground phase 3, commitment resolution: observe-only, the restricted commitment pass
         and goal association for a first-pass output (deferred across an escalation).
         """
-        # Never create a new GoalRecord on ObserveOnlyOutput (still honor authorized cancellations)
-        if isinstance(st.out, ObserveOnlyOutput):
-            await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
-            watch_label = self._resolve_commitment_label(
-                out=st.out,
-                commitment_bundle=st.commitment_bundle,
-                admitted_window_turns=ex.admitted_window_turns,
-                speaker_person_id=ctx.ident.person_id,
-                goal_fragments=ex.admitted_goal_frags,
-            )
-            await self._register_watch_proposals(
-                out=st.out,
-                active_goal_id=None,
-                percept=ctx.percept,
-                ident=ctx.ident,
-                vis_scope=ctx.vis_scope,
-                context_tainted=st.context_tainted,
-                commitment_label=watch_label,
-                ephemeral=(ctx.is_ephemeral or not label_permits_persistence(watch_label)),
-            )
-            return None
-
         st.request_summary = ctx.percept.content.strip()[:120] or "User request"
 
         # Defer goal creation across Pass-1 EscalateThinkOutput / RequestMoreMemoryOutput so
@@ -2046,11 +2024,66 @@ class CognitiveEngine:
             or not label_permits_persistence(st.commitment_label)
             or st.broad_is_ephemeral
         )
+        return await self._fg_resolve_stance(
+            ctx, ex, st, budget=ex.budget, fence_ids=st.broad_source_ids
+        )
+
+    async def _fg_resolve_stance(
+        self,
+        ctx: TurnContext,
+        ex: ExecutiveContext,
+        st: TurnState,
+        *,
+        budget: int,
+        fence_ids: list[str],
+    ) -> _ContinueTurn | None:
+        """
+        C8 block A, shared by the first pass and both second passes: resolve the current
+        output's stance. Observe-only ends the turn without a goal (authorized cancellations
+        and watch proposals only). An escalation keeps goal creation deferred to the second
+        pass (H4). Anything else resolves its restricted commitment context first (A2, P2, P3;
+        R-ISO1 dispatches the restricted pass's own stance), then goal operations and watch
+        proposals. `budget` is the active pass's thinking budget, reused by the restricted pass;
+        `fence_ids` are the active pass's dependency IDs. `None` ends the turn.
+
+        `st.active_goal` is `None` on entry from every caller: goals are created only for a
+        non-escalating output, and only an escalating output reaches a second pass. The
+        goal-bearing observe-only branch is kept defensively (inventory §8).
+        """
+        # Never create a new GoalRecord on ObserveOnlyOutput (still honor authorized cancellations)
+        if isinstance(st.out, ObserveOnlyOutput):
+            await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
+            watch_label = self._resolve_commitment_label(
+                out=st.out,
+                commitment_bundle=st.commitment_bundle,
+                admitted_window_turns=ex.admitted_window_turns,
+                speaker_person_id=ctx.ident.person_id,
+                goal_fragments=ex.admitted_goal_frags,
+            )
+            await self._register_watch_proposals(
+                out=st.out,
+                active_goal_id=st.active_goal.goal_id if st.active_goal is not None else None,
+                percept=ctx.percept,
+                ident=ctx.ident,
+                vis_scope=ctx.vis_scope,
+                context_tainted=st.context_tainted,
+                commitment_label=watch_label,
+                ephemeral=(ctx.is_ephemeral or not label_permits_persistence(watch_label)),
+            )
+            if (
+                st.active_goal is not None
+                and st.goal_created_here
+                and not self.goals.has_open_confirmations(
+                    st.active_goal.goal_id, now=ctx.percept.timestamp
+                )
+            ):
+                await self._update_goal_status(st.active_goal.goal_id, "completed")
+            return None
+
         if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
             await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
             st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
         else:
-            # Resolve Restricted Commitment Context BEFORE creating goals/grants/watches/writes (A2, P2, P3)
             st.out, st.exec_res, st.commitment_label, st.commitment_isolated = (
                 await self._isolate_durable_commitment_if_needed(
                     out=st.out,
@@ -2067,7 +2100,7 @@ class CognitiveEngine:
                     pending_conf_block=ex.pending_conf_block,
                     ident=ctx.ident,
                     percept=ctx.percept,
-                    budget=ex.budget,
+                    budget=budget,
                     context_tainted=st.context_tainted,
                     taint_sources=st.taint_sources,
                     turn_abort=ctx.turn_abort,
@@ -2076,10 +2109,9 @@ class CognitiveEngine:
             if (
                 st.exec_res.aborted
                 or ctx.turn_abort.is_set()
-                or self.privacy.any_parent_fenced(st.broad_source_ids)
+                or self.privacy.any_parent_fenced(fence_ids)
             ):
                 return None
-
             # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
             # this pass: observe-only ends the turn without a goal, and an escalation keeps
             # goal creation deferred to the second pass (H4).
@@ -2100,9 +2132,7 @@ class CognitiveEngine:
                 commitment_extra_parents = tuple(
                     sid for sid in st.commitment_label.source_ids if sid and sid != ctx.event_id
                 )
-
-                # Resolve goal_op with strictly isolated commitment lineage (CRITICAL-1, P3!)
-                st.active_goal, st.goal_created_here = await self._apply_goal_ops(
+                updated_goal, created = await self._apply_goal_ops(
                     out=st.out,
                     handle_map=ex.handle_map,
                     stream_id=ex.stream_target,
@@ -2112,20 +2142,24 @@ class CognitiveEngine:
                     source_event_id=ctx.event_id,
                     commitment_parent_ids=commitment_extra_parents,
                     commitment_label=st.commitment_label,
-                    context_tainted=(st.context_tainted or st.commitment_bundle.effective_label.context_tainted),
+                    context_tainted=(
+                        st.context_tainted or st.commitment_bundle.effective_label.context_tainted
+                    ),
                     default_summary=st.safe_default_summary,
                     ephemeral=st.commitment_ephemeral,
+                    existing_goal=st.active_goal,
                     now=ctx.percept.timestamp,
                     summary=self._fg_eligible_goal_summary(ctx, ex, st, st.out, st.commitment_isolated),
                 )
-                if st.active_goal is None or self.privacy.any_parent_fenced(
-                    [*st.broad_source_ids, str(st.active_goal.goal_id)]
+                if updated_goal is None or self.privacy.any_parent_fenced(
+                    [*st.broad_source_ids, str(updated_goal.goal_id)]
                 ):
                     return None
+                st.active_goal = updated_goal
+                st.goal_created_here = st.goal_created_here or created
                 self._fg_bind_goal_abort(ctx, st.active_goal)
                 if ctx.turn_abort.is_set():
                     return None
-
                 await self._register_watch_proposals(
                     out=st.out,
                     active_goal_id=st.active_goal.goal_id,
@@ -2136,7 +2170,6 @@ class CognitiveEngine:
                     commitment_label=st.commitment_label,
                     ephemeral=st.commitment_ephemeral,
                 )
-
         return CONTINUE_TURN
 
     async def _fg_second_pass(
@@ -2199,125 +2232,11 @@ class CognitiveEngine:
                 },
                 capture_policy=st.broad_trace_capture,
             )
-            if isinstance(st.out, ObserveOnlyOutput):
-                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
-                watch_label = self._resolve_commitment_label(
-                    out=st.out,
-                    commitment_bundle=st.commitment_bundle,
-                    admitted_window_turns=ex.admitted_window_turns,
-                    speaker_person_id=ctx.ident.person_id,
-                    goal_fragments=ex.admitted_goal_frags,
-                )
-                await self._register_watch_proposals(
-                    out=st.out,
-                    active_goal_id=st.active_goal.goal_id if st.active_goal is not None else None,
-                    percept=ctx.percept,
-                    ident=ctx.ident,
-                    vis_scope=ctx.vis_scope,
-                    context_tainted=st.context_tainted,
-                    commitment_label=watch_label,
-                    ephemeral=(ctx.is_ephemeral or not label_permits_persistence(watch_label)),
-                )
-                if (
-                    st.active_goal is not None
-                    and st.goal_created_here
-                    and not self.goals.has_open_confirmations(
-                        st.active_goal.goal_id, now=ctx.percept.timestamp
-                    )
-                ):
-                    await self._update_goal_status(st.active_goal.goal_id, "completed")
+            if (
+                await self._fg_resolve_stance(ctx, ex, st, budget=deep_budget, fence_ids=esc_fence_ids)
+                is None
+            ):
                 return None
-
-            if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
-                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
-                st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
-            else:
-                st.out, st.exec_res, st.commitment_label, st.commitment_isolated = (
-                    await self._isolate_durable_commitment_if_needed(
-                        out=st.out,
-                        exec_res=st.exec_res,
-                        broad_bundle=st.broad_bundle,
-                        commitment_bundle=st.commitment_bundle,
-                        admitted_window_turns=ex.admitted_window_turns,
-                        goal_fragments=ex.admitted_goal_frags,
-                        stream_target=ex.stream_target,
-                        output_sit=ex.output_sit,
-                        output_allowed_scopes=ex.output_allowed_scopes,
-                        snapshot=ex.snapshot,
-                        goals_block=ex.goals_block,
-                        pending_conf_block=ex.pending_conf_block,
-                        ident=ctx.ident,
-                        percept=ctx.percept,
-                        budget=deep_budget,
-                        context_tainted=st.context_tainted,
-                        taint_sources=st.taint_sources,
-                        turn_abort=ctx.turn_abort,
-                    )
-                )
-                if (
-                    st.exec_res.aborted
-                    or ctx.turn_abort.is_set()
-                    or self.privacy.any_parent_fenced(esc_fence_ids)
-                ):
-                    return None
-                # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
-                # this pass: observe-only ends the turn without a goal, and an escalation keeps
-                # goal creation deferred to the second pass (H4).
-                if st.commitment_isolated and isinstance(st.out, ObserveOnlyOutput):
-                    await self._fg_observe_after_restricted_pass(ctx, ex, st, st.out, st.commitment_label)
-                    return None
-                if st.commitment_isolated and isinstance(
-                    st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)
-                ):
-                    await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
-                    st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
-                else:
-                    st.commitment_ephemeral = (
-                        ctx.is_ephemeral
-                        or not label_permits_persistence(st.commitment_label)
-                        or (st.broad_is_ephemeral and not st.commitment_isolated)
-                    )
-                    commitment_extra_parents = tuple(
-                        sid for sid in st.commitment_label.source_ids if sid and sid != ctx.event_id
-                    )
-                    updated_goal, created_esc = await self._apply_goal_ops(
-                        out=st.out,
-                        handle_map=ex.handle_map,
-                        stream_id=ex.stream_target,
-                        output_sit=ex.output_sit,
-                        ident=ctx.ident,
-                        vis_scope=ctx.vis_scope,
-                        source_event_id=ctx.event_id,
-                        commitment_parent_ids=commitment_extra_parents,
-                        commitment_label=st.commitment_label,
-                        context_tainted=(
-                            st.context_tainted or st.commitment_bundle.effective_label.context_tainted
-                        ),
-                        default_summary=st.safe_default_summary,
-                        ephemeral=st.commitment_ephemeral,
-                        existing_goal=st.active_goal,
-                        now=ctx.percept.timestamp,
-                        summary=self._fg_eligible_goal_summary(ctx, ex, st, st.out, st.commitment_isolated),
-                    )
-                    if updated_goal is None or self.privacy.any_parent_fenced(
-                        [*st.broad_source_ids, str(updated_goal.goal_id)]
-                    ):
-                        return None
-                    st.active_goal = updated_goal
-                    st.goal_created_here = st.goal_created_here or created_esc
-                    self._fg_bind_goal_abort(ctx, st.active_goal)
-                    if ctx.turn_abort.is_set():
-                        return None
-                    await self._register_watch_proposals(
-                        out=st.out,
-                        active_goal_id=st.active_goal.goal_id,
-                        percept=ctx.percept,
-                        ident=ctx.ident,
-                        vis_scope=ctx.vis_scope,
-                        context_tainted=st.context_tainted,
-                        commitment_label=st.commitment_label,
-                        ephemeral=st.commitment_ephemeral,
-                    )
 
         # Bounded 1-step MemoryMerger recall escalation WITH label propagation, audience/expiry
         # revalidation, TRACE_CONTEXT_EVENTS linkage, & taint recomputation (P2 / P2-4 / C7.1 / H4)
@@ -2459,124 +2378,11 @@ class CognitiveEngine:
                 },
                 capture_policy=st.broad_trace_capture,
             )
-            if isinstance(st.out, ObserveOnlyOutput):
-                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
-                watch_label = self._resolve_commitment_label(
-                    out=st.out,
-                    commitment_bundle=st.commitment_bundle,
-                    admitted_window_turns=ex.admitted_window_turns,
-                    speaker_person_id=ctx.ident.person_id,
-                    goal_fragments=ex.admitted_goal_frags,
-                )
-                await self._register_watch_proposals(
-                    out=st.out,
-                    active_goal_id=st.active_goal.goal_id if st.active_goal is not None else None,
-                    percept=ctx.percept,
-                    ident=ctx.ident,
-                    vis_scope=ctx.vis_scope,
-                    context_tainted=st.context_tainted,
-                    commitment_label=watch_label,
-                    ephemeral=(ctx.is_ephemeral or not label_permits_persistence(watch_label)),
-                )
-                if (
-                    st.active_goal is not None
-                    and st.goal_created_here
-                    and not self.goals.has_open_confirmations(
-                        st.active_goal.goal_id, now=ctx.percept.timestamp
-                    )
-                ):
-                    await self._update_goal_status(st.active_goal.goal_id, "completed")
+            if (
+                await self._fg_resolve_stance(ctx, ex, st, budget=reentry_budget, fence_ids=mem_fence_ids)
+                is None
+            ):
                 return None
-
-            if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
-                await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
-            else:
-                st.out, st.exec_res, st.commitment_label, st.commitment_isolated = (
-                    await self._isolate_durable_commitment_if_needed(
-                        out=st.out,
-                        exec_res=st.exec_res,
-                        broad_bundle=st.broad_bundle,
-                        commitment_bundle=st.commitment_bundle,
-                        admitted_window_turns=ex.admitted_window_turns,
-                        goal_fragments=ex.admitted_goal_frags,
-                        stream_target=ex.stream_target,
-                        output_sit=ex.output_sit,
-                        output_allowed_scopes=ex.output_allowed_scopes,
-                        snapshot=ex.snapshot,
-                        goals_block=ex.goals_block,
-                        pending_conf_block=ex.pending_conf_block,
-                        ident=ctx.ident,
-                        percept=ctx.percept,
-                        budget=reentry_budget,
-                        context_tainted=st.context_tainted,
-                        taint_sources=st.taint_sources,
-                        turn_abort=ctx.turn_abort,
-                    )
-                )
-                if (
-                    st.exec_res.aborted
-                    or ctx.turn_abort.is_set()
-                    or self.privacy.any_parent_fenced(mem_fence_ids)
-                ):
-                    return None
-                # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
-                # this pass: observe-only ends the turn without a goal, and an escalation keeps
-                # goal creation deferred to the second pass (H4).
-                if st.commitment_isolated and isinstance(st.out, ObserveOnlyOutput):
-                    await self._fg_observe_after_restricted_pass(ctx, ex, st, st.out, st.commitment_label)
-                    return None
-                if st.commitment_isolated and isinstance(
-                    st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)
-                ):
-                    await self._apply_cancel_handles(out=st.out, handle_map=ex.handle_map, ident=ctx.ident)
-                    st.safe_default_summary = getattr(st.out, "goal_summary", None) or st.safe_default_summary
-                else:
-                    st.commitment_ephemeral = (
-                        ctx.is_ephemeral
-                        or not label_permits_persistence(st.commitment_label)
-                        or (st.broad_is_ephemeral and not st.commitment_isolated)
-                    )
-                    commitment_extra_parents = tuple(
-                        sid for sid in st.commitment_label.source_ids if sid and sid != ctx.event_id
-                    )
-                    updated_goal, created_mem = await self._apply_goal_ops(
-                        out=st.out,
-                        handle_map=ex.handle_map,
-                        stream_id=ex.stream_target,
-                        output_sit=ex.output_sit,
-                        ident=ctx.ident,
-                        vis_scope=ctx.vis_scope,
-                        source_event_id=ctx.event_id,
-                        commitment_parent_ids=commitment_extra_parents,
-                        commitment_label=st.commitment_label,
-                        context_tainted=(
-                            st.context_tainted or st.commitment_bundle.effective_label.context_tainted
-                        ),
-                        default_summary=st.safe_default_summary,
-                        ephemeral=st.commitment_ephemeral,
-                        existing_goal=st.active_goal,
-                        now=ctx.percept.timestamp,
-                        summary=self._fg_eligible_goal_summary(ctx, ex, st, st.out, st.commitment_isolated),
-                    )
-                    if updated_goal is None or self.privacy.any_parent_fenced(
-                        [*st.broad_source_ids, str(updated_goal.goal_id)]
-                    ):
-                        return None
-                    st.active_goal = updated_goal
-                    st.goal_created_here = st.goal_created_here or created_mem
-                    self._fg_bind_goal_abort(ctx, st.active_goal)
-                    if ctx.turn_abort.is_set():
-                        return None
-                    await self._register_watch_proposals(
-                        out=st.out,
-                        active_goal_id=st.active_goal.goal_id,
-                        percept=ctx.percept,
-                        ident=ctx.ident,
-                        vis_scope=ctx.vis_scope,
-                        context_tainted=st.context_tainted,
-                        commitment_label=st.commitment_label,
-                        ephemeral=st.commitment_ephemeral,
-                    )
 
         # If Pass 2 STILL asks to escalate or request memory, clarify cleanly (hard-capped at <= 1!)
         if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):

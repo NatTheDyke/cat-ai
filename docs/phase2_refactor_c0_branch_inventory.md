@@ -1,7 +1,7 @@
 # Phase 2 Refactor — C0 Baseline Record & Branch-Difference Inventory
 
 **Plan:** [phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md), step C0 (tests only)  
-**Status:** In progress. This inventory and the tests listed in §5 are done; residual gaps are listed in §6.  
+**Status:** In progress. This inventory and the tests listed in §5 are done; residual gaps are listed in §6, and §8 records the C8 starting point (updated for C1–C7).  
 **Line numbers** refer to the baseline revision below, not to later locations.
 
 ## 1. Baseline record
@@ -136,7 +136,7 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 
 ## 6. Residual C0 gaps (deferred, with owners)
 
-- Worker re-entry: research-worker untrusted wrapping (`engine.py:5015`, needs a `web_research` fixture) and the per-call liveness check inside the re-entry tool batch (`_goal_still_active_for_reentry`) are **not covered**. Both are worker-only code that no step changes before C8. Add them in C8, before any commitment/dispatch helper is shared with worker re-entry (recorded in the plan's C8).
+- Worker re-entry: research-worker untrusted wrapping (`engine.py:5015`, needs a `web_research` fixture) and the per-call liveness check inside the re-entry tool batch (`_goal_still_active_for_reentry`) are **not covered**. Both are worker-only code that no step changes before C8. Add them in C8, before any commitment/dispatch helper is shared with worker re-entry (recorded in the plan's C8). *(Closed in C8: see §8.4.)*
 - `narrow_goal_label` returning `None` on `continue` (`engine.py:5966`) is reachable only through a fence on the commitment label's sources or a CAS failure that lands between the caller's own checks and the narrowing. Both are races already guarded by the turn-abort and fence re-checks; no deterministic producer exists without patching internals. A goal-version change between batch calls likewise has no producer other than cancellation, which is covered.
 
 ## 7. C1 output-site inventory (delivery authorization)
@@ -159,3 +159,68 @@ Every engine release path goes through `OutputCoordinator`; no adapter is called
 
 Tests: `tests/test_c1_delivery_authorization.py` (authorized delivery; roster, capture-policy, purge and abort between sinks; pre-dispatch roster, purge, abort and expiry; expiry between sinks; observed-revision binding without an expected revision; per-stream-sink revalidation; SpeechStop between sinks), the L1-P3 and R-OUT1 regressions in `tests/test_c0_known_defects.py`, and the existing cancel-acknowledgement test `tests/test_phase1_v23_pass5_fixes.py::test_pass5_high1_singular_cancel_aborts_live_executive_decode_alice_and_bob` (cancel during a live decode still acknowledges).
 
+## 8. C8 starting point (updated for C1–C7)
+
+Locations are the C7 phase methods, not baseline line numbers.
+
+### 8.1 Where the copies are now
+
+| Region | Now |
+| :--- | :--- |
+| A1 / A2 / A3 | **Merged in C8** into `_fg_resolve_stance(ctx, ex, st, *, budget, fence_ids)`. Callers: `_fg_resolve_commitment` (first pass), and the thinking and recall branches of `_fg_second_pass`. |
+| B1 / B2 | Both branches of `_fg_second_pass`. Not merged yet (§8.5, decisions 1–2). |
+| C1 / C2 | `_fg_dispatch` (`ExecuteToolsOutput` with receipt; tool-free reply). |
+| C3 / C4 | `_wk_dispatch` (re-entry tools with receipt; tool-free reply). |
+| D1 / D2 | Merged in C5 (`SecurityPolicyEngine.entity_read_filter`). |
+
+### 8.2 Semantic fixes landed in every copy
+
+| Fix | Copies | Status |
+| :--- | :--- | :--- |
+| R-ISO1: dispatch the restricted pass's stance (C2) | A1, A2, A3 | All three were identical before the merge, and now share one helper. |
+| C2 goal-summary provenance (`_fg_eligible_goal_summary`) | A1, A2, A3 | All three, now one call. |
+| R-IF1 goal-block labelling (C2) | Pass-1, B1/B2 (reuse), isolation, C1 receipt, worker re-entry and worker receipt, DM nudge | All. B2 carries the Pass-1 goal fragments into its rebuilt bundle. |
+| R-IF2 efference label (C2) | C1, ack, C2 | All. Worker, DM nudge, clarify-fallback and isolated-receipt replies record no restrictions (conservative, as C2 recorded). |
+| L1-P3 guarded emit (C1) | C1 receipt (explicit check after the receipt trace and goal transition), C2, fallback clarify, ack: `abort_event=turn_abort`, revalidated before each sink | All. C3/C4 keep their explicit pre-emit checks. |
+| R-WK1 stranded goals (C3) | Pre-submit re-check; every exit of `_handle_worker_completed` (outer `finally`) | All. |
+
+### 8.3 Final classification of the remaining differences
+
+Block A (§4.1) is **merged**. Statically, `st.active_goal` is `None` and `goal_created_here` is `False` on entry to A2 and A3, because goals are created only for a non-escalating output, and only an escalating output reaches a second pass. `active_goal` is turn-local, so no race can change it; the earlier "except through concurrent status races" caveat does not apply. The differences classified U therefore reduce to identity:
+
+- the observe-only `active_goal_id`;
+- the observe-only completion of a goal created this turn;
+- `existing_goal=active_goal`;
+- the B1/B2 fence sets, which equal `broad_source_ids`;
+- the `goal_created_here or ...` merge;
+- A3 not updating `safe_default_summary` (not read on the fallback-clarify path).
+
+An argument-substituted AST diff of the helper against each pre-merge copy shows exactly these differences: none for A2, one line for A3 and the goal-form lines for A1. Two differences stay as parameters (both intentional): the restricted pass reuses the active pass's thinking budget, and the active pass's fence set. The goal-bearing observe-only branch stays in the helper as defensive code until decision 6.
+
+| Row | Final class | Disposition |
+| :--- | :---: | :--- |
+| §4.2 context bundles, taint recomputation, budget, snippet caps, `extra_note`, chaining, repeated-escalation fallback | I | Parameters of a shared second-pass orchestration (thinking vs recall). |
+| §4.2 B1 has no explicit audience-revision check | A | Decision 1. |
+| §4.2 B1 trace lacks `context_tainted` / `taint_sources`; `input_trimmed` only on `executive_plan` | A (trace content) | Decision 2. |
+| §4.3 goal operations, per-call liveness source, tool-call label, receipt context | I | Worker re-entry cannot create, continue or cancel goals. The foreground refreshes only persisted goals. Worker re-entry labels and contexts are untrusted. |
+| §4.3 pre-emit re-check | Corrected (C1) | §8.2. |
+| §4.3 efference label | Corrected (C2) / I | The foreground uses the R-IF2 rule. The worker combines the admission and receipt labels and records no restrictions. |
+| §4.3 re-entry stance handling | A | Decision 3. |
+| §4.3 goal status after tools | A | Decision 4. |
+| Plan row "default summary after isolation" | Corrected (C2) | `_fg_eligible_goal_summary`. |
+
+### 8.4 Worker prerequisites (closed before any helper is shared with worker re-entry)
+
+`tests/test_c8_worker_reentry_gaps.py` covers:
+
+- **Untrusted wrapping.** A research worker's result is wrapped in `<untrusted_external_data>`, an embedded closing tag is neutralized, and the turn is marked tainted. A coding worker's result is not wrapped. The rule `worker_name == "research"` is redundant defence in depth: the research worker's own label is already `external_untrusted`, so removing the name check alone is not observable.
+- **Per-call liveness inside the re-entry tool batch.** Cancelling the goal or changing the roster between two calls stops the batch before the second call is attempted, makes no receipt call and emits nothing more. The roster change releases the goal (R-WK1). The pre-call and post-call checks are adjacent, with no await between them, so either one alone suffices. Removing both is caught, and `MCPRegistry` would also refuse the second call.
+
+### 8.5 Decisions required before the rest of C8
+
+1. **B1 audience-revision check.** The thinking escalation relies on `configure_stream` aborting the turn when the revision bumps. B2 checks explicitly. Proposal: add an explicit check before the deeper deliberation in the shared orchestration (fail-closed, and unobservable today).
+2. **Second-pass trace payload.** `executive_escalated_think` lacks `context_tainted` / `taint_sources`. Proposal: add them, with the same values as Pass 1 since the thinking pass adds no inputs; `input_trimmed` stays Pass-1-only.
+3. **Worker re-entry stances.** `ack_and_work`, `escalate_think` and `request_more_memory` fall into the tool-free branch. `observe_only` drops a coding worker's `verbatim_block` and completes the goal.
+4. **Goal status after tools.** The foreground cancels a goal on all-failed outcomes only if it was created this turn, and leaves `awaiting_confirmation` to the registry. The worker cancels regardless of origin and sets `awaiting_confirmation` explicitly.
+5. **C7 observations.** A stop signal during the foreground receipt re-entry leaves a goal `active` after its tool succeeded, with no reply. An exception in dispatch after goal binding leaves the goal `active`.
+6. **Dead goal-bearing observe-only code** in `_fg_resolve_stance` and `_fg_observe_after_restricted_pass`: remove it now (plan row "no implicit creation, attachment or mutation of a goal from passive observation"), or keep it defensively.

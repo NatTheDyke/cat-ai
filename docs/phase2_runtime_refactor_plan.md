@@ -335,6 +335,13 @@ Do not change intentional branch differences just to reduce duplication. Any add
 
 **Exit:** exhaustive stance/second-pass matrix, prompt and effects comparison, no unauthorized new side effects/grants, both foreground and worker cases pass, architect approval for unresolved semantic choices.
 
+**C8 progress (part 1).** See [the inventory §8](phase2_refactor_c0_branch_inventory.md#8-c8-starting-point-updated-for-c1c7) for the updated difference table and the decisions still open. Done so far:
+
+- **Worker prerequisites closed.** `tests/test_c8_worker_reentry_gaps.py` (5 tests) covers research-worker untrusted wrapping and the per-call liveness check inside the re-entry tool batch. A mutation run catches never wrapping, no sanitizing, and both liveness checks removed. The research-name rule alone and each liveness check alone are redundant (inventory §8.4).
+- **Block A merged.** `_fg_resolve_stance` replaces the three post-deliberation copies; `engine.py` goes from 5,823 to 5,629 lines. Every remaining difference was classified U and reduces to identity, because `active_goal` is statically `None` on entry. An argument-substituted AST diff against each pre-merge copy shows only those differences. The two intentional differences (restricted-pass budget and fence set) are parameters.
+- **Tests.** `tests/test_c8_stance_resolution.py` (10 tests) checks three things: a second pass that ends the turn never reaches dispatch, the restricted pass reuses the active pass's budget, and a purge during the restricted pass ends the turn before any commitment on both the first and the deeper pass. These pass on the pre-merge engine. A mutation run catches 4 of 5 seeded faults. The survivor, ignoring the fence set after the restricted pass, is an equivalent mutant: a purge of those sources also aborts the in-flight stream, and no await separates the call's return from the check.
+- **Open.** Merging B1/B2 and sharing narrow helpers with worker re-entry wait for decisions 1–6 in inventory §8.5.
+
 ### C9–C11 — Move phases into runtime modules [mechanical series]
 
 - **C9:** extract control, perception and private watch lanes. Maintain verified control priority, audience separation and private-only inference boundaries.
