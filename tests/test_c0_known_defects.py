@@ -4,7 +4,7 @@ C0 known-defect regressions (docs/phase2_runtime_refactor_plan.md §4, C0).
 Each test asserts the CORRECT behavior. Open defects are marked `xfail(strict=True)`; the
 fix commit named in each marker must remove it, and an unexpected pass fails the suite so a
 fix can never land silently. Tests whose defect is fixed stay here as plain regressions
-(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4, fixed in C2).
+(L1-P3 and R-OUT1, fixed in C1; H1-P3 D1, D2 and D4 and R-ISO1, fixed in C2).
 """
 
 from __future__ import annotations
@@ -49,19 +49,10 @@ async def _goal_rows(engine: CognitiveEngine, stream_id: str) -> list[tuple[str,
 
 
 # ---------------------------------------------------------------------------
-# R-ISO1 (new in C0): restricted commitment re-deliberation stance is not re-dispatched
+# R-ISO1 (fixed in C2): the restricted commitment pass is dispatched by its own stance
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "R-ISO1: _isolate_durable_commitment_if_needed returns the restricted pass's output "
-        "without re-dispatching its stance, so an observe_only restricted pass still reaches "
-        "_apply_goal_ops and creates an orphaned active goal (engine.py:2560-2617, 3600-3643). "
-        "Remove in C2."
-    ),
-)
 async def test_r_iso1_restricted_pass_observe_only_creates_no_goal(tmp_path: Path) -> None:
     """
     Broad pass proposes a durable write while an unknown bystander's NO_STORE turn sits in the
@@ -136,15 +127,6 @@ async def test_r_iso1_restricted_pass_observe_only_creates_no_goal(tmp_path: Pat
         assert all(a.target_stream_id != "room:iso" for a in emitted)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "R-ISO1: an escalate_think restricted pass is not re-dispatched either; the goal is "
-        "created before the deeper pass (contrary to the H4 deferral rule), which is also what "
-        "makes the goal-bearing branches of the escalation copies reachable "
-        "(engine.py:2680-2706). Remove in the R-ISO1 fix commit."
-    ),
-)
 async def test_r_iso1_restricted_pass_escalate_defers_goal_creation(tmp_path: Path) -> None:
     """
     Restricted commitment pass returns `escalate_think`; the deeper pass then returns
@@ -207,6 +189,74 @@ async def test_r_iso1_restricted_pass_escalate_defers_goal_creation(tmp_path: Pa
         await engine.wait_idle()
         assert harness.queues[1] == []
         assert await _goal_rows(engine, "room:iso") == []
+
+
+async def test_r_iso1_restricted_pass_after_think_escalation_observe_only_creates_no_goal(
+    tmp_path: Path,
+) -> None:
+    """
+    Second isolation site: Pass 1 escalates, the deeper pass proposes a durable write, and the
+    restricted commitment pass then decides `observe_only`. The turn must end with no goal.
+    """
+    t0 = utc_now() - timedelta(minutes=5)
+    durable = {
+        "stance": "execute_tools",
+        "goal_op": "create",
+        "goal_summary": "Broad proposal",
+        "direct_tool_calls": [
+            {
+                "toolset": "personal",
+                "tool_name": "personal.create_reminder",
+                "arguments": {"text": "take vitamins", "delay_sec": 300},
+            }
+        ],
+    }
+    harness = _SlotRoutedMockHarness(
+        slot0=[_gate("S"), {"json": _stage2(topic_summary="Vitamin reminder")}],
+        slot1=[
+            {"json": {"stance": "escalate_think", "escalation_reason": "unsure"}},
+            {"assert_prompt_contains": "Deeper pass requested", "json": durable},
+            {
+                "assert_prompt_contains": "Restricted commitment pass",
+                "json": {"stance": "observe_only", "goal_summary": "RISO1_A2_ORPHAN"},
+            },
+        ],
+    )
+    emitted: list[OutgoingAction] = []
+
+    async def _sink(action: OutgoingAction) -> None:
+        emitted.append(action)
+
+    async with CognitiveEngine(
+        db_path=tmp_path / "r_iso1c.db",
+        config_dir="config",
+        llama_client=harness.client,
+        output_sinks=(_sink,),
+    ) as engine:
+        engine.configure_stream("room:iso", audience_mode="partial_unknown")
+        await engine.handle_percept(
+            _percept(
+                None,
+                "just passing through",
+                stream_id="room:iso",
+                channel="mic_room",
+                confidence=0.20,
+                timestamp=t0,
+            )
+        )
+        await engine.handle_percept(
+            _percept(
+                "alice",
+                "@cat remind me to take vitamins",
+                stream_id="room:iso",
+                mention=True,
+                timestamp=t0 + timedelta(seconds=2),
+            )
+        )
+        await engine.wait_idle()
+        assert harness.queues[1] == []
+        assert await _goal_rows(engine, "room:iso") == []
+        assert all(a.target_stream_id != "room:iso" for a in emitted)
 
 
 # ---------------------------------------------------------------------------

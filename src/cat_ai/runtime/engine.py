@@ -2541,6 +2541,36 @@ class CognitiveEngine:
             ):
                 turn_abort.set()
 
+        async def _observe_after_restricted_pass(
+            obs: ObserveOnlyOutput, restricted_label: InformationLabel
+        ) -> None:
+            """
+            R-ISO1: a restricted commitment pass that decides `observe_only` is honored exactly as
+            a fresh `observe_only` (no GoalRecord; authorized cancellations and watch proposals
+            only), labelled with the restricted context it was generated from. Goal creation is
+            deferred across escalation, so no goal can exist here; any that somehow does is closed
+            exactly as the escalation copies close one.
+            """
+            await self._apply_cancel_handles(out=obs, handle_map=handle_map, ident=ident)
+            await self._register_watch_proposals(
+                out=obs,
+                active_goal_id=active_goal.goal_id if active_goal is not None else None,
+                percept=percept,
+                ident=ident,
+                vis_scope=vis_scope,
+                context_tainted=context_tainted,
+                commitment_label=restricted_label,
+                ephemeral=(is_ephemeral or not label_permits_persistence(restricted_label)),
+            )
+            if (
+                active_goal is not None
+                and goal_created_here
+                and not self.goals.has_open_confirmations(
+                    active_goal.goal_id, now=percept.timestamp
+                )
+            ):
+                await self._update_goal_status(active_goal.goal_id, "completed")
+
         # Defer goal creation across Pass-1 EscalateThinkOutput / RequestMoreMemoryOutput so
         # broad Pass-1 goals are NEVER pre-created or leaked before Pass-2 narrowing (H4).
         active_goal: GoalRecord | None = None
@@ -2585,49 +2615,61 @@ class CognitiveEngine:
             ):
                 return None
 
-            commitment_ephemeral = (
-                is_ephemeral
-                or not label_permits_persistence(commitment_label)
-                or (broad_is_ephemeral and not commitment_isolated)
-            )
-            commitment_extra_parents = tuple(
-                sid for sid in commitment_label.source_ids if sid and sid != event_id
-            )
-
-            # Resolve goal_op with strictly isolated commitment lineage (CRITICAL-1, P3!)
-            active_goal, goal_created_here = await self._apply_goal_ops(
-                out=out,
-                handle_map=handle_map,
-                stream_id=stream_target,
-                output_sit=output_sit,
-                ident=ident,
-                vis_scope=vis_scope,
-                source_event_id=event_id,
-                commitment_parent_ids=commitment_extra_parents,
-                commitment_label=commitment_label,
-                context_tainted=(context_tainted or commitment_bundle.effective_label.context_tainted),
-                default_summary=safe_default_summary,
-                ephemeral=commitment_ephemeral,
-                now=percept.timestamp,
-            )
-            if active_goal is None or self.privacy.any_parent_fenced(
-                [*broad_source_ids, str(active_goal.goal_id)]
+            # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
+            # this pass: observe-only ends the turn without a goal, and an escalation keeps
+            # goal creation deferred to the second pass (H4).
+            if commitment_isolated and isinstance(out, ObserveOnlyOutput):
+                await _observe_after_restricted_pass(out, commitment_label)
+                return None
+            if commitment_isolated and isinstance(
+                out, (EscalateThinkOutput, RequestMoreMemoryOutput)
             ):
-                return None
-            _bind_goal_abort(active_goal)
-            if turn_abort.is_set():
-                return None
+                await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
+                safe_default_summary = getattr(out, "goal_summary", None) or safe_default_summary
+            else:
+                commitment_ephemeral = (
+                    is_ephemeral
+                    or not label_permits_persistence(commitment_label)
+                    or (broad_is_ephemeral and not commitment_isolated)
+                )
+                commitment_extra_parents = tuple(
+                    sid for sid in commitment_label.source_ids if sid and sid != event_id
+                )
 
-            await self._register_watch_proposals(
-                out=out,
-                active_goal_id=active_goal.goal_id,
-                percept=percept,
-                ident=ident,
-                vis_scope=vis_scope,
-                context_tainted=context_tainted,
-                commitment_label=commitment_label,
-                ephemeral=commitment_ephemeral,
-            )
+                # Resolve goal_op with strictly isolated commitment lineage (CRITICAL-1, P3!)
+                active_goal, goal_created_here = await self._apply_goal_ops(
+                    out=out,
+                    handle_map=handle_map,
+                    stream_id=stream_target,
+                    output_sit=output_sit,
+                    ident=ident,
+                    vis_scope=vis_scope,
+                    source_event_id=event_id,
+                    commitment_parent_ids=commitment_extra_parents,
+                    commitment_label=commitment_label,
+                    context_tainted=(context_tainted or commitment_bundle.effective_label.context_tainted),
+                    default_summary=safe_default_summary,
+                    ephemeral=commitment_ephemeral,
+                    now=percept.timestamp,
+                )
+                if active_goal is None or self.privacy.any_parent_fenced(
+                    [*broad_source_ids, str(active_goal.goal_id)]
+                ):
+                    return None
+                _bind_goal_abort(active_goal)
+                if turn_abort.is_set():
+                    return None
+
+                await self._register_watch_proposals(
+                    out=out,
+                    active_goal_id=active_goal.goal_id,
+                    percept=percept,
+                    ident=ident,
+                    vis_scope=vis_scope,
+                    context_tainted=context_tainted,
+                    commitment_label=commitment_label,
+                    ephemeral=commitment_ephemeral,
+                )
 
         # Bounded 1-step deeper thinking escalation
         if isinstance(out, EscalateThinkOutput):
@@ -2736,51 +2778,63 @@ class CognitiveEngine:
                     or self.privacy.any_parent_fenced(esc_fence_ids)
                 ):
                     return None
-                commitment_ephemeral = (
-                    is_ephemeral
-                    or not label_permits_persistence(commitment_label)
-                    or (broad_is_ephemeral and not commitment_isolated)
-                )
-                commitment_extra_parents = tuple(
-                    sid for sid in commitment_label.source_ids if sid and sid != event_id
-                )
-                updated_goal, created_esc = await self._apply_goal_ops(
-                    out=out,
-                    handle_map=handle_map,
-                    stream_id=stream_target,
-                    output_sit=output_sit,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    source_event_id=event_id,
-                    commitment_parent_ids=commitment_extra_parents,
-                    commitment_label=commitment_label,
-                    context_tainted=(
-                        context_tainted or commitment_bundle.effective_label.context_tainted
-                    ),
-                    default_summary=safe_default_summary,
-                    ephemeral=commitment_ephemeral,
-                    existing_goal=active_goal,
-                    now=percept.timestamp,
-                )
-                if updated_goal is None or self.privacy.any_parent_fenced(
-                    [*broad_source_ids, str(updated_goal.goal_id)]
+                # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
+                # this pass: observe-only ends the turn without a goal, and an escalation keeps
+                # goal creation deferred to the second pass (H4).
+                if commitment_isolated and isinstance(out, ObserveOnlyOutput):
+                    await _observe_after_restricted_pass(out, commitment_label)
+                    return None
+                if commitment_isolated and isinstance(
+                    out, (EscalateThinkOutput, RequestMoreMemoryOutput)
                 ):
-                    return None
-                active_goal = updated_goal
-                goal_created_here = goal_created_here or created_esc
-                _bind_goal_abort(active_goal)
-                if turn_abort.is_set():
-                    return None
-                await self._register_watch_proposals(
-                    out=out,
-                    active_goal_id=active_goal.goal_id,
-                    percept=percept,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    context_tainted=context_tainted,
-                    commitment_label=commitment_label,
-                    ephemeral=commitment_ephemeral,
-                )
+                    await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
+                    safe_default_summary = getattr(out, "goal_summary", None) or safe_default_summary
+                else:
+                    commitment_ephemeral = (
+                        is_ephemeral
+                        or not label_permits_persistence(commitment_label)
+                        or (broad_is_ephemeral and not commitment_isolated)
+                    )
+                    commitment_extra_parents = tuple(
+                        sid for sid in commitment_label.source_ids if sid and sid != event_id
+                    )
+                    updated_goal, created_esc = await self._apply_goal_ops(
+                        out=out,
+                        handle_map=handle_map,
+                        stream_id=stream_target,
+                        output_sit=output_sit,
+                        ident=ident,
+                        vis_scope=vis_scope,
+                        source_event_id=event_id,
+                        commitment_parent_ids=commitment_extra_parents,
+                        commitment_label=commitment_label,
+                        context_tainted=(
+                            context_tainted or commitment_bundle.effective_label.context_tainted
+                        ),
+                        default_summary=safe_default_summary,
+                        ephemeral=commitment_ephemeral,
+                        existing_goal=active_goal,
+                        now=percept.timestamp,
+                    )
+                    if updated_goal is None or self.privacy.any_parent_fenced(
+                        [*broad_source_ids, str(updated_goal.goal_id)]
+                    ):
+                        return None
+                    active_goal = updated_goal
+                    goal_created_here = goal_created_here or created_esc
+                    _bind_goal_abort(active_goal)
+                    if turn_abort.is_set():
+                        return None
+                    await self._register_watch_proposals(
+                        out=out,
+                        active_goal_id=active_goal.goal_id,
+                        percept=percept,
+                        ident=ident,
+                        vis_scope=vis_scope,
+                        context_tainted=context_tainted,
+                        commitment_label=commitment_label,
+                        ephemeral=commitment_ephemeral,
+                    )
 
         # Bounded 1-step MemoryMerger recall escalation WITH label propagation, audience/expiry
         # revalidation, TRACE_CONTEXT_EVENTS linkage, & taint recomputation (P2 / P2-4 / C7.1 / H4)
@@ -2979,51 +3033,63 @@ class CognitiveEngine:
                     or self.privacy.any_parent_fenced(mem_fence_ids)
                 ):
                     return None
-                commitment_ephemeral = (
-                    is_ephemeral
-                    or not label_permits_persistence(commitment_label)
-                    or (broad_is_ephemeral and not commitment_isolated)
-                )
-                commitment_extra_parents = tuple(
-                    sid for sid in commitment_label.source_ids if sid and sid != event_id
-                )
-                updated_goal, created_mem = await self._apply_goal_ops(
-                    out=out,
-                    handle_map=handle_map,
-                    stream_id=stream_target,
-                    output_sit=output_sit,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    source_event_id=event_id,
-                    commitment_parent_ids=commitment_extra_parents,
-                    commitment_label=commitment_label,
-                    context_tainted=(
-                        context_tainted or commitment_bundle.effective_label.context_tainted
-                    ),
-                    default_summary=safe_default_summary,
-                    ephemeral=commitment_ephemeral,
-                    existing_goal=active_goal,
-                    now=percept.timestamp,
-                )
-                if updated_goal is None or self.privacy.any_parent_fenced(
-                    [*broad_source_ids, str(updated_goal.goal_id)]
+                # R-ISO1: dispatch the restricted pass's stance exactly like a fresh output of
+                # this pass: observe-only ends the turn without a goal, and an escalation keeps
+                # goal creation deferred to the second pass (H4).
+                if commitment_isolated and isinstance(out, ObserveOnlyOutput):
+                    await _observe_after_restricted_pass(out, commitment_label)
+                    return None
+                if commitment_isolated and isinstance(
+                    out, (EscalateThinkOutput, RequestMoreMemoryOutput)
                 ):
-                    return None
-                active_goal = updated_goal
-                goal_created_here = goal_created_here or created_mem
-                _bind_goal_abort(active_goal)
-                if turn_abort.is_set():
-                    return None
-                await self._register_watch_proposals(
-                    out=out,
-                    active_goal_id=active_goal.goal_id,
-                    percept=percept,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    context_tainted=context_tainted,
-                    commitment_label=commitment_label,
-                    ephemeral=commitment_ephemeral,
-                )
+                    await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
+                    safe_default_summary = getattr(out, "goal_summary", None) or safe_default_summary
+                else:
+                    commitment_ephemeral = (
+                        is_ephemeral
+                        or not label_permits_persistence(commitment_label)
+                        or (broad_is_ephemeral and not commitment_isolated)
+                    )
+                    commitment_extra_parents = tuple(
+                        sid for sid in commitment_label.source_ids if sid and sid != event_id
+                    )
+                    updated_goal, created_mem = await self._apply_goal_ops(
+                        out=out,
+                        handle_map=handle_map,
+                        stream_id=stream_target,
+                        output_sit=output_sit,
+                        ident=ident,
+                        vis_scope=vis_scope,
+                        source_event_id=event_id,
+                        commitment_parent_ids=commitment_extra_parents,
+                        commitment_label=commitment_label,
+                        context_tainted=(
+                            context_tainted or commitment_bundle.effective_label.context_tainted
+                        ),
+                        default_summary=safe_default_summary,
+                        ephemeral=commitment_ephemeral,
+                        existing_goal=active_goal,
+                        now=percept.timestamp,
+                    )
+                    if updated_goal is None or self.privacy.any_parent_fenced(
+                        [*broad_source_ids, str(updated_goal.goal_id)]
+                    ):
+                        return None
+                    active_goal = updated_goal
+                    goal_created_here = goal_created_here or created_mem
+                    _bind_goal_abort(active_goal)
+                    if turn_abort.is_set():
+                        return None
+                    await self._register_watch_proposals(
+                        out=out,
+                        active_goal_id=active_goal.goal_id,
+                        percept=percept,
+                        ident=ident,
+                        vis_scope=vis_scope,
+                        context_tainted=context_tainted,
+                        commitment_label=commitment_label,
+                        ephemeral=commitment_ephemeral,
+                    )
 
         # If Pass 2 STILL asks to escalate or request memory, clarify cleanly (hard-capped at <= 1!)
         if isinstance(out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
