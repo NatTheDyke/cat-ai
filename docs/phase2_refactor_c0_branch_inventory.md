@@ -39,7 +39,7 @@ Pass 1 defers goal creation for `escalate_think` / `request_more_memory` (H4). B
 - `observe_only`: A1 continues into `_apply_goal_ops` and creates a goal, contradicting A1's own rule "Never create a new GoalRecord on ObserveOnlyOutput". No later branch completes it, so an **orphaned `active` goal** (with summary) stays in RAM and SQLite and appears in later `active_goals_block`s.
 - `escalate_think` / `request_more_memory`: a goal is created **before** the second pass (contrary to H4), and A2/A3's goal-bearing branches become reachable. With a deeper `observe_only`, the goal is created and then marked `completed`.
 
-Both cases are reproduced as strict xfails (`test_r_iso1_*` in `tests/test_c0_known_defects.py`). The duplicate `if clean_res.aborted:` branch at `3638–3641` returns the same value on both arms (harmless). **Proposed disposition:** add R-ISO1 to plan §4; fix in C2 (commitment provenance) by dispatching the restricted pass's stance through the same block A as a fresh Pass-1 output.
+Both cases are reproduced as strict xfails (`test_r_iso1_*` in `tests/test_c0_known_defects.py`). The duplicate `if clean_res.aborted:` branch at `3638–3641` returns the same value on both arms (harmless). **Disposition:** recorded in plan §4; fixed in C2 (commitment provenance) by dispatching the restricted pass's stance through the same block A as a fresh Pass-1 output.
 
 ## 4. Difference table
 

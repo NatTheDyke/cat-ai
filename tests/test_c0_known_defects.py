@@ -59,7 +59,7 @@ async def _goal_rows(engine: CognitiveEngine, stream_id: str) -> list[tuple[str,
         "R-ISO1: _isolate_durable_commitment_if_needed returns the restricted pass's output "
         "without re-dispatching its stance, so an observe_only restricted pass still reaches "
         "_apply_goal_ops and creates an orphaned active goal (engine.py:2560-2617, 3600-3643). "
-        "Remove in the R-ISO1 fix commit."
+        "Remove in C2."
     ),
 )
 async def test_r_iso1_restricted_pass_observe_only_creates_no_goal(tmp_path: Path) -> None:
