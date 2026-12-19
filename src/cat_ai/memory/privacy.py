@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -136,6 +136,279 @@ class PurgeReport:
     ltm_fts_deleted: int = 0
     episode_vecs_deleted: int = 0
     belief_vecs_deleted: int = 0
+
+
+class _CommitmentRetentionPhase:
+    """
+    The retention sweep's goal / commitment filtering phase (refactor plan C12a).
+
+    Given candidate goals, actions, pending confirmations, watch items and reminders reached
+    from expiring sources, decides which are wiped. It has two stages:
+
+    - Owner-tier filters (`unprotected_*`): a candidate survives automatic expiry while its
+      owner, or its parent goal's owner, holds a protected tier (`_PROTECTED_RETENTION_TIERS`).
+      The sweep applies them to the initial candidates and again at each step of the expiry
+      cascade.
+    - The untrusted-root stage (`untrusted_root_stage`): actions and confirmations descending
+      from an expiring untrusted, tainted or guest root are wiped (unexecuted) or redacted
+      (executed) even on a protected owner's goal.
+
+    Every query runs on the sweep's own connection, inside its single transaction.
+    """
+
+    def __init__(
+        self,
+        *,
+        select_ids: Callable[[aiosqlite.Connection, str, set[str]], Awaitable[set[str]]],
+        collect_descendants: Callable[[list[str]], Awaitable[dict[str, set[str]]]],
+        person_tiers: dict[str, PermissionTier],
+    ) -> None:
+        self._select_ids = select_ids
+        self._collect_descendants = collect_descendants
+        self._person_tiers = person_tiers
+
+    def tier_for(self, person_id: str | None) -> PermissionTier:
+        if person_id is None:
+            return PermissionTier.UNTRUSTED
+        return self._person_tiers.get(str(person_id), PermissionTier.UNTRUSTED)
+
+    def is_protected_owner(self, person_id: str | None) -> bool:
+        if person_id is None:
+            return False
+        return self._person_tiers.get(str(person_id)) in _PROTECTED_RETENTION_TIERS
+
+    async def unprotected_goals(self, conn: aiosqlite.Connection, ids: set[str]) -> set[str]:
+        """Live candidate goals whose owner is not protected."""
+        out: set[str] = set()
+        for batch in _chunked(ids):
+            ph = ",".join("?" for _ in batch)
+            async with conn.execute(
+                f"""
+                SELECT goal_id, owner_person_id
+                FROM goals
+                WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
+                """,
+                batch,
+            ) as cur:
+                for gid, owner_id in await cur.fetchall():
+                    if not self.is_protected_owner(owner_id):
+                        out.add(str(gid))
+        return out
+
+    async def unprotected_actions(self, conn: aiosqlite.Connection, ids: set[str]) -> set[str]:
+        """Live candidate actions whose goal's owner is not protected."""
+        out: set[str] = set()
+        for batch in _chunked(ids):
+            ph = ",".join("?" for _ in batch)
+            async with conn.execute(
+                f"""
+                SELECT a.action_id, g.owner_person_id
+                FROM action_records a
+                LEFT JOIN goals g ON g.goal_id = a.goal_id
+                WHERE a.action_id IN ({ph}) AND a.tombstoned_at IS NULL
+                """,
+                batch,
+            ) as cur:
+                for aid, goal_owner_id in await cur.fetchall():
+                    if not self.is_protected_owner(goal_owner_id):
+                        out.add(str(aid))
+        return out
+
+    async def unprotected_confirmations(
+        self, conn: aiosqlite.Connection, ids: set[str]
+    ) -> set[str]:
+        """Candidate pending confirmations whose goal's owner is not protected."""
+        out: set[str] = set()
+        for batch in _chunked(ids):
+            ph = ",".join("?" for _ in batch)
+            async with conn.execute(
+                f"""
+                SELECT c.confirmation_id, g.owner_person_id
+                FROM pending_confirmations c
+                LEFT JOIN goals g ON g.goal_id = c.goal_id
+                WHERE c.confirmation_id IN ({ph})
+                """,
+                batch,
+            ) as cur:
+                for cid, goal_owner_id in await cur.fetchall():
+                    if not self.is_protected_owner(goal_owner_id):
+                        out.add(str(cid))
+        return out
+
+    async def unprotected_watches(self, conn: aiosqlite.Connection, ids: set[str]) -> set[str]:
+        """Live candidate watch items protected by neither their owner nor their goal's owner."""
+        out: set[str] = set()
+        for batch in _chunked(ids):
+            ph = ",".join("?" for _ in batch)
+            async with conn.execute(
+                f"""
+                SELECT w.watch_id, w.owner_person_id, g.owner_person_id
+                FROM watch_items w
+                LEFT JOIN goals g ON g.goal_id = w.source_goal_id
+                WHERE w.watch_id IN ({ph}) AND w.tombstoned_at IS NULL
+                """,
+                batch,
+            ) as cur:
+                for wid, owner_id, goal_owner_id in await cur.fetchall():
+                    if not self.is_protected_owner(owner_id) and not self.is_protected_owner(
+                        goal_owner_id
+                    ):
+                        out.add(str(wid))
+        return out
+
+    async def unprotected_reminders(
+        self, conn: aiosqlite.Connection, ids: set[str]
+    ) -> set[str]:
+        """Live candidate reminders protected by neither their owner nor their goal's owner."""
+        out: set[str] = set()
+        for batch in _chunked(ids):
+            ph = ",".join("?" for _ in batch)
+            async with conn.execute(
+                f"""
+                SELECT r.reminder_id, r.owner_person_id, g.owner_person_id
+                FROM reminders r
+                LEFT JOIN goals g ON g.goal_id = r.goal_id
+                WHERE r.reminder_id IN ({ph}) AND r.tombstoned_at IS NULL
+                """,
+                batch,
+            ) as cur:
+                for rid, owner_id, goal_owner_id in await cur.fetchall():
+                    if not self.is_protected_owner(owner_id) and not self.is_protected_owner(
+                        goal_owner_id
+                    ):
+                        out.add(str(rid))
+        return out
+
+    async def untrusted_root_stage(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        expired_stm_rows: Sequence[Sequence[object]],
+        expired_set: set[str],
+        wipe_stm_ids: set[str],
+        expired_anchor_authors: dict[str, str | None],
+        wipe_belief_ids: set[str],
+        wipe_episode_ids: set[str],
+        cand_action_ids: set[str],
+        cand_conf_ids: set[str],
+        direct_expired_anchor_actions: set[str],
+        direct_expired_confs: set[str],
+        direct_expired_anchor_confs: set[str],
+        wipe_action_ids: set[str],
+        wipe_conf_ids: set[str],
+    ) -> tuple[set[str], set[str], set[str], set[str]]:
+        """
+        M2-P2 (C10.3): untrusted / guest / expired-anchor action and confirmation sweep, plus
+        unconditional cleanup of expired pending confirmations.
+
+        Returns `(wipe_action_ids, wipe_conf_ids, redact_action_ids, extra_trace_ids)`, the
+        first two being supersets of the sets passed in.
+        """
+        wipe_action_ids = set(wipe_action_ids)
+        wipe_conf_ids = set(wipe_conf_ids)
+        untrusted_expiring_roots: set[str] = set()
+        for r in expired_stm_rows:
+            eid = str(r[0])
+            spk = str(r[1]) if r[1] is not None else None
+            is_eff_row = bool(r[4]) or spk == "self"
+            prov = str(r[7])
+            ctx_tainted = bool(r[8])
+            if (
+                prov == "external_untrusted"
+                or ctx_tainted
+                or (not is_eff_row and self.tier_for(spk) in _UNTRUSTED_OR_GUEST_TIERS)
+                or (
+                    spk not in (None, "self")
+                    and self.tier_for(spk) in _UNTRUSTED_OR_GUEST_TIERS
+                )
+            ):
+                untrusted_expiring_roots.add(eid)
+        extra_wiped_stm = wipe_stm_ids - expired_set
+        if extra_wiped_stm:
+            untrusted_expiring_roots |= await self._select_ids(
+                conn,
+                "SELECT event_id FROM short_term_events "
+                "WHERE event_id IN ({ph}) AND tombstoned_at IS NULL "
+                "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
+                extra_wiped_stm,
+            )
+        for aid, auth_pid in expired_anchor_authors.items():
+            if auth_pid is None or self.tier_for(auth_pid) in _UNTRUSTED_OR_GUEST_TIERS:
+                untrusted_expiring_roots.add(aid)
+        if wipe_belief_ids:
+            untrusted_expiring_roots |= await self._select_ids(
+                conn,
+                "SELECT assertion_id FROM belief_assertions "
+                "WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL "
+                "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
+                wipe_belief_ids,
+            )
+        if wipe_episode_ids:
+            untrusted_expiring_roots |= await self._select_ids(
+                conn,
+                "SELECT episode_summary_id FROM ltm_episodes "
+                "WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL "
+                "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
+                wipe_episode_ids,
+            )
+
+        untrusted_cand_actions: set[str] = set()
+        untrusted_cand_confs: set[str] = set()
+        extra_trace_ids: set[str] = set()
+        if untrusted_expiring_roots:
+            untrusted_desc = await self._collect_descendants(list(untrusted_expiring_roots))
+            untrusted_cand_actions = set(untrusted_desc.get("action_record", set()))
+            untrusted_cand_confs = set(untrusted_desc.get("pending_confirmation", set()))
+            extra_trace_ids = set(untrusted_desc.get("cognitive_trace", set()))
+
+        redact_action_ids: set[str] = set()
+        eval_action_ids = (
+            cand_action_ids | direct_expired_anchor_actions | untrusted_cand_actions
+        ) - wipe_action_ids
+        if eval_action_ids:
+            for batch in _chunked(eval_action_ids):
+                ph = ",".join("?" for _ in batch)
+                async with conn.execute(
+                    f"""
+                    SELECT a.action_id, a.state, a.consumed_grant_id,
+                           a.redacted_reason, g.owner_person_id
+                    FROM action_records a
+                    LEFT JOIN goals g ON g.goal_id = a.goal_id
+                    WHERE a.action_id IN ({ph}) AND a.tombstoned_at IS NULL
+                    """,
+                    batch,
+                ) as cur:
+                    for aid, state, consumed_gid, red_reason, goal_owner_id in (
+                        await cur.fetchall()
+                    ):
+                        aid_s = str(aid)
+                        if not self.is_protected_owner(goal_owner_id):
+                            wipe_action_ids.add(aid_s)
+                        elif aid_s in untrusted_cand_actions:
+                            if str(state) in _UNEXECUTED_ACTION_STATES:
+                                wipe_action_ids.add(aid_s)
+                            elif consumed_gid is None and red_reason is None:
+                                redact_action_ids.add(aid_s)
+
+        if wipe_action_ids:
+            wipe_conf_ids |= await self._select_ids(
+                conn,
+                "SELECT confirmation_id FROM pending_confirmations WHERE action_id IN ({ph})",
+                wipe_action_ids,
+            )
+        unconditional_conf_cands = (
+            direct_expired_confs | untrusted_cand_confs | direct_expired_anchor_confs
+        ) - wipe_conf_ids
+        if unconditional_conf_cands:
+            wipe_conf_ids |= await self._select_ids(
+                conn,
+                "SELECT confirmation_id FROM pending_confirmations WHERE confirmation_id IN ({ph})",
+                unconditional_conf_cands,
+            )
+        remaining_conf_cands = cand_conf_ids - wipe_conf_ids
+        if remaining_conf_cands:
+            wipe_conf_ids |= await self.unprotected_confirmations(conn, remaining_conf_cands)
+        return wipe_action_ids, wipe_conf_ids, redact_action_ids, extra_trace_ids
 
 
 class PrivacyManager:
@@ -1322,15 +1595,13 @@ class PrivacyManager:
                             str(r[0]): PermissionTier(str(r[1])) for r in await cur.fetchall()
                         }
 
-                    def _tier_for(person_id: str | None) -> PermissionTier:
-                        if person_id is None:
-                            return PermissionTier.UNTRUSTED
-                        return person_tiers.get(str(person_id), PermissionTier.UNTRUSTED)
-
-                    def _is_protected_owner(person_id: str | None) -> bool:
-                        if person_id is None:
-                            return False
-                        return person_tiers.get(str(person_id)) in _PROTECTED_RETENTION_TIERS
+                    # C12a: goal / commitment filtering phase (owner-tier + untrusted-root stages)
+                    commitment_phase = _CommitmentRetentionPhase(
+                        select_ids=self._select_ids,
+                        collect_descendants=self._store.collect_descendants,
+                        person_tiers=person_tiers,
+                    )
+                    _tier_for = commitment_phase.tier_for
 
                     descendants = (
                         await self._store.collect_descendants(expired_ids)
@@ -1378,19 +1649,9 @@ class PrivacyManager:
                     # Filter goals: preserve every goal owned by an OWNER or HOUSEHOLD user.
                     wipe_goal_ids: set[str] = set()
                     if cand_goal_ids:
-                        for batch in _chunked(cand_goal_ids):
-                            ph = ",".join("?" for _ in batch)
-                            async with conn.execute(
-                                f"""
-                                SELECT goal_id, owner_person_id
-                                FROM goals
-                                WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
-                                """,
-                                batch,
-                            ) as cur:
-                                for gid, owner_id in await cur.fetchall():
-                                    if not _is_protected_owner(owner_id):
-                                        wipe_goal_ids.add(str(gid))
+                        wipe_goal_ids |= await commitment_phase.unprotected_goals(
+                            conn, cand_goal_ids
+                        )
 
                     if wipe_goal_ids:
                         cand_action_ids |= await self._select_ids(
@@ -1428,20 +1689,9 @@ class PrivacyManager:
                     # Filter action_records: preserve actions attached to OWNER/HOUSEHOLD goals.
                     wipe_action_ids: set[str] = set()
                     if cand_action_ids:
-                        for batch in _chunked(cand_action_ids):
-                            ph = ",".join("?" for _ in batch)
-                            async with conn.execute(
-                                f"""
-                                SELECT a.action_id, g.owner_person_id
-                                FROM action_records a
-                                LEFT JOIN goals g ON g.goal_id = a.goal_id
-                                WHERE a.action_id IN ({ph}) AND a.tombstoned_at IS NULL
-                                """,
-                                batch,
-                            ) as cur:
-                                for aid, goal_owner_id in await cur.fetchall():
-                                    if not _is_protected_owner(goal_owner_id):
-                                        wipe_action_ids.add(str(aid))
+                        wipe_action_ids |= await commitment_phase.unprotected_actions(
+                            conn, cand_action_ids
+                        )
 
                     if wipe_action_ids:
                         cand_conf_ids |= await self._select_ids(
@@ -1454,60 +1704,23 @@ class PrivacyManager:
                     # Filter pending_confirmations
                     wipe_conf_ids: set[str] = set()
                     if cand_conf_ids:
-                        for batch in _chunked(cand_conf_ids):
-                            ph = ",".join("?" for _ in batch)
-                            async with conn.execute(
-                                f"""
-                                SELECT c.confirmation_id, g.owner_person_id
-                                FROM pending_confirmations c
-                                LEFT JOIN goals g ON g.goal_id = c.goal_id
-                                WHERE c.confirmation_id IN ({ph})
-                                """,
-                                batch,
-                            ) as cur:
-                                for cid, goal_owner_id in await cur.fetchall():
-                                    if not _is_protected_owner(goal_owner_id):
-                                        wipe_conf_ids.add(str(cid))
+                        wipe_conf_ids |= await commitment_phase.unprotected_confirmations(
+                            conn, cand_conf_ids
+                        )
 
                     # Filter watch_items
                     wipe_watch_ids: set[str] = set()
                     if cand_watch_ids:
-                        for batch in _chunked(cand_watch_ids):
-                            ph = ",".join("?" for _ in batch)
-                            async with conn.execute(
-                                f"""
-                                SELECT w.watch_id, w.owner_person_id, g.owner_person_id
-                                FROM watch_items w
-                                LEFT JOIN goals g ON g.goal_id = w.source_goal_id
-                                WHERE w.watch_id IN ({ph}) AND w.tombstoned_at IS NULL
-                                """,
-                                batch,
-                            ) as cur:
-                                for wid, owner_id, goal_owner_id in await cur.fetchall():
-                                    if not _is_protected_owner(
-                                        owner_id
-                                    ) and not _is_protected_owner(goal_owner_id):
-                                        wipe_watch_ids.add(str(wid))
+                        wipe_watch_ids |= await commitment_phase.unprotected_watches(
+                            conn, cand_watch_ids
+                        )
 
                     # Filter reminders
                     wipe_reminder_ids: set[str] = set()
                     if cand_reminder_ids:
-                        for batch in _chunked(cand_reminder_ids):
-                            ph = ",".join("?" for _ in batch)
-                            async with conn.execute(
-                                f"""
-                                SELECT r.reminder_id, r.owner_person_id, g.owner_person_id
-                                FROM reminders r
-                                LEFT JOIN goals g ON g.goal_id = r.goal_id
-                                WHERE r.reminder_id IN ({ph}) AND r.tombstoned_at IS NULL
-                                """,
-                                batch,
-                            ) as cur:
-                                for rid, owner_id, goal_owner_id in await cur.fetchall():
-                                    if not _is_protected_owner(
-                                        owner_id
-                                    ) and not _is_protected_owner(goal_owner_id):
-                                        wipe_reminder_ids.add(str(rid))
+                        wipe_reminder_ids |= await commitment_phase.unprotected_reminders(
+                            conn, cand_reminder_ids
+                        )
 
                     # Filter derived short_term_events (raw/derived efference copies inherit min(E(x))):
                     # any efference copy derived from an expiring parent expires with it!
@@ -1878,21 +2091,11 @@ class PrivacyManager:
                             cand_goal_ids |= step_goals
                             goal_to_check = step_goals - cascade_wiped_nodes
                             if goal_to_check:
-                                for batch in _chunked(goal_to_check):
-                                    ph = ",".join("?" for _ in batch)
-                                    async with conn.execute(
-                                        f"""
-                                        SELECT goal_id, owner_person_id
-                                        FROM goals
-                                        WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
-                                        """,
-                                        batch,
-                                    ) as cur:
-                                        for gid, owner_id in await cur.fetchall():
-                                            if not _is_protected_owner(owner_id):
-                                                gid_s = str(gid)
-                                                wipe_goal_ids.add(gid_s)
-                                                cascade_wiped_nodes.add(gid_s)
+                                step_wiped = await commitment_phase.unprotected_goals(
+                                    conn, goal_to_check
+                                )
+                                wipe_goal_ids |= step_wiped
+                                cascade_wiped_nodes |= step_wiped
 
                             # Expand FK children of newly wiped cascade goals
                             unexpanded_goals = (
@@ -1975,22 +2178,11 @@ class PrivacyManager:
                             cand_action_ids |= step_actions
                             action_to_check = step_actions - cascade_wiped_nodes
                             if action_to_check:
-                                for batch in _chunked(action_to_check):
-                                    ph = ",".join("?" for _ in batch)
-                                    async with conn.execute(
-                                        f"""
-                                        SELECT a.action_id, g.owner_person_id
-                                        FROM action_records a
-                                        LEFT JOIN goals g ON g.goal_id = a.goal_id
-                                        WHERE a.action_id IN ({ph}) AND a.tombstoned_at IS NULL
-                                        """,
-                                        batch,
-                                    ) as cur:
-                                        for aid, goal_owner_id in await cur.fetchall():
-                                            if not _is_protected_owner(goal_owner_id):
-                                                aid_s = str(aid)
-                                                wipe_action_ids.add(aid_s)
-                                                cascade_wiped_nodes.add(aid_s)
+                                step_wiped = await commitment_phase.unprotected_actions(
+                                    conn, action_to_check
+                                )
+                                wipe_action_ids |= step_wiped
+                                cascade_wiped_nodes |= step_wiped
 
                             unexpanded_actions = (
                                 wipe_action_ids & cascade_wiped_nodes
@@ -2008,189 +2200,54 @@ class PrivacyManager:
                             cand_conf_ids |= step_confs
                             conf_to_check = step_confs - wipe_conf_ids
                             if conf_to_check:
-                                for batch in _chunked(conf_to_check):
-                                    ph = ",".join("?" for _ in batch)
-                                    async with conn.execute(
-                                        f"""
-                                        SELECT c.confirmation_id, g.owner_person_id
-                                        FROM pending_confirmations c
-                                        LEFT JOIN goals g ON g.goal_id = c.goal_id
-                                        WHERE c.confirmation_id IN ({ph})
-                                        """,
-                                        batch,
-                                    ) as cur:
-                                        for cid, goal_owner_id in await cur.fetchall():
-                                            if not _is_protected_owner(goal_owner_id):
-                                                wipe_conf_ids.add(str(cid))
+                                wipe_conf_ids |= await commitment_phase.unprotected_confirmations(
+                                    conn, conf_to_check
+                                )
 
                             # Non-protected watch_items
                             cand_watch_ids |= step_watches
                             watch_to_check = step_watches - cascade_wiped_nodes
                             if watch_to_check:
-                                for batch in _chunked(watch_to_check):
-                                    ph = ",".join("?" for _ in batch)
-                                    async with conn.execute(
-                                        f"""
-                                        SELECT w.watch_id, w.owner_person_id, g.owner_person_id
-                                        FROM watch_items w
-                                        LEFT JOIN goals g ON g.goal_id = w.source_goal_id
-                                        WHERE w.watch_id IN ({ph}) AND w.tombstoned_at IS NULL
-                                        """,
-                                        batch,
-                                    ) as cur:
-                                        for wid, owner_id, goal_owner_id in await cur.fetchall():
-                                            if not _is_protected_owner(
-                                                owner_id
-                                            ) and not _is_protected_owner(goal_owner_id):
-                                                wid_s = str(wid)
-                                                wipe_watch_ids.add(wid_s)
-                                                cascade_wiped_nodes.add(wid_s)
+                                step_wiped = await commitment_phase.unprotected_watches(
+                                    conn, watch_to_check
+                                )
+                                wipe_watch_ids |= step_wiped
+                                cascade_wiped_nodes |= step_wiped
 
                             # Non-protected reminders
                             cand_reminder_ids |= step_reminders
                             rem_to_check = step_reminders - cascade_wiped_nodes
                             if rem_to_check:
-                                for batch in _chunked(rem_to_check):
-                                    ph = ",".join("?" for _ in batch)
-                                    async with conn.execute(
-                                        f"""
-                                        SELECT r.reminder_id, r.owner_person_id, g.owner_person_id
-                                        FROM reminders r
-                                        LEFT JOIN goals g ON g.goal_id = r.goal_id
-                                        WHERE r.reminder_id IN ({ph}) AND r.tombstoned_at IS NULL
-                                        """,
-                                        batch,
-                                    ) as cur:
-                                        for rid, owner_id, goal_owner_id in await cur.fetchall():
-                                            if not _is_protected_owner(
-                                                owner_id
-                                            ) and not _is_protected_owner(goal_owner_id):
-                                                rid_s = str(rid)
-                                                wipe_reminder_ids.add(rid_s)
-                                                cascade_wiped_nodes.add(rid_s)
+                                step_wiped = await commitment_phase.unprotected_reminders(
+                                    conn, rem_to_check
+                                )
+                                wipe_reminder_ids |= step_wiped
+                                cascade_wiped_nodes |= step_wiped
 
                     # M2-P2 (C10.3): Untrusted/guest/expired-anchor action & confirmation sweep,
                     # plus unconditional cleanup of expired pending_confirmations (expires_at <= now).
-                    untrusted_expiring_roots: set[str] = set()
-                    for r in expired_stm_rows:
-                        eid = str(r[0])
-                        spk = str(r[1]) if r[1] is not None else None
-                        is_eff_row = bool(r[4]) or spk == "self"
-                        prov = str(r[7])
-                        ctx_tainted = bool(r[8])
-                        if (
-                            prov == "external_untrusted"
-                            or ctx_tainted
-                            or (not is_eff_row and _tier_for(spk) in _UNTRUSTED_OR_GUEST_TIERS)
-                            or (
-                                spk not in (None, "self")
-                                and _tier_for(spk) in _UNTRUSTED_OR_GUEST_TIERS
-                            )
-                        ):
-                            untrusted_expiring_roots.add(eid)
-                    extra_wiped_stm = wipe_stm_ids - expired_set
-                    if extra_wiped_stm:
-                        untrusted_expiring_roots |= await self._select_ids(
-                            conn,
-                            "SELECT event_id FROM short_term_events "
-                            "WHERE event_id IN ({ph}) AND tombstoned_at IS NULL "
-                            "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
-                            extra_wiped_stm,
-                        )
-                    for aid, auth_pid in expired_anchor_authors.items():
-                        if auth_pid is None or _tier_for(auth_pid) in _UNTRUSTED_OR_GUEST_TIERS:
-                            untrusted_expiring_roots.add(aid)
-                    if wipe_belief_ids:
-                        untrusted_expiring_roots |= await self._select_ids(
-                            conn,
-                            "SELECT assertion_id FROM belief_assertions "
-                            "WHERE assertion_id IN ({ph}) AND tombstoned_at IS NULL "
-                            "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
-                            wipe_belief_ids,
-                        )
-                    if wipe_episode_ids:
-                        untrusted_expiring_roots |= await self._select_ids(
-                            conn,
-                            "SELECT episode_summary_id FROM ltm_episodes "
-                            "WHERE episode_summary_id IN ({ph}) AND tombstoned_at IS NULL "
-                            "AND (provenance = 'external_untrusted' OR context_tainted != 0)",
-                            wipe_episode_ids,
-                        )
-
-                    untrusted_cand_actions: set[str] = set()
-                    untrusted_cand_confs: set[str] = set()
-                    if untrusted_expiring_roots:
-                        untrusted_desc = await self._store.collect_descendants(
-                            list(untrusted_expiring_roots)
-                        )
-                        untrusted_cand_actions = set(untrusted_desc.get("action_record", set()))
-                        untrusted_cand_confs = set(
-                            untrusted_desc.get("pending_confirmation", set())
-                        )
-                        cand_trace_ids |= untrusted_desc.get("cognitive_trace", set())
-
-                    redact_action_ids: set[str] = set()
-                    eval_action_ids = (
-                        cand_action_ids | direct_expired_anchor_actions | untrusted_cand_actions
-                    ) - wipe_action_ids
-                    if eval_action_ids:
-                        for batch in _chunked(eval_action_ids):
-                            ph = ",".join("?" for _ in batch)
-                            async with conn.execute(
-                                f"""
-                                SELECT a.action_id, a.state, a.consumed_grant_id,
-                                       a.redacted_reason, g.owner_person_id
-                                FROM action_records a
-                                LEFT JOIN goals g ON g.goal_id = a.goal_id
-                                WHERE a.action_id IN ({ph}) AND a.tombstoned_at IS NULL
-                                """,
-                                batch,
-                            ) as cur:
-                                for aid, state, consumed_gid, red_reason, goal_owner_id in (
-                                    await cur.fetchall()
-                                ):
-                                    aid_s = str(aid)
-                                    if not _is_protected_owner(goal_owner_id):
-                                        wipe_action_ids.add(aid_s)
-                                    elif aid_s in untrusted_cand_actions:
-                                        if str(state) in _UNEXECUTED_ACTION_STATES:
-                                            wipe_action_ids.add(aid_s)
-                                        elif consumed_gid is None and red_reason is None:
-                                            redact_action_ids.add(aid_s)
-
-                    if wipe_action_ids:
-                        wipe_conf_ids |= await self._select_ids(
-                            conn,
-                            "SELECT confirmation_id FROM pending_confirmations "
-                            "WHERE action_id IN ({ph})",
-                            wipe_action_ids,
-                        )
-                    unconditional_conf_cands = (
-                        direct_expired_confs | untrusted_cand_confs | direct_expired_anchor_confs
-                    ) - wipe_conf_ids
-                    if unconditional_conf_cands:
-                        wipe_conf_ids |= await self._select_ids(
-                            conn,
-                            "SELECT confirmation_id FROM pending_confirmations "
-                            "WHERE confirmation_id IN ({ph})",
-                            unconditional_conf_cands,
-                        )
-                    remaining_conf_cands = cand_conf_ids - wipe_conf_ids
-                    if remaining_conf_cands:
-                        for batch in _chunked(remaining_conf_cands):
-                            ph = ",".join("?" for _ in batch)
-                            async with conn.execute(
-                                f"""
-                                SELECT c.confirmation_id, g.owner_person_id
-                                FROM pending_confirmations c
-                                LEFT JOIN goals g ON g.goal_id = c.goal_id
-                                WHERE c.confirmation_id IN ({ph})
-                                """,
-                                batch,
-                            ) as cur:
-                                for cid, goal_owner_id in await cur.fetchall():
-                                    if not _is_protected_owner(goal_owner_id):
-                                        wipe_conf_ids.add(str(cid))
+                    (
+                        wipe_action_ids,
+                        wipe_conf_ids,
+                        redact_action_ids,
+                        untrusted_trace_ids,
+                    ) = await commitment_phase.untrusted_root_stage(
+                        conn,
+                        expired_stm_rows=expired_stm_rows,
+                        expired_set=expired_set,
+                        wipe_stm_ids=wipe_stm_ids,
+                        expired_anchor_authors=expired_anchor_authors,
+                        wipe_belief_ids=wipe_belief_ids,
+                        wipe_episode_ids=wipe_episode_ids,
+                        cand_action_ids=cand_action_ids,
+                        cand_conf_ids=cand_conf_ids,
+                        direct_expired_anchor_actions=direct_expired_anchor_actions,
+                        direct_expired_confs=direct_expired_confs,
+                        direct_expired_anchor_confs=direct_expired_anchor_confs,
+                        wipe_action_ids=wipe_action_ids,
+                        wipe_conf_ids=wipe_conf_ids,
+                    )
+                    cand_trace_ids |= untrusted_trace_ids
 
                     # Prune any anchors/edges that pointed to LTM/commitment children later wiped
                     # by the LTM expiry cascade, and refresh wipe_nodes for trace evaluation.
