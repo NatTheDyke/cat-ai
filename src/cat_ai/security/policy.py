@@ -9,7 +9,7 @@ strictly in Python code — never trusted from LLM-generated fields.
 from __future__ import annotations
 
 import fnmatch
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -27,6 +27,7 @@ from cat_ai.schemas.executive import DirectToolCallSpec, GoalRecord, PreApproved
 from cat_ai.schemas.state import SituationalState
 
 if TYPE_CHECKING:
+    from cat_ai.perception.identity import ResolvedIdentity
     from cat_ai.state.world_state import WindowTurn
 
 _TIER_RANK: dict[PermissionTier, int] = {
@@ -333,6 +334,124 @@ def allowed_visibility_scopes(
     return tuple(base)
 
 
+def evaluate_stream_scopes(
+    sit: SituationalState,
+    *,
+    member_tiers: Mapping[str, PermissionTier],
+    current_speaker_id: str | None = None,
+    current_speaker_tier: PermissionTier | None = None,
+    current_speaker_confidence: float = 1.0,
+    recent_turns: tuple[WindowTurn, ...] = (),
+) -> tuple[str, ...]:
+    """
+    Compute audience-filtered visibility scopes enforcing full member & trust verification.
+    `member_tiers` is the static tier of each `known_audience_ids` member, as the caller read
+    it from storage (a member missing from it counts as untrusted for `"household"`).
+    """
+    all_trusted = False
+    speaker_verified_member = True
+    has_speaker_ctx = (
+        current_speaker_id is not None
+        or current_speaker_tier is not None
+        or current_speaker_confidence < 1.0
+    )
+
+    if sit.audience_mode in ("private_dm", "complete_member_list"):
+        if len(sit.known_audience_ids) >= 1:
+            all_trusted = all(
+                member_tiers.get(pid) in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+                for pid in sit.known_audience_ids
+            )
+        if has_speaker_ctx and (
+            not is_sender_admitted_to_stream(
+                sit,
+                speaker_person_id=current_speaker_id,
+                identity_confidence=current_speaker_confidence,
+            )
+            or current_speaker_tier == PermissionTier.UNTRUSTED
+        ):
+            speaker_verified_member = False
+
+        if speaker_verified_member and any(
+            (not t.is_efference_copy)
+            and (
+                t.speaker_permission == PermissionTier.UNTRUSTED
+                or t.identity_confidence < 0.80
+                or t.speaker_person_id is None
+                or t.speaker_person_id not in sit.known_audience_ids
+            )
+            for t in recent_turns
+        ):
+            speaker_verified_member = False
+
+    room_has_untrusted_present = False
+    if sit.audience_mode == "partial_unknown":
+        room_has_untrusted_present = (
+            current_speaker_tier in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
+            or current_speaker_confidence < 0.80
+            or any(
+                (not t.is_efference_copy)
+                and (
+                    t.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
+                    or t.identity_confidence < 0.80
+                )
+                for t in recent_turns
+            )
+        )
+
+    return allowed_visibility_scopes(
+        sit,
+        all_members_trusted=all_trusted,
+        room_has_untrusted_present=room_has_untrusted_present,
+        speaker_verified_member=speaker_verified_member,
+    )
+
+
+def is_sender_admitted_for_turn(sit: SituationalState, ident: ResolvedIdentity) -> bool:
+    """
+    Stream admission for a percept: `is_sender_admitted_to_stream`, and an UNTRUSTED speaker
+    is admitted only to a `partial_unknown` room.
+    """
+    admitted = is_sender_admitted_to_stream(
+        sit,
+        speaker_person_id=ident.person_id,
+        identity_confidence=ident.identity_confidence,
+    )
+    if not admitted:
+        return False
+    return (
+        sit.audience_mode == "partial_unknown"
+        or ident.permission_tier != PermissionTier.UNTRUSTED
+    )
+
+
+def audience_capped_read_tier(
+    *,
+    sit: SituationalState,
+    ident: ResolvedIdentity,
+    allowed_scopes: tuple[str, ...],
+    recent_turns: tuple[WindowTurn, ...] = (),
+) -> PermissionTier:
+    """Compute audience-capped static READ ACL tier for present-state snapshots."""
+    if "household" not in allowed_scopes:
+        return (
+            PermissionTier.UNTRUSTED
+            if ident.permission_tier == PermissionTier.UNTRUSTED
+            else PermissionTier.GUEST
+        )
+    if ident.permission_tier == PermissionTier.OWNER and sit.audience_mode != "private_dm":
+        has_non_owner_recent = any(
+            (not t.is_efference_copy) and t.speaker_permission != PermissionTier.OWNER
+            for t in recent_turns
+        )
+        has_other_audience = any(
+            pid != ident.person_id for pid in sit.known_audience_ids
+        )
+        if has_non_owner_recent or has_other_audience:
+            return PermissionTier.HOUSEHOLD
+    return ident.permission_tier
+
+
 def compute_turn_taint(
     *,
     recent_turns: tuple[WindowTurn, ...],
@@ -494,6 +613,26 @@ class SecurityPolicyEngine:
             )
             is None
         )
+
+    def entity_read_filter(
+        self,
+        *,
+        permission_tier: PermissionTier,
+        speaker_person_id: str | None,
+    ) -> Callable[[str], bool]:
+        """
+        The present-snapshot entity filter: `can_read_resource` at the audience-capped
+        `permission_tier` (see `audience_capped_read_tier`), never the speaker's raw tier (C5).
+        """
+
+        def _can_read_entity(entity_id: str) -> bool:
+            return self.can_read_resource(
+                entity_id,
+                permission_tier=permission_tier,
+                speaker_person_id=speaker_person_id,
+            )
+
+        return _can_read_entity
 
     def can_preapprove(
         self,

@@ -9,18 +9,25 @@ carries a code-assigned `InformationLabel`. Missing or unclassifiable labels fai
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 from cat_ai.schemas.common import (
     CapturePolicy,
     ContextBundle,
     ContextFragment,
     InformationLabel,
+    PermissionTier,
     ProvenanceLevel,
     RetentionClass,
     utc_now,
 )
-from cat_ai.schemas.state import SituationalState
+from cat_ai.schemas.executive import GoalRecord
+from cat_ai.schemas.state import SituationalState, WatchItem
+
+if TYPE_CHECKING:
+    from cat_ai.config import SecurityConfig
+    from cat_ai.memory.sqlite_store import StoredEvent
 
 FAIL_CLOSED_SCOPE = "private:__none__"
 
@@ -47,6 +54,17 @@ _DISALLOWED_COMMITMENT_REF_KINDS: frozenset[str] = frozenset(
         "efference_copy",
         "raw_window",
         "unrestricted_window",
+    }
+)
+
+_VALID_PROVENANCES: frozenset[str] = frozenset(
+    {
+        "user_verified",
+        "user_stated",
+        "self_output",
+        "system_internal",
+        "inferred",
+        "external_untrusted",
     }
 )
 
@@ -354,3 +372,127 @@ def validate_output_admission(
     if not label_not_expired(label, now=ts):
         return False, "content_expired"
     return True, "admitted"
+
+
+# ---------------------------------------------------------------------------
+# Label constructors and audience checks moved from `runtime/engine.py` (refactor C5).
+# ---------------------------------------------------------------------------
+
+
+def resolve_untrusted_retention_days(security_cfg: SecurityConfig) -> int:
+    """Resolve bounded Decision 1 untrusted retention days in [1, 7] (C9.5 / H2)."""
+    raw_days = security_cfg.retention_days.get(PermissionTier.UNTRUSTED)
+    ltm_days = security_cfg.effective_ltm_retention_days(PermissionTier.UNTRUSTED)
+    candidates = [
+        int(d)
+        for d in (raw_days, ltm_days)
+        if d is not None and not isinstance(d, bool) and int(d) >= 1
+    ]
+    days = min(candidates) if candidates else 1
+    return max(1, min(days, 7))
+
+
+def untrusted_worker_floor(now: datetime, untrusted_days: int = 1) -> InformationLabel:
+    """Dynamic untrusted worker floor stamping concrete Decision 1 expiry (C9.5 / H2)."""
+    days = max(1, min(int(untrusted_days), 7))
+    return InformationLabel(
+        visibility_constraints=("public",),
+        capture_policy=CapturePolicy.NORMAL,
+        provenance="external_untrusted",
+        context_tainted=True,
+        retention_class="derived",
+        content_expires_at=now + timedelta(days=days),
+        source_ids=(),
+    )
+
+
+def label_from_stored_event(event: StoredEvent) -> InformationLabel:
+    """Reconstruct a code-assigned InformationLabel from a persisted StoredEvent (P2, P5)."""
+    constraints = event.visibility_constraints or (
+        (event.visibility_scope,) if event.visibility_scope else (FAIL_CLOSED_SCOPE,)
+    )
+    exp = (
+        datetime.fromisoformat(event.retention_expires_at)
+        if event.retention_expires_at
+        else None
+    )
+    prov: ProvenanceLevel = (
+        event.provenance  # type: ignore[assignment]
+        if event.provenance in _VALID_PROVENANCES
+        else "external_untrusted"
+    )
+    return InformationLabel(
+        visibility_constraints=constraints,
+        capture_policy=event.capture_policy,
+        provenance=prov,
+        context_tainted=bool(event.context_tainted or prov == "external_untrusted"),
+        retention_class=event.retention_class,
+        content_expires_at=exp,
+        source_ids=(event.event_id,),
+    )
+
+
+def label_from_watch_item(watch: WatchItem) -> InformationLabel:
+    """Extract or synthesize a conservative InformationLabel for a WatchItem (P2)."""
+    if watch.label is not None:
+        return watch.label
+    src_ids = tuple(
+        s
+        for s in (
+            str(watch.source_event_id) if watch.source_event_id is not None else "",
+            str(watch.source_goal_id) if watch.source_goal_id is not None else "",
+        )
+        if s
+    )
+    vis = (watch.visibility_scope,) if watch.visibility_scope else (FAIL_CLOSED_SCOPE,)
+    return InformationLabel(
+        visibility_constraints=vis,
+        capture_policy=(
+            CapturePolicy.PRIVATE_ONLY
+            if watch.visibility_scope.startswith("private:")
+            else CapturePolicy.NORMAL
+        ),
+        provenance="user_stated",
+        context_tainted=False,
+        retention_class="derived",
+        content_expires_at=watch.expires_at,
+        source_ids=src_ids,
+    )
+
+
+def owner_scoped_observation_label(
+    base_label: InformationLabel, owner_person_id: str
+) -> InformationLabel:
+    """
+    Narrow a triggering room observation label to `private:<owner>` while preserving
+    capture/taint/expiry, FAILING CLOSED if ANY constraint in `base_label` is empty,
+    `FAIL_CLOSED_SCOPE`, or `private:<other>` where `other != owner_person_id` (CRITICAL-2).
+    """
+    if not base_label.visibility_constraints:
+        return fail_closed_label(retention_class=base_label.retention_class)
+    expected_private = f"private:{owner_person_id}"
+    for scope in base_label.visibility_constraints:
+        if not scope or scope == FAIL_CLOSED_SCOPE:
+            return fail_closed_label(retention_class=base_label.retention_class)
+        if scope.startswith("private:") and scope != expected_private:
+            return fail_closed_label(retention_class=base_label.retention_class)
+    return base_label.model_copy(
+        update={
+            "visibility_constraints": (expected_private,),
+        }
+    )
+
+
+def goal_visible_to_audience(goal: GoalRecord, allowed_scopes: Sequence[str]) -> bool:
+    """Return True iff EVERY visibility constraint of `goal` (and its label) fits `allowed_scopes`."""
+    if not allowed_scopes:
+        return False
+    allowed_set = set(allowed_scopes)
+    constraints = goal.visibility_constraints or (
+        (goal.visibility_scope,) if goal.visibility_scope else ()
+    )
+    if not constraints or not all(
+        bool(c) and c != FAIL_CLOSED_SCOPE and c in allowed_set for c in constraints
+    ):
+        return False
+    return goal.label is None or label_permitted_for_audience(goal.label, allowed_scopes)

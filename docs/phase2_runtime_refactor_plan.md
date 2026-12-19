@@ -225,6 +225,26 @@ Move genuine pure label helpers and deterministic decisions into appropriate sec
 
 **Exit:** identical corrected outputs, labels, source IDs, checks, errors and ordering; unit tests establish policy contracts. No engine import from domain services.
 
+**C5 close-out.** Every exit criterion is met; the change is mechanical and `engine.py` shrinks from 6,541 to 5,869 lines.
+
+- **Moved, under public names, into `security/`:**
+  - new `commitment_labels.py`: content-token extraction and its tables, durable-argument grounding, `goal_summary_is_eligible` and `resolve_commitment_label`;
+  - new `efference_labels.py`: `compute_efference`, `compute_efference_label`, `merge_restrictions` and `EFFERENCE_HORIZON_TURNS`;
+  - `context_assembler.py`: the untrusted retention floor, the label reconstructors for stored events and watches, `owner_scoped_observation_label` and `goal_visible_to_audience`;
+  - `policy.py`: `is_sender_admitted_for_turn`, `audience_capped_read_tier`, `evaluate_stream_scopes` and `SecurityPolicyEngine.entity_read_filter`.
+- **Verbatim.** An AST comparison against the pre-C5 engine shows every moved body unchanged, apart from two seams:
+  - `resolve_commitment_label` takes the tool-risk verdict as `has_durable_commitment`, so the label library needs no policy engine;
+  - `evaluate_stream_scopes` takes the members' tiers as `member_tiers`. The engine's `_allowed_scopes_for_stream` reads them first, and only when the evaluation uses them (a DM or member list with a non-empty roster). It is the only part that touches storage.
+- **Read-entity checks.** The two `_can_read_entity` closures (foreground snapshot and worker re-entry) are now `policy.entity_read_filter(...)`. Both pass the audience-capped tier explicitly, as before; nothing is broadened.
+- **Compatibility.** The pinned private members (`_allowed_scopes_for_stream`, `_resolve_commitment_label`, `_owner_scoped_observation_label`, `_compute_efference_label`) remain as delegates. Unpinned engine helpers with no test callers (`_compute_efference`, `_goal_summary_is_eligible`, `_effective_read_tier`, `_is_sender_admitted`, `_goal_visible_to_audience`) are removed, and their call sites use the module functions. `_goal_context_fragments_of` stays in the engine, because it depends on `executive.goals` fragment kinds and moving it would make `security/` import `executive/`.
+- **Tests.** The suite and goldens are unchanged. `tests/test_c5_security_policy_contracts.py` pins the seams:
+  - no `security/` module imports `cat_ai.runtime`, and the label libraries have no coroutines;
+  - scope evaluation equals snapshot-then-evaluate, with storage reads only where needed;
+  - the entity filter checks the tier it is given;
+  - the read-tier cap, admission of untrusted speakers, fail-closed goal visibility, and delegate equality.
+
+  A mutation run catches an engine that always reads tiers, one that drops them, a filter that ignores its tier, and a delegate that drops the durability verdict. Dropping the evaluator's empty-roster guard survives, because `allowed_visibility_scopes` checks the roster again; that guard is redundant by design.
+
 ### C6 — Extract wiring and turn control [mechanical]
 
 - Move the constructor's composition logic into `wiring.py` with explicit dependency injection. Preserve configuration defaults, injectable fakes, existing component identity, initialization and startup recovery order, and one-time callback registration.

@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import itertools
 import json
 import logging
 import math
@@ -39,7 +38,7 @@ from uuid import UUID, uuid4
 import httpx
 
 from cat_ai.bus.event_bus import CancelGoalSignal, EventBus, SpeechStopSignal
-from cat_ai.config import AppConfig, RoleModelConfig, SecurityConfig, load_config
+from cat_ai.config import AppConfig, RoleModelConfig, load_config
 from cat_ai.executive.actions import ActionLedger
 from cat_ai.executive.goals import (
     ACTIVE_GOAL_STATUSES,
@@ -126,21 +125,33 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.perception import FullParseLLMOutput, IntentType, InternalEvent, Percept
 from cat_ai.schemas.state import AttentionAgenda, SituationalState, WatchItem
+from cat_ai.security.commitment_labels import (
+    goal_summary_is_eligible,
+    resolve_commitment_label,
+)
 from cat_ai.security.context_assembler import (
     FAIL_CLOSED_SCOPE,
     assemble_context_bundle,
     build_restricted_commitment_bundle,
     combine_labels,
-    fail_closed_label,
+    goal_visible_to_audience,
+    label_from_stored_event,
+    label_from_watch_item,
     label_not_expired,
     label_permits_persistence,
     label_permitted_for_audience,
+    owner_scoped_observation_label,
+    resolve_untrusted_retention_days,
+    untrusted_worker_floor,
 )
+from cat_ai.security.efference_labels import compute_efference, compute_efference_label
 from cat_ai.security.policy import (
     SecurityPolicyEngine,
-    allowed_visibility_scopes,
+    audience_capped_read_tier,
     can_issue_stream_control,
     compute_turn_taint,
+    evaluate_stream_scopes,
+    is_sender_admitted_for_turn,
     is_sender_admitted_to_stream,
     visibility_scope_for_capture,
 )
@@ -170,138 +181,6 @@ _FORGET_CANDIDATE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_TOKEN_EXTRACT_RE = re.compile(r"[a-z0-9][a-z0-9_'-]{2,}", re.IGNORECASE)
-_NUM_TOKEN_RE = re.compile(r"\b(\d+(?:\.\d+)?)(?:°?[fc])?\b", re.IGNORECASE)
-_WORD_BIGRAM_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
-_TIME_EXPR_RE = re.compile(
-    r"(?:\b(?:soon|later|tonight|tomorrow|today|morning|afternoon|evening|noon|midnight|"
-    r"sec(?:ond)?s?|min(?:ute)?s?|hrs?|hours?|days?|weeks?|am|pm|half\s+an\s+hour|quarter)\b|"
-    r"\bin\s+\d+|\bat\s+\d+)",
-    re.IGNORECASE,
-)
-_STOPWORD_TOKENS: frozenset[str] = frozenset(
-    {
-        "the",
-        "and",
-        "for",
-        "with",
-        "that",
-        "this",
-        "from",
-        "have",
-        "has",
-        "had",
-        "are",
-        "was",
-        "were",
-        "will",
-        "would",
-        "could",
-        "should",
-        "can",
-        "you",
-        "your",
-        "our",
-        "their",
-        "about",
-        "please",
-        "remind",
-        "reminder",
-        "set",
-        "use",
-        "turn",
-        "home",
-        "personal",
-        "true",
-        "false",
-        "none",
-        "text",
-        "delay_sec",
-        "target_f",
-        "watch",
-        "alert",
-        "track",
-        "goal",
-        "user",
-        "request",
-        "unspecified",
-        "cat",
-        "cat-ai",
-        "hey",
-        "just",
-        "now",
-        "today",
-        "tomorrow",
-        "minutes",
-        "minute",
-        "hours",
-        "hour",
-        "seconds",
-        "second",
-        "sounds",
-        "good",
-        "great",
-        "sure",
-        "okay",
-        "thanks",
-        "thank",
-        "sorry",
-        "noted",
-        "done",
-        "hello",
-        "check",
-        "ready",
-        "small",
-        "talk",
-        "number",
-        "thing",
-        "right",
-        "there",
-        "here",
-        "help",
-        "happy",
-        "certainly",
-        "welcome",
-        "still",
-    }
-)
-_VALID_PROVENANCES: frozenset[str] = frozenset(
-    {
-        "user_verified",
-        "user_stated",
-        "self_output",
-        "system_internal",
-        "inferred",
-        "external_untrusted",
-    }
-)
-def _resolve_untrusted_retention_days(security_cfg: SecurityConfig) -> int:
-    """Resolve bounded Decision 1 untrusted retention days in [1, 7] (C9.5 / H2)."""
-    raw_days = security_cfg.retention_days.get(PermissionTier.UNTRUSTED)
-    ltm_days = security_cfg.effective_ltm_retention_days(PermissionTier.UNTRUSTED)
-    candidates = [
-        int(d)
-        for d in (raw_days, ltm_days)
-        if d is not None and not isinstance(d, bool) and int(d) >= 1
-    ]
-    days = min(candidates) if candidates else 1
-    return max(1, min(days, 7))
-
-
-def _untrusted_worker_floor(now: datetime, untrusted_days: int = 1) -> InformationLabel:
-    """Dynamic untrusted worker floor stamping concrete Decision 1 expiry (C9.5 / H2)."""
-    days = max(1, min(int(untrusted_days), 7))
-    return InformationLabel(
-        visibility_constraints=("public",),
-        capture_policy=CapturePolicy.NORMAL,
-        provenance="external_untrusted",
-        context_tainted=True,
-        retention_class="derived",
-        content_expires_at=now + timedelta(days=days),
-        source_ids=(),
-    )
-
-
 _MAX_CONFLICT_NOTES_PER_STREAM: int = 32
 
 
@@ -310,253 +189,10 @@ def _is_forget_candidate(text: str) -> bool:
     return bool(text and _FORGET_CANDIDATE_RE.search(text))
 
 
-def _extract_content_tokens(text: str) -> set[str]:
-    """
-    Extract distinctive content tokens for dependency checks (MEDIUM-2):
-    - Word/identifier tokens (len >= 3, excluding boilerplate stopwords, keeping physical targets)
-    - ALL numeric tokens (including 1-2 digit numbers like 85, 72, 6)
-    - Underscore/space normalization (`living_room` <-> `living`, `room`, `living_room`)
-    """
-    out: set[str] = set()
-    low = text.lower()
-    for num_match in _NUM_TOKEN_RE.finditer(low):
-        out.add(num_match.group(1))
-    for match in _TOKEN_EXTRACT_RE.finditer(low):
-        tok = match.group(0).strip("'\"")
-        if len(tok) < 3:
-            continue
-        if "_" in tok:
-            if tok not in _STOPWORD_TOKENS:
-                out.add(tok)
-            for part in tok.split("_"):
-                part = part.strip("'\"")
-                if not part:
-                    continue
-                if part.isdigit() or (len(part) >= 3 and part not in _STOPWORD_TOKENS):
-                    out.add(part)
-        elif tok not in _STOPWORD_TOKENS:
-            out.add(tok)
-    words = _WORD_BIGRAM_RE.findall(low)
-    for w1, w2 in itertools.pairwise(words):
-        if (
-            len(w1) >= 3
-            and len(w2) >= 3
-            and w1 not in _STOPWORD_TOKENS
-            and w2 not in _STOPWORD_TOKENS
-        ):
-            compound = f"{w1}_{w2}"
-            if compound not in _STOPWORD_TOKENS:
-                out.add(compound)
-    return out
-
-
-def _flatten_argument_values(value: object) -> list[str]:
-    """Flatten tool/grant argument values (excluding dict schema keys and None; preserving bools)."""
-    if value is None:
-        return []
-    if isinstance(value, bool):
-        return ["on" if value else "off"]
-    if isinstance(value, dict):
-        out: list[str] = []
-        for v in value.values():
-            out.extend(_flatten_argument_values(v))
-        return out
-    if isinstance(value, (list, tuple, set)):
-        out = []
-        for v in value:
-            out.extend(_flatten_argument_values(v))
-        return out
-    return [str(value)]
-
-
 def _estimate_prompt_tokens(chars: int, *, chars_per_token: float = 2.8) -> int:
     if chars <= 0:
         return 1
     return max(math.ceil(chars / chars_per_token), 1)
-
-
-def _label_from_stored_event(event: StoredEvent) -> InformationLabel:
-    """Reconstruct a code-assigned InformationLabel from a persisted StoredEvent (P2, P5)."""
-    constraints = event.visibility_constraints or (
-        (event.visibility_scope,) if event.visibility_scope else (FAIL_CLOSED_SCOPE,)
-    )
-    exp = (
-        datetime.fromisoformat(event.retention_expires_at)
-        if event.retention_expires_at
-        else None
-    )
-    prov: ProvenanceLevel = (
-        event.provenance  # type: ignore[assignment]
-        if event.provenance in _VALID_PROVENANCES
-        else "external_untrusted"
-    )
-    return InformationLabel(
-        visibility_constraints=constraints,
-        capture_policy=event.capture_policy,
-        provenance=prov,
-        context_tainted=bool(event.context_tainted or prov == "external_untrusted"),
-        retention_class=event.retention_class,
-        content_expires_at=exp,
-        source_ids=(event.event_id,),
-    )
-
-
-def _label_from_watch_item(watch: WatchItem) -> InformationLabel:
-    """Extract or synthesize a conservative InformationLabel for a WatchItem (P2)."""
-    if watch.label is not None:
-        return watch.label
-    src_ids = tuple(
-        s
-        for s in (
-            str(watch.source_event_id) if watch.source_event_id is not None else "",
-            str(watch.source_goal_id) if watch.source_goal_id is not None else "",
-        )
-        if s
-    )
-    vis = (watch.visibility_scope,) if watch.visibility_scope else (FAIL_CLOSED_SCOPE,)
-    return InformationLabel(
-        visibility_constraints=vis,
-        capture_policy=(
-            CapturePolicy.PRIVATE_ONLY
-            if watch.visibility_scope.startswith("private:")
-            else CapturePolicy.NORMAL
-        ),
-        provenance="user_stated",
-        context_tainted=False,
-        retention_class="derived",
-        content_expires_at=watch.expires_at,
-        source_ids=src_ids,
-    )
-
-
-def _extract_durable_proposal_text(out: object) -> str:
-    """Flatten durable commitment values (tool arg values, grant values, watches, goal summary)."""
-    parts: list[str] = []
-    if isinstance(out, ExecuteToolsOutput):
-        for call in out.direct_tool_calls:
-            parts.extend(_flatten_argument_values(call.arguments))
-    for grant_spec in getattr(out, "proposed_preapproved_actions", ()):
-        parts.extend(_flatten_argument_values(grant_spec.arguments))
-    for prop in getattr(out, "memory_proposals", ()):
-        if prop.kind == "watch_item":
-            parts.append(f"{prop.predicate} {prop.value}")
-    goal_summary = getattr(out, "goal_summary", None)
-    if goal_summary:
-        parts.append(str(goal_summary))
-    return " ".join(parts)
-
-
-def _has_ungrounded_durable_args(
-    out: object,
-    *,
-    bundle_text: str,
-    bundle_tokens: set[str],
-) -> bool:
-    """
-    Return True iff ANY proposed durable commitment tool/grant argument value (string or number!)
-    or watch item value is NOT grounded in `commitment_bundle` (MEDIUM-2).
-    """
-    bundle_low = bundle_text.lower()
-    has_time_expr = bool(_TIME_EXPR_RE.search(bundle_low))
-
-    def _value_grounded(arg_key: str, val: object) -> bool:
-        if val is None:
-            return True
-        if isinstance(val, bool):
-            # P6-MED-2: Ground boolean polarity (e.g. home.toggle_light on=False vs on=True)
-            # so guest-supplied polarity ("turn it off") cannot be dropped as independent!
-            if arg_key == "on":
-                pat = (
-                    r"\b(on|enable|turn\s+on|switch\s+on|brighten|light\s+up)\b"
-                    if val
-                    else r"\b(off|shut|kill|disable|turn\s+off|switch\s+off|out)\b"
-                )
-                return re.search(pat, bundle_low) is not None
-            pat = (
-                r"\b(true|yes|on|enable|enabled)\b"
-                if val
-                else r"\b(false|no|off|disable|disabled)\b"
-            )
-            return re.search(pat, bundle_low) is not None
-        if isinstance(val, dict):
-            return all(_value_grounded(str(k), v) for k, v in val.items())
-        if isinstance(val, (list, tuple, set)):
-            return all(_value_grounded(arg_key, v) for v in val)
-        if arg_key == "delay_sec":
-            if has_time_expr:
-                return True
-            num_toks = _extract_content_tokens(str(val))
-            return bool(num_toks) and num_toks <= bundle_tokens
-        raw_s = str(val).strip()
-        if not raw_s:
-            return True
-        val_tokens = _extract_content_tokens(raw_s)
-        if val_tokens:
-            return val_tokens <= bundle_tokens
-        # Short literal value (e.g. "on", "ok", single char) -> require word match in request text
-        return re.search(rf"(?<!\w){re.escape(raw_s.lower())}(?!\w)", bundle_low) is not None
-
-    tool_calls = list(out.direct_tool_calls) if isinstance(out, ExecuteToolsOutput) else []
-    grant_calls = list(getattr(out, "proposed_preapproved_actions", ()))
-    for spec in (*tool_calls, *grant_calls):
-        args = getattr(spec, "arguments", {}) or {}
-        if args:
-            for k, v in args.items():
-                if not _value_grounded(str(k), v):
-                    return True
-        else:
-            # Zero-argument durable call (e.g. home.disarm_alarm): require action/target token in request
-            tool_name = str(getattr(spec, "tool_name", ""))
-            action_part = tool_name.split(".", 1)[-1]
-            action_tokens = _extract_content_tokens(action_part)
-            if action_tokens and not (action_tokens & bundle_tokens):
-                return True
-
-    for prop in getattr(out, "memory_proposals", ()):
-        if prop.kind == "watch_item":
-            val_tokens = _extract_content_tokens(str(prop.value))
-            if val_tokens and not (val_tokens <= bundle_tokens):
-                return True
-    return False
-
-
-# D-G (R-IF2): a reply inherits a prior reply's restrictions unconditionally while the turn
-# that introduced them is among the stream's last EFFERENCE_HORIZON_TURNS turns.
-EFFERENCE_HORIZON_TURNS = 8
-
-
-def _is_other_or_lower_trust_turn(turn: WindowTurn, speaker_person_id: str | None) -> bool:
-    """
-    A window turn whose content the current speaker cannot vouch for (MEDIUM-2): another
-    speaker's, a guest's or untrusted speaker's, an unverified (< 0.80) or tainted human turn,
-    or a tainted efference copy.
-    """
-    if turn.is_efference_copy:
-        return turn.effective_label.context_tainted
-    return (
-        turn.speaker_person_id != speaker_person_id
-        or turn.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
-        or turn.identity_confidence < 0.80
-        or turn.effective_label.context_tainted
-    )
-
-
-def _merge_restrictions(
-    parts: Sequence[InheritedRestriction],
-) -> tuple[InheritedRestriction, ...]:
-    """Combine restrictions sharing an introducing turn, so a reply carries at most one per turn."""
-    by_seq: dict[int, list[InformationLabel]] = {}
-    for part in parts:
-        by_seq.setdefault(part.introduced_seq, []).append(part.label)
-    return tuple(
-        InheritedRestriction(
-            label=labels[0]
-            if len(labels) == 1
-            else combine_labels(labels, retention_class="derived"),
-            introduced_seq=seq,
-        )
-        for seq, labels in sorted(by_seq.items())
-    )
 
 
 def _goal_context_fragments_of(bundle: ContextBundle) -> tuple[ContextFragment, ...]:
@@ -732,7 +368,7 @@ class CognitiveEngine:
         research_role = self._resolve_slot2_role(profile.roles, "worker_research")
         coding_role = self._resolve_slot2_role(profile.roles, "worker_coding")
         consolidator_role = self._resolve_slot2_role(profile.roles, "consolidator")
-        self._untrusted_retention_days: int = _resolve_untrusted_retention_days(
+        self._untrusted_retention_days: int = resolve_untrusted_retention_days(
             self.config.security
         )
 
@@ -916,7 +552,7 @@ class CognitiveEngine:
 
     def _untrusted_worker_floor(self, now: datetime) -> InformationLabel:
         """Build dynamic untrusted research floor bound to configured untrusted retention days."""
-        return _untrusted_worker_floor(now, self._untrusted_retention_days)
+        return untrusted_worker_floor(now, self._untrusted_retention_days)
 
     def _register_goal_abort(self, goal_id: UUID, ev: asyncio.Event) -> None:
         self._active_goal_aborts.setdefault(goal_id, set()).add(ev)
@@ -1321,20 +957,6 @@ class CognitiveEngine:
     # Concurrent Interrupt-Capable Ingress (`submit_percept`) & Main Loop
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_sender_admitted(sit: SituationalState, ident: ResolvedIdentity) -> bool:
-        admitted = is_sender_admitted_to_stream(
-            sit,
-            speaker_person_id=ident.person_id,
-            identity_confidence=ident.identity_confidence,
-        )
-        if not admitted:
-            return False
-        return (
-            sit.audience_mode == "partial_unknown"
-            or ident.permission_tier != PermissionTier.UNTRUSTED
-        )
-
     def _compute_latch_mono_args(
         self, stream_id: str, percept_ts: datetime
     ) -> tuple[float | None, float | None]:
@@ -1372,7 +994,7 @@ class CognitiveEngine:
         self.consolidator.notify_live_activity()
         sit = self.world_state.get_situation(percept.stream_id)
         ident = await self.identity.resolve(percept.source, audience_mode=sit.audience_mode)
-        sender_admitted = self._is_sender_admitted(sit, ident)
+        sender_admitted = is_sender_admitted_for_turn(sit, ident)
 
         if not sender_admitted:
             # Closed-channel outsider/unverified sender: silent quarantine with zero side effects (P1)
@@ -1483,7 +1105,7 @@ class CognitiveEngine:
         event_id = str(percept.percept_id)
 
         # 1. Verified Stream Admission BEFORE any capture, Stage 0 shortcut, or context access (CRITICAL-2, HIGH-5, P1)
-        sender_admitted = self._is_sender_admitted(sit, ident)
+        sender_admitted = is_sender_admitted_for_turn(sit, ident)
         if not sender_admitted:
             _ = evaluate_pre_gate(
                 percept=percept,
@@ -2432,7 +2054,7 @@ class CognitiveEngine:
                 fragment_id=str(w.watch_id),
                 kind="watch_item",
                 content=w.description,
-                label=_label_from_watch_item(w),
+                label=label_from_watch_item(w),
             )
             for w in public_watches
         )
@@ -2517,19 +2139,16 @@ class CognitiveEngine:
 
         exec_role = self.config.models.current_profile.roles["executive"]
         budget = select_thinking_budget(public_parsed, exec_role)
-        effective_read_tier = self._effective_read_tier(
+        effective_read_tier = audience_capped_read_tier(
             sit=output_sit,
             ident=ident,
             allowed_scopes=output_allowed_scopes,
             recent_turns=recent_before_raw,
         )
 
-        def _can_read_entity(entity_id: str) -> bool:
-            return self.policy.can_read_resource(
-                entity_id,
-                permission_tier=effective_read_tier,
-                speaker_person_id=ident.person_id,
-            )
+        _can_read_entity = self.policy.entity_read_filter(
+            permission_tier=effective_read_tier, speaker_person_id=ident.person_id
+        )
 
         snapshot = self.world_state.format_present_snapshot(
             percept.stream_id,
@@ -2642,14 +2261,14 @@ class CognitiveEngine:
             C2 commitment provenance: the summary a new goal is stored with. A summary the
             restricted commitment pass produced is formed in the authorized context and kept.
             Any other candidate (the deliberation's own summary, or one carried across
-            escalation) must pass `_goal_summary_is_eligible`; otherwise the goal is summarized
+            escalation) must pass `goal_summary_is_eligible`; otherwise the goal is summarized
             by the current request, which is always in the restricted context.
             """
             own = getattr(final_out, "goal_summary", None)
             if own and isolated:
                 return str(own)
             candidate = str(own or safe_default_summary)
-            if self._goal_summary_is_eligible(
+            if goal_summary_is_eligible(
                 candidate,
                 commitment_bundle=commitment_bundle,
                 admitted_window_turns=admitted_window_turns,
@@ -3663,11 +3282,11 @@ class CognitiveEngine:
         goal_fragments: Sequence[ContextFragment],
     ) -> tuple[InformationLabel, tuple[InheritedRestriction, ...]]:
         """
-        `_compute_efference` for a foreground reply, measured against the percept stream's
+        `compute_efference` for a foreground reply, measured against the percept stream's
         current turn. Restriction turn numbers are per stream, so a reply redirected to another
         stream (private DM redirect) records none and counts as introduced at its own turn.
         """
-        label, restrictions = self._compute_efference(
+        label, restrictions = compute_efference(
             reply_text=reply_text,
             percept_content=percept.content,
             percept_label=percept_label,
@@ -3693,8 +3312,8 @@ class CognitiveEngine:
         goal_fragments: Sequence[ContextFragment] = (),
         current_seq: int | None = None,
     ) -> InformationLabel:
-        """The label half of `_compute_efference` (kept for helper-level callers)."""
-        label, _ = CognitiveEngine._compute_efference(
+        """Compatibility delegate for `efference_labels.compute_efference_label` (C5)."""
+        return compute_efference_label(
             reply_text=reply_text,
             percept_content=percept_content,
             percept_label=percept_label,
@@ -3705,108 +3324,6 @@ class CognitiveEngine:
             goal_fragments=goal_fragments,
             current_seq=current_seq,
         )
-        return label
-
-    @staticmethod
-    def _compute_efference(
-        *,
-        reply_text: str,
-        percept_content: str,
-        percept_label: InformationLabel,
-        broad_bundle: ContextBundle,
-        recalled_fragments: Sequence[ContextFragment],
-        public_watch_fragments: Sequence[ContextFragment],
-        admitted_window_turns: Sequence[WindowTurn],
-        goal_fragments: Sequence[ContextFragment] = (),
-        current_seq: int | None = None,
-    ) -> tuple[InformationLabel, tuple[InheritedRestriction, ...]]:
-        """
-        Compute the outgoing InformationLabel for a conversational efference copy
-        (`is_efference_copy=True`) and the restrictions it carries forward (decision D-G):
-        - ALWAYS inherits `percept_label`, `recalled_fragments`, `public_watch_fragments`, the
-          admitted goal / pending-confirmation fragments rendered into the prompt (R-IF1), and all
-          direct human window turns (`not t.is_efference_copy`) for conservative 1-hop quote/paraphrase
-          erasure (`P4`) and guest/untrusted expiry (`P5`). Those are introduced at the current
-          turn (`current_seq`), or at the human turn's own `seq`.
-        - Inherits every restriction a prior efference copy in the window carries, unconditionally,
-          while the turn that introduced it is among the stream's last `EFFERENCE_HORIZON_TURNS`
-          turns, including a paraphrase that shares no words with it (R-IF2). After the horizon a
-          restriction is inherited only if `reply_text` shares novel content tokens with the
-          carrying copy, and is then reintroduced at the current turn: overlap can add a
-          restriction, never prove independence. An untracked copy (no `restrictions`) counts as
-          one restriction introduced at its own turn.
-        - ALWAYS preserves `broad_bundle.effective_label`'s `capture_policy` (`NO_STORE` dominance, `ADD-3`)
-          and `visibility_constraints` (audience conjunction, `A1`).
-        Stored labels are never relaxed; the horizon only bounds what new replies inherit.
-        `current_seq` defaults to the latest `seq` in the window.
-        """
-        seq_now = (
-            current_seq
-            if current_seq is not None
-            else max((t.seq for t in admitted_window_turns), default=0)
-        )
-        parts: list[InheritedRestriction] = [
-            InheritedRestriction(label=lbl, introduced_seq=seq_now)
-            for lbl in (
-                percept_label,
-                *(f.label for f in recalled_fragments),
-                *(f.label for f in public_watch_fragments),
-                *(f.label for f in goal_fragments),
-            )
-        ]
-        reply_tokens = _extract_content_tokens(reply_text)
-        percept_tokens = _extract_content_tokens(percept_content)
-        novel_reply_tokens = reply_tokens - percept_tokens
-
-        for turn in admitted_window_turns:
-            if not turn.is_efference_copy:
-                parts.append(
-                    InheritedRestriction(label=turn.effective_label, introduced_seq=turn.seq)
-                )
-                continue
-            carried = turn.restrictions or (
-                InheritedRestriction(label=turn.effective_label, introduced_seq=turn.seq),
-            )
-            shares_tokens = bool(
-                novel_reply_tokens and (novel_reply_tokens & _extract_content_tokens(turn.content))
-            )
-            for restriction in carried:
-                if seq_now - restriction.introduced_seq < EFFERENCE_HORIZON_TURNS:
-                    parts.append(restriction)
-                elif shares_tokens:
-                    parts.append(
-                        InheritedRestriction(label=restriction.label, introduced_seq=seq_now)
-                    )
-
-        eff = combine_labels([p.label for p in parts], retention_class="derived")
-
-        # Always preserve broad_bundle's strictest capture_policy and visibility_constraints (ADD-3, A1)
-        capture_rank = {
-            CapturePolicy.NORMAL: 0,
-            CapturePolicy.PRIVATE_ONLY: 1,
-            CapturePolicy.NO_STORE: 2,
-        }
-        broad_lbl = broad_bundle.effective_label
-        strictest_capture = (
-            broad_lbl.capture_policy
-            if capture_rank[broad_lbl.capture_policy] > capture_rank[eff.capture_policy]
-            else eff.capture_policy
-        )
-        vis_union = sorted(
-            set(eff.visibility_constraints) | set(broad_lbl.visibility_constraints)
-        )
-        if len(vis_union) > 1 and "public" in vis_union:
-            vis_union = [c for c in vis_union if c != "public"]
-        strictest_vis = tuple(vis_union) if vis_union else eff.visibility_constraints
-
-        if strictest_capture != eff.capture_policy or strictest_vis != eff.visibility_constraints:
-            eff = eff.model_copy(
-                update={
-                    "capture_policy": strictest_capture,
-                    "visibility_constraints": strictest_vis,
-                }
-            )
-        return eff, _merge_restrictions(parts)
 
     def _has_durable_commitment(self, out: object) -> bool:
         if isinstance(out, ExecuteToolsOutput) and any(
@@ -3818,33 +3335,6 @@ class CognitiveEngine:
             return True
         return any(prop.kind == "watch_item" for prop in getattr(out, "memory_proposals", ()))
 
-    @staticmethod
-    def _goal_summary_is_eligible(
-        summary: str,
-        *,
-        commitment_bundle: ContextBundle,
-        admitted_window_turns: Sequence[WindowTurn],
-        goal_fragments: Sequence[ContextFragment],
-        speaker_person_id: str | None,
-    ) -> bool:
-        """
-        C2 commitment provenance: a goal summary is stored with the goal, so it may keep words
-        the restricted commitment context does not contain only when nothing in view is another
-        speaker's, lower-trust or tainted. Otherwise a paraphrase of that content could be
-        stored under the clean commitment label merely because its words differ.
-        """
-        bundle_text = " ".join(f.content for f in commitment_bundle.fragments)
-        if not (_extract_content_tokens(summary) - _extract_content_tokens(bundle_text)):
-            return True
-        if any(
-            _is_other_or_lower_trust_turn(t, speaker_person_id) for t in admitted_window_turns
-        ):
-            return False
-        return not any(
-            f.label.context_tainted or f.label.provenance == "external_untrusted"
-            for f in goal_fragments
-        )
-
     def _resolve_commitment_label(
         self,
         *,
@@ -3854,74 +3344,14 @@ class CognitiveEngine:
         speaker_person_id: str | None,
         goal_fragments: tuple[ContextFragment, ...] = (),
     ) -> InformationLabel:
-        """
-        Deterministically validate whether `out`'s durable commitment depends on any broad
-        window turns outside `commitment_bundle` (A2 / P3 / MEDIUM-2).
-        - R-IF1: the active-goal / pending-confirmation fragments the broad pass saw
-          (`goal_fragments`) are candidate contributors exactly like window turns: a goal's
-          label is combined when its text supplied novel tokens, or when durable arguments are
-          ungrounded while a tainted goal was in view. A commitment does not inherit every
-          goal in the stream merely because the broad prompt listed it.
-        - If every distinctive token & tool/grant/watch argument value is grounded in
-          `commitment_bundle`, returns `commitment_bundle.effective_label` (independent!).
-        - If ANY broad window turn genuinely contributed novel tokens (including 1-2 digit
-          numbers and physical target/domain words) into the commitment, conservatively
-          combines that contributing turn's InformationLabel.
-        - Fail-closed guard (MEDIUM-2): if ANY proposed durable tool/grant/watch argument
-          value is NOT grounded in `commitment_bundle` while another speaker's or lower-trust
-          (`GUEST`/`UNTRUSTED`/low-confidence/tainted) turn is in the broad window,
-          conservatively combines those other-speaker / lower-trust window turn labels
-          (NEVER silently dropping guest/other-speaker dependencies, taint, or 7d expiry!).
-        """
-        if not admitted_window_turns and not goal_fragments:
-            return commitment_bundle.effective_label
-
-        proposal_text = _extract_durable_proposal_text(out)
-        if not proposal_text.strip() and not self._has_durable_commitment(out):
-            return commitment_bundle.effective_label
-
-        bundle_text = " ".join(f.content for f in commitment_bundle.fragments)
-        bundle_tokens = _extract_content_tokens(bundle_text)
-        proposal_tokens = _extract_content_tokens(proposal_text)
-        novel_tokens = proposal_tokens - bundle_tokens
-
-        contributing_labels: list[InformationLabel] = []
-        seen_turn_ids: set[str] = set()
-        if novel_tokens:
-            for turn in admitted_window_turns:
-                turn_tokens = _extract_content_tokens(turn.content)
-                if novel_tokens & turn_tokens:
-                    contributing_labels.append(turn.effective_label)
-                    seen_turn_ids.add(turn.event_id)
-            for frag in goal_fragments:
-                if novel_tokens & _extract_content_tokens(frag.content):
-                    contributing_labels.append(frag.label)
-                    seen_turn_ids.add(frag.fragment_id)
-
-        if self._has_durable_commitment(out) and _has_ungrounded_durable_args(
-            out,
-            bundle_text=bundle_text,
-            bundle_tokens=bundle_tokens,
-        ):
-            for turn in admitted_window_turns:
-                if turn.event_id in seen_turn_ids:
-                    continue
-                if _is_other_or_lower_trust_turn(turn, speaker_person_id):
-                    contributing_labels.append(turn.effective_label)
-                    seen_turn_ids.add(turn.event_id)
-            for frag in goal_fragments:
-                if frag.fragment_id in seen_turn_ids:
-                    continue
-                if frag.label.context_tainted or frag.label.provenance == "external_untrusted":
-                    contributing_labels.append(frag.label)
-                    seen_turn_ids.add(frag.fragment_id)
-
-        if not contributing_labels:
-            return commitment_bundle.effective_label
-
-        return combine_labels(
-            [commitment_bundle.effective_label, *contributing_labels],
-            retention_class="derived",
+        """Compatibility delegate for `commitment_labels.resolve_commitment_label` (C5)."""
+        return resolve_commitment_label(
+            out=out,
+            commitment_bundle=commitment_bundle,
+            admitted_window_turns=admitted_window_turns,
+            speaker_person_id=speaker_person_id,
+            goal_fragments=goal_fragments,
+            has_durable_commitment=self._has_durable_commitment(out),
         )
 
     async def _isolate_durable_commitment_if_needed(
@@ -4033,24 +3463,8 @@ class CognitiveEngine:
     def _owner_scoped_observation_label(
         base_label: InformationLabel, owner_person_id: str
     ) -> InformationLabel:
-        """
-        Narrow a triggering room observation label to `private:<owner>` while preserving
-        capture/taint/expiry, FAILING CLOSED if ANY constraint in `base_label` is empty,
-        `FAIL_CLOSED_SCOPE`, or `private:<other>` where `other != owner_person_id` (CRITICAL-2).
-        """
-        if not base_label.visibility_constraints:
-            return fail_closed_label(retention_class=base_label.retention_class)
-        expected_private = f"private:{owner_person_id}"
-        for scope in base_label.visibility_constraints:
-            if not scope or scope == FAIL_CLOSED_SCOPE:
-                return fail_closed_label(retention_class=base_label.retention_class)
-            if scope.startswith("private:") and scope != expected_private:
-                return fail_closed_label(retention_class=base_label.retention_class)
-        return base_label.model_copy(
-            update={
-                "visibility_constraints": (expected_private,),
-            }
-        )
+        """Compatibility delegate for `context_assembler.owner_scoped_observation_label` (C5)."""
+        return owner_scoped_observation_label(base_label, owner_person_id)
 
     async def _emit_out_of_band_private_watches(
         self,
@@ -4073,7 +3487,7 @@ class CognitiveEngine:
             obs_label = self._owner_scoped_observation_label(percept_label, owner_pid)
             if not label_permitted_for_audience(obs_label, dm_allowed_scopes):
                 continue
-            watch_labels = [_label_from_watch_item(w) for w in owner_watches]
+            watch_labels = [label_from_watch_item(w) for w in owner_watches]
             nudge_label = combine_labels([obs_label, *watch_labels], retention_class="derived")
             dm_ephemeral = (
                 is_ephemeral
@@ -4196,7 +3610,7 @@ class CognitiveEngine:
                     fragment_id=str(w.watch_id),
                     kind="watch_item",
                     content=w.description,
-                    label=_label_from_watch_item(w),
+                    label=label_from_watch_item(w),
                 )
                 for w in owner_watches
             ]
@@ -4358,92 +3772,24 @@ class CognitiveEngine:
         current_speaker_confidence: float = 1.0,
         recent_turns: tuple[WindowTurn, ...] = (),
     ) -> tuple[str, ...]:
-        """Compute audience-filtered visibility scopes enforcing full member & trust verification."""
-        all_trusted = False
-        speaker_verified_member = True
-        has_speaker_ctx = (
-            current_speaker_id is not None
-            or current_speaker_tier is not None
-            or current_speaker_confidence < 1.0
-        )
-
-        if sit.audience_mode in ("private_dm", "complete_member_list"):
-            if len(sit.known_audience_ids) >= 1:
-                tiers = await self.store.get_person_tiers(sit.known_audience_ids)
-                all_trusted = all(
-                    tiers.get(pid) in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
-                    for pid in sit.known_audience_ids
-                )
-            if has_speaker_ctx and (
-                not is_sender_admitted_to_stream(
-                    sit,
-                    speaker_person_id=current_speaker_id,
-                    identity_confidence=current_speaker_confidence,
-                )
-                or current_speaker_tier == PermissionTier.UNTRUSTED
-            ):
-                speaker_verified_member = False
-
-            if speaker_verified_member and any(
-                (not t.is_efference_copy)
-                and (
-                    t.speaker_permission == PermissionTier.UNTRUSTED
-                    or t.identity_confidence < 0.80
-                    or t.speaker_person_id is None
-                    or t.speaker_person_id not in sit.known_audience_ids
-                )
-                for t in recent_turns
-            ):
-                speaker_verified_member = False
-
-        room_has_untrusted_present = False
-        if sit.audience_mode == "partial_unknown":
-            room_has_untrusted_present = (
-                current_speaker_tier in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
-                or current_speaker_confidence < 0.80
-                or any(
-                    (not t.is_efference_copy)
-                    and (
-                        t.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
-                        or t.identity_confidence < 0.80
-                    )
-                    for t in recent_turns
-                )
-            )
-
-        return allowed_visibility_scopes(
+        """
+        Read the audience members' static tiers (the only storage access), then evaluate the
+        scopes with the pure `policy.evaluate_stream_scopes` (C5).
+        """
+        member_tiers: dict[str, PermissionTier] = {}
+        if (
+            sit.audience_mode in ("private_dm", "complete_member_list")
+            and len(sit.known_audience_ids) >= 1
+        ):
+            member_tiers = await self.store.get_person_tiers(sit.known_audience_ids)
+        return evaluate_stream_scopes(
             sit,
-            all_members_trusted=all_trusted,
-            room_has_untrusted_present=room_has_untrusted_present,
-            speaker_verified_member=speaker_verified_member,
+            member_tiers=member_tiers,
+            current_speaker_id=current_speaker_id,
+            current_speaker_tier=current_speaker_tier,
+            current_speaker_confidence=current_speaker_confidence,
+            recent_turns=recent_turns,
         )
-
-    @staticmethod
-    def _effective_read_tier(
-        *,
-        sit: SituationalState,
-        ident: ResolvedIdentity,
-        allowed_scopes: tuple[str, ...],
-        recent_turns: tuple[WindowTurn, ...] = (),
-    ) -> PermissionTier:
-        """Compute audience-capped static READ ACL tier for present-state snapshots."""
-        if "household" not in allowed_scopes:
-            return (
-                PermissionTier.UNTRUSTED
-                if ident.permission_tier == PermissionTier.UNTRUSTED
-                else PermissionTier.GUEST
-            )
-        if ident.permission_tier == PermissionTier.OWNER and sit.audience_mode != "private_dm":
-            has_non_owner_recent = any(
-                (not t.is_efference_copy) and t.speaker_permission != PermissionTier.OWNER
-                for t in recent_turns
-            )
-            has_other_audience = any(
-                pid != ident.person_id for pid in sit.known_audience_ids
-            )
-            if has_non_owner_recent or has_other_audience:
-                return PermissionTier.HOUSEHOLD
-        return ident.permission_tier
 
     @staticmethod
     def _optional_aware_dt(raw: object) -> datetime | None:
@@ -4647,7 +3993,7 @@ class CognitiveEngine:
                 continue
             skip_ids.add(h.event_id)
             ids.append(h.event_id)
-            lbl = _label_from_stored_event(h)
+            lbl = label_from_stored_event(h)
             if lbl.provenance == "external_untrusted" or lbl.context_tainted:
                 has_untrusted = True
                 line = (
@@ -5356,7 +4702,7 @@ class CognitiveEngine:
                     identity_confidence=owner_confidence,
                 ):
                     return
-                if not self._goal_visible_to_audience(goal, allowed_scopes):
+                if not goal_visible_to_audience(goal, allowed_scopes):
                     return
                 if not label_permitted_for_audience(effective_label, allowed_scopes):
                     return
@@ -5465,19 +4811,16 @@ class CognitiveEngine:
                     permission_tier=owner_tier,
                     identity_confidence=owner_confidence,
                 )
-                effective_read_tier = self._effective_read_tier(
+                effective_read_tier = audience_capped_read_tier(
                     sit=sit,
                     ident=owner_ident,
                     allowed_scopes=allowed_scopes,
                     recent_turns=recent_before_raw,
                 )
 
-                def _can_read_entity(entity_id: str) -> bool:
-                    return self.policy.can_read_resource(
-                        entity_id,
-                        permission_tier=effective_read_tier,
-                        speaker_person_id=owner_person_id,
-                    )
+                _can_read_entity = self.policy.entity_read_filter(
+                    permission_tier=effective_read_tier, speaker_person_id=owner_person_id
+                )
 
                 snapshot = self.world_state.format_present_snapshot(
                     stream_id, now=now, entity_filter=_can_read_entity
@@ -6051,21 +5394,6 @@ class CognitiveEngine:
         )
         return handle_map, goals_block, label, goal_bundle.fragments
 
-    @staticmethod
-    def _goal_visible_to_audience(goal: GoalRecord, allowed_scopes: Sequence[str]) -> bool:
-        """Return True iff EVERY visibility constraint of `goal` (and its label) fits `allowed_scopes`."""
-        if not allowed_scopes:
-            return False
-        allowed_set = set(allowed_scopes)
-        constraints = goal.visibility_constraints or (
-            (goal.visibility_scope,) if goal.visibility_scope else ()
-        )
-        if not constraints or not all(
-            bool(c) and c != FAIL_CLOSED_SCOPE and c in allowed_set for c in constraints
-        ):
-            return False
-        return goal.label is None or label_permitted_for_audience(goal.label, allowed_scopes)
-
     async def _emit_ambiguous_confirmation_prompt(
         self,
         *,
@@ -6091,7 +5419,7 @@ class CognitiveEngine:
             if ident.person_id is None or ident.person_id not in c.required_approver_ids:
                 continue
             parent_goal = self.goals.get_goal(c.goal_id) or await self.store.get_goal(c.goal_id)
-            if parent_goal is None or not self._goal_visible_to_audience(
+            if parent_goal is None or not goal_visible_to_audience(
                 parent_goal, allowed_scopes
             ):
                 continue
@@ -6192,7 +5520,7 @@ class CognitiveEngine:
         notes: list[str] = []
         for g in cancelled:
             ref_g = pre_cancel_goals.get(g.goal_id, g)
-            if not self._goal_visible_to_audience(ref_g, target_allowed_scopes):
+            if not goal_visible_to_audience(ref_g, target_allowed_scopes):
                 # CRITICAL-3: Withhold private/restricted goal summary & action details from shared stream!
                 continue
             if ref_g.label is not None:
@@ -6258,7 +5586,7 @@ class CognitiveEngine:
                 if self.goals.is_ephemeral(pending_conf.goal_id)
                 else await self.goals.refresh_goal_from_store(pending_conf.goal_id)
             )
-            if parent_goal is None or not self._goal_visible_to_audience(
+            if parent_goal is None or not goal_visible_to_audience(
                 parent_goal, allowed_scopes
             ):
                 return await self.output.emit(

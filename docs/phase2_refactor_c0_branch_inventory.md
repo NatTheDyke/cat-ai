@@ -97,7 +97,7 @@ Classification: **I** intentional · **U** unobservable (dead or no effect; safe
 
 ### 4.4 Entity read filter (D1 / D2)
 
-Both closures call `self.policy.can_read_resource(entity_id, permission_tier=..., speaker_person_id=...)`; D1 computes `_effective_read_tier(...)` for the current speaker, D2 for the goal owner's resolved identity. **I**: centralize in C5 with the tier as an explicit argument, without broadening either.
+Both closures call `self.policy.can_read_resource(entity_id, permission_tier=..., speaker_person_id=...)`; D1 computes `_effective_read_tier(...)` for the current speaker, D2 for the goal owner's resolved identity. **I**: centralize in C5 with the tier as an explicit argument, without broadening either. *Done in C5:* both use `SecurityPolicyEngine.entity_read_filter(permission_tier=..., speaker_person_id=...)`, and the tier now comes from `policy.audience_capped_read_tier`.
 
 ## 5. C0 tests added (tests only, no `src/` changes)
 

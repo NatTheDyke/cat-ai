@@ -161,6 +161,14 @@ All contracts inherit `FrozenModel` (`ConfigDict(frozen=True)`) and enforce time
 
 Security and privacy guarantees are enforced deterministically in Python (`src/cat_ai/security/policy.py` and `src/cat_ai/security/context_assembler.py`). Prompt delimiters (`<untrusted_external_data>`) are defense-in-depth only.
 
+Since refactor C5 the label policy is pure and lives outside the engine:
+- `security/commitment_labels.py`: commitment provenance and argument grounding;
+- `security/efference_labels.py`: reply labels and D-G restrictions;
+- label reconstructors and audience checks in `context_assembler.py`;
+- scope evaluation, the audience-capped read tier and the snapshot entity filter in `policy.py`.
+
+None of these modules imports the runtime. The engine keeps only the storage reads that feed them, such as the members' tiers read by `_allowed_scopes_for_stream`.
+
 ### 4.1 Five-Axis Monotonic `InformationLabel` Lattice (`context_assembler.py`)
 
 Every content-bearing fragment in RAM, prompts, recall packets, worker handoffs, traces, and outputs carries a code-assigned `InformationLabel`. Whenever derived content $y$ is produced from fragment set $D$, `combine_labels(D)` computes:
@@ -186,7 +194,7 @@ flowchart LR
 - **Fail-Closed Rule:** Empty `visibility_constraints`, unknown scopes, or sentinel `private:__none__` (`FAIL_CLOSED_SCOPE`) are rejected by `label_permitted_for_audience(...)` for every audience.
 - **Broad Dialogue vs. Restricted Commitment Context (`build_restricted_commitment_bundle`):**
   - Unrestricted conversational prompts conservatively treat all admitted window fragments as exposure (`TRACE_CONTEXT_EVENTS`).
-  - Durable commitments (`GoalRecord`, `PreApprovedAction` grants, reminders, `WatchItem`s, write-ahead tool arguments) are isolated or deterministically grounded (`_isolate_durable_commitment_if_needed`, `_resolve_commitment_label`) against only the authorized current request + explicitly referenced permitted goals/memories—preventing a guest's earlier greeting in the 8-turn window from becoming a false `DERIVATION_EDGES` parent of an owner's unrelated reminder (`P3`), while preserving genuine cross-speaker quotes (`P4`).
+  - Durable commitments (`GoalRecord`, `PreApprovedAction` grants, reminders, `WatchItem`s, write-ahead tool arguments) are isolated or deterministically grounded (`_isolate_durable_commitment_if_needed`, `commitment_labels.resolve_commitment_label`) against only the authorized current request + explicitly referenced permitted goals/memories—preventing a guest's earlier greeting in the 8-turn window from becoming a false `DERIVATION_EDGES` parent of an owner's unrelated reminder (`P3`), while preserving genuine cross-speaker quotes (`P4`).
 
 ### 4.2 Three Separate Stream Predicates (`policy.py`)
 Evaluated **before** Stage 0 shortcuts or any context assembly:
