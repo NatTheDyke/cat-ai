@@ -14,7 +14,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -99,18 +99,28 @@ _ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-
 _REL_AGE_RE = re.compile(r"-?\d+s ago")  # wall-clock-dependent entity ages in snapshots
 
 
-def _normalize_prompt_text(text: str, norm: _IdNormalizer) -> str:
+def _normalize_prompt_text(text: str, norm: Callable[[str], str]) -> str:
     return _REL_AGE_RE.sub("<age> ago", _ISO_TS_RE.sub("<ts>", norm(text)))
 
 
 def normalized_prompts(
-    recorded_prompts: dict[int, list[str]], systems: dict[str, str]
+    recorded_prompts: dict[int, list[str]],
+    systems: dict[str, str],
+    *,
+    replacements: dict[str, str] | None = None,
 ) -> dict[str, list[Any]]:
     """
     Normalize recorded mock-server prompts per slot. System messages are moved into `systems`
     (keyed by a short digest) so the static prefixes are stored once per golden file.
+    `replacements` substitutes run-specific literals (e.g. temporary directories) first.
     """
-    norm = _IdNormalizer()
+    base_norm = _IdNormalizer()
+
+    def norm(text: str) -> str:
+        for old, new in (replacements or {}).items():
+            text = text.replace(old, new)
+        return base_norm(text)
+
     out: dict[str, list[Any]] = {}
     for slot in sorted(recorded_prompts):
         calls: list[Any] = []

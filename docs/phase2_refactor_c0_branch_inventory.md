@@ -12,7 +12,7 @@
 | Interpreter / platform | CPython 3.14.10, Linux x86_64, SQLite 3.55.0 |
 | Key dependencies | pydantic 2.14.4, httpx 0.29.0, httpcore 1.0.9, aiosqlite 0.22.1, sqlite-vec 0.1.9, fastembed 0.10.0, pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.8 |
 | Baseline suite | `462 passed` under `.venv/bin/pytest -W error -q`; `ruff check src tests` clean |
-| With C0 tests | `487 passed, 13 xfailed` (all xfails strict); `ruff check src tests` clean |
+| With C0 tests | `509 passed, 13 xfailed` (all xfails strict); `ruff check src tests` clean |
 | Line coverage (statements) | `engine.py` 1625/2012 (81%) at baseline → 1642/2012 with C0 tests; `privacy.py` 899/1015 (89%) |
 | Branch coverage (arms, `sys.monitoring` BRANCH_LEFT/RIGHT + `co_branches()`) | `engine.py` 1827/2984 (61%; ~64% excluding compiler-generated `__annotate__`); `privacy.py` 752/1118 (67%) |
 
@@ -40,6 +40,14 @@ Pass 1 defers goal creation for `escalate_think` / `request_more_memory` (H4). B
 - `escalate_think` / `request_more_memory`: a goal is created **before** the second pass (contrary to H4), and A2/A3's goal-bearing branches become reachable. With a deeper `observe_only`, the goal is created and then marked `completed`.
 
 Both cases are reproduced as strict xfails (`test_r_iso1_*` in `tests/test_c0_known_defects.py`). The duplicate `if clean_res.aborted:` branch at `3638–3641` returns the same value on both arms (harmless). **Disposition:** recorded in plan §4; fixed in C2 (commitment provenance) by dispatching the restricted pass's stance through the same block A as a fresh Pass-1 output.
+
+**New defect R-WK1: stranded `awaiting_worker` goals.** The goal moves to `awaiting_worker` by CAS before the ack is emitted (`3279`). Three fail-closed exits then drop the work but leave the goal's status unchanged:
+
+- an audience-revision change between the ack emit and job submission: the pre-submit re-check at `3329` returns without submitting;
+- an audience-revision change while the worker runs: `_handle_worker_completed` returns at `4944`;
+- an audience-revision change during the re-entry executive call: `_goal_still_active_for_reentry()` aborts.
+
+In each case the goal stays `awaiting_worker` with no active job. No code path moves a goal out of `awaiting_worker` without a `worker_completed` event: no sweep, no timeout, and no restart recovery (`goal_overdue` is declared in `schemas/perception.py` but has no producer). The person heard "On it." and nothing follows. The goal also stays in `ACTIVE_GOAL_STATUSES`, so it keeps appearing in `active_goals_block`. Cancellation and purge on the same paths do end the goal correctly (`cancelled`). Pinned as baseline by `test_c0_ack_roster_change_before_submit_strands_goal` and `test_c0_worker_roster_change_during_{job,reentry}_strands_goal`. **Proposed disposition:** add R-WK1 to plan §4. The intended end state (return to `active` with an audience-change notice, or cancel) is an architect decision. Fix it in C10, where the worker re-entry exits are unified, and reverse the three pins into regressions.
 
 ## 4. Difference table
 
@@ -78,7 +86,7 @@ Classification: **I** intentional · **U** unobservable (dead or no effect; safe
 | Dimension | Foreground | Worker re-entry | Class | Note |
 | :--- | :--- | :--- | :---: | :--- |
 | Goal operations | `_apply_goal_ops`, cancel handles, watch proposals, isolation | none | I | A worker cannot create, continue or cancel goals. |
-| Stances handled | all eight | `observe_only`, `execute_tools`, else tool-free | A | `ack_and_work` / `escalate_think` / `request_more_memory` on re-entry fall into the tool-free branch: a streamable reply is emitted, no new worker is dispatched, and with no reply the worker `summary` is used. Confirm intended before C10 shares handlers. |
+| Stances handled | all eight | `observe_only`, `execute_tools`, else tool-free | A | `ack_and_work` / `escalate_think` / `request_more_memory` on re-entry fall into the tool-free branch: a streamable reply is emitted, no new worker is dispatched, the goal returns to `active`, and with no reply the worker `summary` is used. A coding worker's `verbatim_block` is delivered with every re-entry reply (including an empty `escalate_think` reply) but is **dropped silently on `observe_only`**, which also marks the goal `completed`. Pinned in `test_c0_worker_reentry_characterization.py`. Confirm intended before C10 shares handlers. |
 | Per-call liveness check | `refresh_goal_from_store` only when not `commitment_ephemeral`; status + version | `_goal_still_active_for_reentry()` every call | I | Ephemeral foreground goals have no store row to refresh. |
 | Tool-call label | writes: `commitment_label`; reads: broad label | `combine(effective_label, resume_bundle)` for all | I | Workers are untrusted re-entry. |
 | Pre-emit re-check (`turn_abort`, fences, audience revision) | **missing** on C1 receipt (L1-P3); C2 checks abort + fence but not revision before emit | present on C3 and C4 | D | L1-P3 (C1); revision is also checked inside `OutputCoordinator.emit`, which R-OUT1 shows is checked only once per emission (C1). |
@@ -97,6 +105,8 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 | `tests/test_c0_known_defects.py` | 13 strict xfails asserting correct behavior: R-ISO1 (×2), L1-P3, R-OUT1, R-IF1, R-IF2, M1-P3, H1-P3 D1/D2 owner guard (×2), D1/D2 sweep (×2), D3, D4. Each was run with `--runxfail` to confirm it fails at its defect assertion, not in setup. |
 | `tests/test_c0_facade_contract.py` | `CognitiveEngine.__init__` signature, public methods, public component attributes, shared-instance wiring, single bus subscriptions, and private members existing tests use (compat delegates). |
 | `tests/test_c0_turn_characterization.py` | 15 stance / second-pass scenarios with pinned ordered effects and golden prompts; 6 fail-closed guard exits (purge during Pass 1, during the deep pass, during and after `escalate_recall`; roster change during the deep pass and during `escalate_recall`). |
+| `tests/test_c0_worker_reentry_characterization.py` | Foreground `ack_and_work` → `CodingWorker` (jailed fixture repo) → `worker_completed` re-entry, for 8 re-entry outcomes (respond, clarify, ask_confirm, observe_only, execute_tools + receipt, escalate with and without `verbatim_block`, ack_and_work), with pinned effects, `verbatim_block` delivery and golden prompts; 6 guard exits (cancel, purge and roster change, each during the worker job and during the re-entry call). |
+| `tests/test_c0_foreground_guard_characterization.py` | `ExecuteToolsOutput` batch: unguarded, and cancel or purge between calls (the second call does not run and no receipt is requested); `AckAndWorkOutput` cancel or roster change between ack and submit; `_apply_goal_ops` `continue` by owner (target completed, summary kept), by non-owner (new goal owned by the speaker) and with an unknown handle (new goal). |
 | `tests/c0_effects.py` | Comparison harness: ID-normalized ordered effects (traces + stance, goals, RAM goals, actions, confirmations, watches, emitted text, executive call count) and normalized prompt capture. |
 | `tests/golden/c0_turn_prompts.json` | Normalized slot 0 / slot 1 prompts per scenario (system prompts stored once by digest). Regenerate only with `C0_UPDATE_GOLDEN=1` and review the diff. |
 
@@ -109,8 +119,8 @@ Both closures call `self.policy.can_read_resource(entity_id, permission_tier=...
 
 ## 6. Residual C0 gaps (next C0 increment)
 
-- Worker re-entry characterization: per-stance effects and guard exits (claim rejection, goal/version change, audience change, fence during deliberation, tool batch, receipt).
-- Foreground `ExecuteToolsOutput` mid-batch guards (goal version change and fence between calls), `AckAndWorkOutput` pre-submit re-verification, `_apply_goal_ops` `continue` / narrowing paths.
+- Worker re-entry: claim rejection (duplicate or mismatched `worker_completed` events), research-worker untrusted wrapping, and guard exits inside the re-entry tool batch. Cancel, purge and roster change before and during re-entry are covered.
+- `_apply_goal_ops` label narrowing on `continue` (`narrow_goal_label` returning `None`). A goal-version change between batch calls has no producer other than cancellation, so it is covered by the cancel case.
 - Audience matrix for one representative stance: `private_dm`, `complete_member_list`, `partial_unknown`, `NO_STORE`, PRIVATE_ONLY redirect to `dm:<speaker>`, and isolation success (`execute_tools` restricted pass).
 - `sweep_expired_retention` characterization ahead of C12a (goal/commitment filtering phase).
 - Branch-coverage tooling is a scratch `sys.monitoring` plugin, not yet in the repository.
