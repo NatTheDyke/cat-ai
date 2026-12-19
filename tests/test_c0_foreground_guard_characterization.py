@@ -28,7 +28,7 @@ from c0_effects import capture_effects
 from cat_ai.bus.event_bus import CancelGoalSignal
 from cat_ai.mcp.builtin_servers.dev_readonly import DevReadonlyToolset
 from cat_ai.runtime.engine import CognitiveEngine
-from cat_ai.schemas.common import utc_now
+from cat_ai.schemas.common import CapturePolicy, utc_now
 from cat_ai.schemas.executive import OutgoingAction
 from test_phase2_acceptance import _percept, _SlotRoutedMockHarness, _stage2
 
@@ -108,7 +108,11 @@ class _GuardRig:
             await self._pause()
 
     async def run(
-        self, *, while_paused: Callable[[CognitiveEngine], Awaitable[None]] | None = None
+        self,
+        *,
+        while_paused: Callable[[CognitiveEngine], Awaitable[None]] | None = None,
+        between_turns: Callable[[CognitiveEngine], Awaitable[None]] | None = None,
+        inspect: Callable[[CognitiveEngine], Awaitable[dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         repo = self.tmp_path / "repo"
         repo.mkdir()
@@ -136,7 +140,9 @@ class _GuardRig:
                     return res
 
                 engine.mcp.execute_call = _wrapped  # type: ignore[method-assign]
-            for percept in self.percepts:
+            for index, percept in enumerate(self.percepts):
+                if index and between_turns is not None:
+                    await between_turns(engine)
                 turn = asyncio.create_task(engine.handle_percept(percept))
                 if while_paused is not None:
                     await asyncio.wait_for(self.paused.wait(), timeout=5.0)
@@ -149,6 +155,8 @@ class _GuardRig:
                 emitted=self.emitted,
                 executive_calls=self.slot1_len - len(self.harness.queues[1]),
             )
+            if inspect is not None:
+                effects.update(await inspect(engine))
         effects["worker_calls"] = self.slot2_len - len(self.harness.queues[2])
         return effects
 
@@ -362,3 +370,110 @@ async def test_c0_goal_continue_unknown_handle_creates_goal(tmp_path: Path) -> N
         ram=["active"],
         emitted=["Which room?", "Done."],
     )
+
+
+# --- _apply_goal_ops continue: label narrowing ------------------------------------------------
+
+
+async def _goal_storage(engine: CognitiveEngine) -> dict[str, Any]:
+    conn = engine.store._conn
+    assert conn is not None
+    rows = await conn.execute_fetchall(
+        "SELECT status, visibility_scope, tombstoned_at IS NOT NULL FROM goals"
+    )
+    ram = [
+        (
+            g.status,
+            g.visibility_scope,
+            g.label.capture_policy.value if g.label else None,
+            engine.goals.is_ephemeral(g.goal_id),
+        )
+        for g in engine.goals.active_goals_for_stream(ROOM)
+    ]
+    return {"goal_rows": [tuple(r) for r in rows], "ram_goal_labels": ram}
+
+
+def _set_capture(policy: CapturePolicy) -> Callable[[CognitiveEngine], Awaitable[None]]:
+    async def _apply(engine: CognitiveEngine) -> None:
+        await engine.update_stream_config(ROOM, capture_policy=policy)
+
+    return _apply
+
+
+def _continue_clarify(handle: str) -> dict[str, Any]:
+    return {**_continue(handle), "stance": "clarify"}
+
+
+_ONE_TRACE_TURN = [*BASE_TRACES, "executive_plan:clarify"]
+
+
+async def test_c0_goal_continue_under_no_store_makes_goal_ephemeral(tmp_path: Path) -> None:
+    """Narrowing to NO_STORE moves the persisted goal into RAM only and removes its row."""
+    rig = _GuardRig(
+        tmp_path,
+        turns=[("alice", "@cat start"), ("alice", "@cat the kitchen")],
+        slot1=[_FIRST, _continue_clarify("g1")],
+    )
+    effects = await rig.run(
+        between_turns=_set_capture(CapturePolicy.NO_STORE), inspect=_goal_storage
+    )
+    assert effects == {
+        **_expected(
+            calls=2,
+            traces=_ONE_TRACE_TURN,
+            goals=[],
+            ram=["active"],
+            emitted=["Which room?", "Done."],
+        ),
+        "goal_rows": [],
+        "ram_goal_labels": [("active", f"stream:{ROOM}", "no_store", True)],
+    }
+
+
+async def test_c0_goal_continue_under_no_store_respond_leaves_nothing(tmp_path: Path) -> None:
+    rig = _GuardRig(
+        tmp_path,
+        turns=[("alice", "@cat start"), ("alice", "@cat the kitchen")],
+        slot1=[_FIRST, _continue("g1")],
+    )
+    effects = await rig.run(
+        between_turns=_set_capture(CapturePolicy.NO_STORE), inspect=_goal_storage
+    )
+    assert effects == {
+        **_expected(
+            calls=2,
+            traces=_ONE_TRACE_TURN,
+            goals=[],
+            ram=[],
+            emitted=["Which room?", "Done."],
+        ),
+        "goal_rows": [],
+        "ram_goal_labels": [],
+    }
+
+
+async def test_c0_goal_continue_under_private_only_narrows_visibility(tmp_path: Path) -> None:
+    """
+    The only audience member is the owner, so PRIVATE_ONLY output stays in the room (no DM
+    redirect), and the goal's visibility narrows durably to `private:alice`.
+    """
+    rig = _GuardRig(
+        tmp_path,
+        turns=[("alice", "@cat start"), ("alice", "@cat the kitchen")],
+        slot1=[_FIRST, _continue_clarify("g1")],
+    )
+    effects = await rig.run(
+        between_turns=_set_capture(CapturePolicy.PRIVATE_ONLY), inspect=_goal_storage
+    )
+    assert effects == {
+        **_expected(
+            calls=2,
+            traces=[*_ONE_TRACE_TURN, *_ONE_TRACE_TURN],
+            goals=[("active", "First goal", "alice")],
+            ram=["active"],
+            emitted=["Which room?", "Done."],
+        ),
+        "goal_rows": [("active", "private:alice", 0)],
+        "ram_goal_labels": [("active", "private:alice", "private_only", False)],
+    }
+

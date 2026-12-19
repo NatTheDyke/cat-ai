@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -28,6 +29,7 @@ from cat_ai.mcp.builtin_servers.dev_readonly import DevReadonlyToolset
 from cat_ai.runtime.engine import CognitiveEngine
 from cat_ai.schemas.common import utc_now
 from cat_ai.schemas.executive import OutgoingAction
+from cat_ai.schemas.perception import InternalEvent
 from test_phase2_acceptance import _percept, _SlotRoutedMockHarness, _stage2
 
 pytestmark = pytest.mark.asyncio
@@ -214,6 +216,11 @@ class _WorkerRig:
         self.engine: CognitiveEngine | None = None
         self.paused = asyncio.Event()
         self.release = asyncio.Event()
+        # Called instead of the engine's worker-completion handler with (handler, event).
+        self.on_completion: (
+            Callable[[Callable[[InternalEvent], Awaitable[None]], InternalEvent], Awaitable[None]]
+            | None
+        ) = None
 
     async def _sink(self, action: OutgoingAction) -> None:
         self.emitted.append(action)
@@ -242,6 +249,14 @@ class _WorkerRig:
             engine.configure_stream(
                 ROOM, audience_mode="complete_member_list", known_audience_ids=("alice",)
             )
+            if self.on_completion is not None:
+                handler = engine._handle_worker_completed
+                hook = self.on_completion
+
+                async def _intercept(event: InternalEvent) -> None:
+                    await hook(handler, event)
+
+                engine._handle_worker_completed = _intercept  # type: ignore[method-assign]
             await engine.handle_percept(self.percept)
             if while_paused is not None:
                 await asyncio.wait_for(self.paused.wait(), timeout=5.0)
@@ -377,3 +392,62 @@ async def test_c0_worker_roster_change_during_reentry_strands_goal(tmp_path: Pat
         ram="awaiting_worker",
     )
     assert rig.engine is not None and rig.engine.workers.active_job_ids() == ()
+
+
+def _claim_variants(event: InternalEvent) -> dict[str, InternalEvent]:
+    payload = dict(event.payload or {})
+    assert event.goal_version is not None
+
+    def with_payload(**changes: Any) -> InternalEvent:
+        return event.model_copy(update={"payload": {**payload, **changes}})
+
+    return {
+        "unknown_job": with_payload(job_id=str(uuid4())),
+        "malformed_job_id": with_payload(job_id="not-a-uuid"),
+        "missing_job_id": with_payload(job_id=""),
+        "wrong_worker": with_payload(worker="research"),
+        "unsupported_worker": with_payload(worker="plumber"),
+        "wrong_goal_version": event.model_copy(update={"goal_version": event.goal_version + 1}),
+        "wrong_goal": event.model_copy(update={"goal_id": uuid4()}),
+        "missing_goal": event.model_copy(update={"goal_id": None}),
+        "wrong_stream": event.model_copy(update={"stream_id": "room:other"}),
+    }
+
+
+async def test_c0_worker_claim_rejects_mismatched_and_duplicate_events(tmp_path: Path) -> None:
+    """
+    Every mismatched `worker_completed` event is rejected without an executive call and without
+    consuming the job, so the genuine event still re-enters afterwards. A second delivery of the
+    genuine event is rejected (one-shot claim).
+    """
+    rig = _WorkerRig(tmp_path, [{"stance": "respond", "streamable_reply": "Here it is."}])
+    seen: list[tuple[str, int, int]] = []
+    variant_names: list[str] = []
+
+    async def _replay(
+        handler: Callable[[InternalEvent], Awaitable[None]], event: InternalEvent
+    ) -> None:
+        def mark(name: str) -> None:
+            seen.append((name, len(rig.harness.queues[1]), len(rig.emitted)))
+
+        variants = _claim_variants(event)
+        variant_names.extend(variants)
+        for name, variant in variants.items():
+            await handler(variant)
+            mark(name)
+        await handler(event)
+        mark("genuine")
+        await handler(event)
+        mark("duplicate")
+
+    rig.on_completion = _replay
+    effects = await rig.run()
+    assert len(variant_names) == 9
+    # (variant, slot 1 scripts left, emissions so far): only the genuine event moves either.
+    assert seen == [
+        *((name, 1, 1) for name in variant_names),
+        ("genuine", 0, 2),
+        ("duplicate", 0, 2),
+    ]
+    assert effects == REENTRY_SCENARIOS["respond"][2]
+

@@ -212,7 +212,7 @@ Move genuine pure label helpers and deterministic decisions into appropriate sec
 
 ### C8 — Consolidate repeated executive and stance policies [mechanical or separately approved fix]
 
-Start from the C0 branch-difference inventory, updated for C1–C3. Before merging, show that the semantic fixes landed in every copy, and give each remaining difference a final classification: intentional, an accidental defect already corrected, or an architect decision required.
+Start from the C0 branch-difference inventory, updated for C1–C3. Before merging, show that the semantic fixes landed in every copy, and give each remaining difference a final classification: intentional, an accidental defect already corrected, or an architect decision required. Before sharing any helper with worker re-entry, close the two worker-only gaps the C0 inventory defers (§6): research-worker untrusted wrapping and the per-call liveness check inside the re-entry tool batch.
 
 | Decision | Proposed resolution |
 |---|---|
