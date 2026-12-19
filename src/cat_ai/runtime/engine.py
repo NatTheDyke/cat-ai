@@ -35,10 +35,8 @@ from pathlib import Path
 from typing import Any, Literal, Self
 from uuid import UUID, uuid4
 
-import httpx
-
 from cat_ai.bus.event_bus import CancelGoalSignal, EventBus, SpeechStopSignal
-from cat_ai.config import AppConfig, RoleModelConfig, load_config
+from cat_ai.config import AppConfig
 from cat_ai.executive.actions import ActionLedger
 from cat_ai.executive.goals import (
     ACTIVE_GOAL_STATUSES,
@@ -53,9 +51,7 @@ from cat_ai.executive.planner import (
     ExecutiveFunction,
     build_receipt_grounded_fallback,
 )
-from cat_ai.mcp.builtin_servers.dev_readonly import DevReadonlyToolset
 from cat_ai.mcp.builtin_servers.personal import PersonalMcpServer, ReminderEntry
-from cat_ai.mcp.builtin_servers.readability_fetch import ReadabilityFetchToolset
 from cat_ai.mcp.builtin_servers.virtual_home import VirtualHomeMcpServer
 from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
 from cat_ai.memory.consolidator import ConsolidationDaemon
@@ -86,8 +82,6 @@ from cat_ai.perception.pre_gate import (
 )
 from cat_ai.runtime.embeddings import (
     EmbeddingProvider,
-    HashMockEmbedder,
-    create_embedding_provider,
 )
 from cat_ai.runtime.inference_queue import (
     PRIORITY_EXECUTIVE,
@@ -98,6 +92,8 @@ from cat_ai.runtime.inference_queue import (
     SlotReleaseChecker,
 )
 from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.runtime.turn_control import TurnControl
+from cat_ai.runtime.wiring import build_engine_components
 from cat_ai.schemas.common import (
     ActionState,
     CapturePolicy,
@@ -141,7 +137,6 @@ from cat_ai.security.context_assembler import (
     label_permits_persistence,
     label_permitted_for_audience,
     owner_scoped_observation_label,
-    resolve_untrusted_retention_days,
     untrusted_worker_floor,
 )
 from cat_ai.security.efference_labels import compute_efference, compute_efference_label
@@ -228,217 +223,68 @@ class CognitiveEngine:
         consolidator: ConsolidationDaemon | None = None,
         enable_background_consolidation: bool | None = None,
     ) -> None:
-        self.config = config or load_config(config_dir)
-        profile = self.config.models.current_profile
-        base_url = profile.roles["executive"].base_url
-        self._owns_client = llama_client is None
-        self.client = llama_client or LlamaServerClient(base_url=base_url)
-        self._use_monotonic_latch = use_monotonic_latch
-
-        transport = getattr(getattr(self.client, "_client", None), "_transport", None)
-        is_mock_transport = isinstance(transport, httpx.MockTransport)
-
-        effective_checker = slot_release_checker
-        if effective_checker is None and llama_client is not None and is_mock_transport:
-            effective_checker = self._make_mock_aware_slot_checker()
-
-        if profile.server is not None:
-            self.inference_queue = InferenceQueue.from_server_config(
-                profile.server,
-                slot_release_checker=effective_checker,
-                client=self.client,
-            )
-        else:
-            self.inference_queue = InferenceQueue(
-                slot_release_checker=effective_checker,
-                client=self.client,
-            )
-
-        self.store = SqliteCognitiveStore(db_path)
-        self.bus = EventBus()
-        self.world_state = WorldStateManager(self.store)
-        self.agenda = AttentionAgendaManager(
-            self.store, max_items=self.config.salience.stage1_micro_gate.max_watch_items
-        )
-        self.identity = IdentityResolver(self.store)
-        self.policy = SecurityPolicyEngine(self.config.security)
-        self.goals = GoalManager(self.store)
-        self.actions = ActionLedger(self.store)
-        self.privacy = PrivacyManager(
-            self.store,
-            security_cfg=self.config.security,
+        components = build_engine_components(
+            db_path=db_path,
+            config=config,
+            config_dir=config_dir,
+            llama_client=llama_client,
+            output_sinks=output_sinks,
+            stream_sinks=stream_sinks,
+            slot_release_checker=slot_release_checker,
+            embedder=embedder,
+            memory_merger=memory_merger,
+            research_toolset=research_toolset,
+            coding_toolset=coding_toolset,
+            web_research_toolset=web_research_toolset,
+            dev_tools_toolset=dev_tools_toolset,
+            workers=workers,
+            consolidator=consolidator,
+            enable_background_consolidation=enable_background_consolidation,
             on_ram_evict=self._evict_ram_ids,
             on_retention_ram_evict=self._evict_retention_ram_ids,
             on_retention_goals_changed=self._resync_retention_goals,
+            current_client=lambda: self.client,
+            current_queue=lambda: self.inference_queue,
         )
-        self.output = OutputCoordinator(
-            store=self.store,
-            world_state=self.world_state,
-            privacy=self.privacy,
-        )
-        for s in output_sinks:
-            self.output.register_sink(s)
-        for ss in stream_sinks:
-            self.output.register_stream_sink(ss)
+        # Public component attributes (pinned by tests/test_c0_facade_contract.py).
+        self.config: AppConfig = components.config
+        self.client: LlamaServerClient = components.client
+        self.inference_queue: InferenceQueue = components.inference_queue
+        self.store: SqliteCognitiveStore = components.store
+        self.bus: EventBus = components.bus
+        self.world_state: WorldStateManager = components.world_state
+        self.agenda: AttentionAgendaManager = components.agenda
+        self.identity: IdentityResolver = components.identity
+        self.policy: SecurityPolicyEngine = components.policy
+        self.goals: GoalManager = components.goals
+        self.actions: ActionLedger = components.actions
+        self.privacy: PrivacyManager = components.privacy
+        self.output: OutputCoordinator = components.output
+        self.personal_mcp: PersonalMcpServer = components.personal_mcp
+        self.home_mcp: VirtualHomeMcpServer = components.home_mcp
+        self.mcp: MCPRegistry = components.mcp
+        self.micro_gate: MicroGate = components.micro_gate
+        self.full_parser: FullParser = components.full_parser
+        self.executive: ExecutiveFunction = components.executive
+        self.embedder: EmbeddingProvider = components.embedder
+        self.memory_merger: MemoryMerger = components.memory_merger
+        self.research_toolset: WorkerToolset = components.research_toolset
+        self.web_research_toolset: WorkerToolset = components.research_toolset
+        self.coding_toolset: WorkerToolset = components.coding_toolset
+        self.dev_tools_toolset: WorkerToolset = components.coding_toolset
+        self.research_worker: ResearchWorker | None = components.research_worker
+        self.coding_worker: CodingWorker | None = components.coding_worker
+        self.workers: WorkerRunner = components.workers
+        self.consolidator: ConsolidationDaemon = components.consolidator
 
-        self.personal_mcp = PersonalMcpServer(
-            self.bus,
-            store=self.store,
-            can_deliver=lambda: self.output.has_output_sinks or self.output.has_text_sinks,
-        )
-        self.home_mcp = VirtualHomeMcpServer()
-        self.mcp = MCPRegistry(
-            store=self.store,
-            policy=self.policy,
-            goals=self.goals,
-            actions=self.actions,
-            world_state=self.world_state,
-            personal_server=self.personal_mcp,
-            home_server=self.home_mcp,
-        )
+        self._owns_client = components.owns_client
+        self._owns_embedder = components.owns_embedder
+        self._use_monotonic_latch = use_monotonic_latch
+        self._untrusted_retention_days: int = components.untrusted_retention_days
+        self._enable_background_consolidation = components.enable_background_consolidation
 
-        self.micro_gate = MicroGate(
-            client=self.client,
-            role_config=profile.roles["perception_micro"],
-            salience_config=self.config.salience,
-        )
-        self.full_parser = FullParser(
-            client=self.client,
-            role_config=profile.roles["perception_full"],
-        )
-        self.executive = ExecutiveFunction(
-            client=self.client,
-            role_config=profile.roles["executive"],
-            mcp_registry=self.mcp,
-            server_config=profile.server,
-        )
-
-        # Phase 2: CPU Embeddings, Adaptive MemoryMerger, Isolated Slot 2 Workers & ConsolidationDaemon
-        if embedder is not None:
-            self.embedder: EmbeddingProvider = embedder
-            self._owns_embedder = False
-        elif is_mock_transport:
-            self.embedder = HashMockEmbedder(dimensions=self.config.embeddings.dimensions)
-            self._owns_embedder = True
-        else:
-            self.embedder = create_embedding_provider(self.config.embeddings)
-            self._owns_embedder = True
-
-        self.memory_merger: MemoryMerger = (
-            memory_merger
-            if memory_merger is not None
-            else MemoryMerger(store=self.store, embedder=self.embedder)
-        )
-
-        if (
-            research_toolset is not None
-            and web_research_toolset is not None
-            and research_toolset is not web_research_toolset
-        ):
-            raise ValueError("Pass only one of research_toolset or web_research_toolset.")
-        resolved_research_toolset: WorkerToolset = (
-            research_toolset
-            if research_toolset is not None
-            else (
-                web_research_toolset
-                if web_research_toolset is not None
-                else ReadabilityFetchToolset(sandbox_config=self.config.worker_sandbox)
-            )
-        )
-        if (
-            coding_toolset is not None
-            and dev_tools_toolset is not None
-            and coding_toolset is not dev_tools_toolset
-        ):
-            raise ValueError("Pass only one of coding_toolset or dev_tools_toolset.")
-        resolved_coding_toolset: WorkerToolset = (
-            coding_toolset
-            if coding_toolset is not None
-            else (
-                dev_tools_toolset
-                if dev_tools_toolset is not None
-                else DevReadonlyToolset(sandbox_config=self.config.worker_sandbox)
-            )
-        )
-        self.research_toolset: WorkerToolset = resolved_research_toolset
-        self.web_research_toolset: WorkerToolset = resolved_research_toolset
-        self.coding_toolset: WorkerToolset = resolved_coding_toolset
-        self.dev_tools_toolset: WorkerToolset = resolved_coding_toolset
-
-        research_role = self._resolve_slot2_role(profile.roles, "worker_research")
-        coding_role = self._resolve_slot2_role(profile.roles, "worker_coding")
-        consolidator_role = self._resolve_slot2_role(profile.roles, "consolidator")
-        self._untrusted_retention_days: int = resolve_untrusted_retention_days(
-            self.config.security
-        )
-
-        if workers is not None:
-            self.research_worker: ResearchWorker | None = None
-            self.coding_worker: CodingWorker | None = None
-            self.workers: WorkerRunner = workers
-        else:
-            self.research_worker = ResearchWorker(
-                client=self.client,
-                role_config=research_role,
-                toolset=self.research_toolset,
-                server_config=profile.server,
-                max_tokens_per_page=self.config.worker_sandbox.research_max_tokens_per_page,
-                max_ingestion_tokens=self.config.worker_sandbox.research_max_ingestion_tokens,
-                untrusted_retention_days=self._untrusted_retention_days,
-            )
-            self.coding_worker = CodingWorker(
-                client=self.client,
-                role_config=coding_role,
-                toolset=self.coding_toolset,
-                server_config=profile.server,
-                untrusted_retention_days=self._untrusted_retention_days,
-            )
-            self.workers = WorkerRunner(
-                bus=self.bus,
-                inference_queue=self.inference_queue,
-                research_worker=self.research_worker,
-                coding_worker=self.coding_worker,
-                is_fenced=self.privacy.any_parent_fenced,
-            )
-
-        if enable_background_consolidation is not None:
-            self._enable_background_consolidation = bool(enable_background_consolidation)
-        elif is_mock_transport:
-            self._enable_background_consolidation = False
-        else:
-            self._enable_background_consolidation = bool(self.config.consolidation.enabled)
-
-        consolidator_cfg = (
-            self.config.consolidation.model_copy(update={"enabled": True})
-            if (self._enable_background_consolidation and not self.config.consolidation.enabled)
-            else self.config.consolidation
-        )
-        self.consolidator: ConsolidationDaemon = (
-            consolidator
-            if consolidator is not None
-            else ConsolidationDaemon(
-                store=self.store,
-                privacy=self.privacy,
-                client=self.client,
-                inference_queue=self.inference_queue,
-                role_config=consolidator_role,
-                consolidation_config=consolidator_cfg,
-                security_config=self.config.security,
-                embedder=self.embedder,
-                bus=self.bus,
-                server_config=profile.server,
-            )
-        )
-
-        # Concurrency, interrupt-lane abort tracking, and serialized state arbiter (ADD-4 / P10)
-        self._closing = False
-        self._arbiter_lock = asyncio.Lock()
-        self._stream_turn_locks: dict[str, asyncio.Lock] = {}
-        self._active_turn_aborts: dict[str, set[asyncio.Event]] = {}
-        self._active_turn_owners: dict[str, dict[asyncio.Event, str | None]] = {}
-        self._active_goal_aborts: dict[UUID, set[asyncio.Event]] = {}
-        self._abort_event_goals: dict[asyncio.Event, set[UUID]] = {}
-        self._active_turn_tasks: set[asyncio.Task[Any]] = set()
+        # Stream locks, abort registries, task tracking and the closing flag (C6).
+        self._turns = TurnControl()
         self._last_event_by_stream: dict[str, list[str]] = {}
         self._goal_handoff_confidence: dict[UUID, float] = {}
         self._belief_conflicts_by_stream: dict[str, list[dict[str, Any]]] = {}
@@ -447,170 +293,13 @@ class CognitiveEngine:
         self.bus.subscribe_internal(self._on_internal_event)
         self.bus.subscribe_control(self._on_control_signal)
 
-    @staticmethod
-    def _resolve_slot2_role(
-        roles: dict[str, RoleModelConfig],
-        role_name: str,
-    ) -> RoleModelConfig:
-        """Resolve a configured Slot 2 role, or derive a safe Slot 2 fallback from `executive`."""
-        configured = roles.get(role_name)
-        if configured is not None:
-            return configured
-        exec_role = roles["executive"]
-        return exec_role.model_copy(
-            update={
-                "id_slot": 2,
-                "thinking_budget": 512 if role_name != "consolidator" else 384,
-                "thinking_budgets": {},
-                "max_tokens": 2048 if role_name == "worker_coding" else 1024,
-                "max_input_tokens": (
-                    10000
-                    if role_name == "worker_research"
-                    else (9500 if role_name == "worker_coding" else 6000)
-                ),
-            }
-        )
-
-    def _make_mock_aware_slot_checker(self) -> SlotReleaseChecker:
-        """
-        Use real `wait_slot_released` when a MockTransport implements `/slots` (e.g., P10 tests),
-        while cleanly bypassing unstubbed legacy test mocks whose handler crashes before returning
-        a response on `GET /slots`.
-        """
-
-        async def _check(id_slot: int) -> tuple[bool, float]:
-            t0 = time.perf_counter()
-            try:
-                resp = await self.client._client.get("/slots")
-            except (AssertionError, json.JSONDecodeError):
-                return True, 0.0
-            except (httpx.HTTPError, TimeoutError, ValueError, OSError):
-                return await self.client.wait_slot_released(
-                    id_slot,
-                    timeout_sec=self.inference_queue.server_release_timeout_sec,
-                    poll_interval_sec=self.inference_queue.poll_interval_sec,
-                )
-            try:
-                resp.raise_for_status()
-                raw = resp.json()
-                slots = raw if isinstance(raw, list) else [raw]
-            except (httpx.HTTPError, ValueError):
-                return await self.client.wait_slot_released(
-                    id_slot,
-                    timeout_sec=self.inference_queue.server_release_timeout_sec,
-                    poll_interval_sec=self.inference_queue.poll_interval_sec,
-                )
-            for s in slots:
-                if (
-                    isinstance(s, dict)
-                    and not isinstance(s.get("id"), bool)
-                    and s.get("id") == id_slot
-                    and not bool(s.get("is_processing", False))
-                    and int(s.get("state", 0) or 0) == 0
-                ):
-                    return True, (time.perf_counter() - t0) * 1000.0
-            return await self.client.wait_slot_released(
-                id_slot,
-                timeout_sec=self.inference_queue.server_release_timeout_sec,
-                poll_interval_sec=self.inference_queue.poll_interval_sec,
-            )
-
-        return _check
-
-    def _stream_lock(self, stream_id: str) -> asyncio.Lock:
-        lock = self._stream_turn_locks.get(stream_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._stream_turn_locks[stream_id] = lock
-        return lock
-
-    def _register_turn_abort(
-        self, stream_id: str, ev: asyncio.Event, *, owner_person_id: str | None = None
-    ) -> None:
-        self._active_turn_aborts.setdefault(stream_id, set()).add(ev)
-        self._active_turn_owners.setdefault(stream_id, {})[ev] = owner_person_id
-
-    def _unregister_turn_abort(self, stream_id: str, ev: asyncio.Event) -> None:
-        evs = self._active_turn_aborts.get(stream_id)
-        if evs is not None:
-            evs.discard(ev)
-            if not evs:
-                self._active_turn_aborts.pop(stream_id, None)
-        owners = self._active_turn_owners.get(stream_id)
-        if owners is not None:
-            owners.pop(ev, None)
-            if not owners:
-                self._active_turn_owners.pop(stream_id, None)
-        bound_gids = self._abort_event_goals.pop(ev, None)
-        if bound_gids:
-            for gid in bound_gids:
-                goal_evs = self._active_goal_aborts.get(gid)
-                if goal_evs is not None:
-                    goal_evs.discard(ev)
-                    if not goal_evs:
-                        self._active_goal_aborts.pop(gid, None)
-
     def _untrusted_worker_floor(self, now: datetime) -> InformationLabel:
         """Build dynamic untrusted research floor bound to configured untrusted retention days."""
         return untrusted_worker_floor(now, self._untrusted_retention_days)
 
-    def _register_goal_abort(self, goal_id: UUID, ev: asyncio.Event) -> None:
-        self._active_goal_aborts.setdefault(goal_id, set()).add(ev)
-        self._abort_event_goals.setdefault(ev, set()).add(goal_id)
-
-    def _unregister_goal_abort(self, goal_id: UUID, ev: asyncio.Event) -> None:
-        evs = self._active_goal_aborts.get(goal_id)
-        if evs is not None:
-            evs.discard(ev)
-            if not evs:
-                self._active_goal_aborts.pop(goal_id, None)
-        gids = self._abort_event_goals.get(ev)
-        if gids is not None:
-            gids.discard(goal_id)
-            if not gids:
-                self._abort_event_goals.pop(ev, None)
-
-    def _abort_goal_turns(self, goal_id: UUID) -> int:
-        """Signal abort on all in-flight turns/re-entries bound to `goal_id` (M3)."""
-        evs = list(self._active_goal_aborts.get(goal_id, ()))
-        count = 0
-        for ev in evs:
-            if not ev.is_set():
-                ev.set()
-                count += 1
-        return count
-
-    def _abort_stream_turns(
-        self,
-        stream_id: str,
-        *,
-        only_owner_person_id: str | None = None,
-    ) -> int:
-        """Signal abort on active turn events in `stream_id` (optionally scoped by speaker)."""
-        evs = list(self._active_turn_aborts.get(stream_id, ()))
-        owners = self._active_turn_owners.get(stream_id, {})
-        count = 0
-        for ev in evs:
-            if only_owner_person_id is not None and owners.get(ev) != only_owner_person_id:
-                continue
-            if not ev.is_set():
-                ev.set()
-                count += 1
-        return count
-
-    def _track_task(self, task: asyncio.Task[Any]) -> None:
-        self._active_turn_tasks.add(task)
-        task.add_done_callback(self._active_turn_tasks.discard)
-
     async def wait_idle(self) -> None:
         """Await completion of all pending turn tasks and active Slot 2 worker jobs."""
-        while True:
-            if self._active_turn_tasks:
-                tasks = list(self._active_turn_tasks)
-                await asyncio.gather(*tasks, return_exceptions=True)
-            await self.workers.wait_idle()
-            if not self._active_turn_tasks and not self.workers.active_job_ids():
-                break
+        await self._turns.wait_idle(self.workers)
 
     async def _update_goal_status(
         self,
@@ -648,7 +337,7 @@ class CognitiveEngine:
         from `awaiting_worker` back to `active` (version bump, no active job). Skipped while
         closing: the next start releases every reloaded `awaiting_worker` goal instead.
         """
-        if self._closing:
+        if self._turns.closing:
             return
         released = await self.goals.release_stranded_worker_goal(
             goal_id, expected_version=expected_version, now=now
@@ -686,9 +375,9 @@ class CognitiveEngine:
         for gid in list(self._goal_handoff_confidence):
             if str(gid) in all_ids:
                 self._goal_handoff_confidence.pop(gid, None)
-        for gid in list(self._active_goal_aborts):
+        for gid in self._turns.goal_ids_with_turns():
             if str(gid) in all_ids:
-                self._abort_goal_turns(gid)
+                self._turns.abort_goal_turns(gid)
         self._evict_belief_conflicts(all_ids)
         for sid, evs in self._last_event_by_stream.items():
             self._last_event_by_stream[sid] = [e for e in evs if e not in all_ids]
@@ -723,9 +412,9 @@ class CognitiveEngine:
         for gid in list(self._goal_handoff_confidence):
             if str(gid) in wiped_ids:
                 self._goal_handoff_confidence.pop(gid, None)
-        for gid in list(self._active_goal_aborts):
+        for gid in self._turns.goal_ids_with_turns():
             if str(gid) in wiped_ids:
-                self._abort_goal_turns(gid)
+                self._turns.abort_goal_turns(gid)
         self._evict_belief_conflicts(wiped_ids)
         for sid, evs in self._last_event_by_stream.items():
             self._last_event_by_stream[sid] = [e for e in evs if e not in wiped_ids]
@@ -737,14 +426,14 @@ class CognitiveEngine:
         any in-flight turn bound to one, since its prompt may hold the old summary.
         """
         for gid in await self.goals.resync_goals_from_store(goal_ids):
-            self._abort_goal_turns(gid)
+            self._turns.abort_goal_turns(gid)
             goal = self.goals.get_goal(gid)
             if goal is None or goal.status != "awaiting_worker":
                 self._goal_handoff_confidence.pop(gid, None)
 
     async def start(self) -> None:
         """Open SQLite, seed RBAC, sweep expired records, restore state, and recover stuck actions/reminders."""
-        self._closing = False
+        self._turns.closing = False
         await self.store.open()
         await self.identity.bootstrap_from_config(self.config.security)
         await self.privacy.sweep_expired_retention()
@@ -760,21 +449,12 @@ class CognitiveEngine:
             self.consolidator.start()
 
     async def close(self) -> None:
-        self._closing = True
+        self._turns.closing = True
         try:
-            for sid in list(self._active_turn_aborts):
-                self._abort_stream_turns(sid)
-            for gid in list(self._active_goal_aborts):
-                self._abort_goal_turns(gid)
+            self._turns.abort_all_turns()
             await self.consolidator.stop()
             await self.workers.close()
-            tasks = list(self._active_turn_tasks)
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            self._active_turn_tasks.clear()
+            await self._turns.cancel_tasks()
 
             await self.personal_mcp.aclose()
             if self.store._conn is not None:
@@ -835,7 +515,7 @@ class CognitiveEngine:
             capture_policy=capture_policy,
         )
         if existed and new_sit.audience_revision != old_rev:
-            self._abort_stream_turns(stream_id)
+            self._turns.abort_stream_turns(stream_id)
             self.inference_queue.evict_resident_cache()
             try:
                 loop = asyncio.get_running_loop()
@@ -845,7 +525,7 @@ class CognitiveEngine:
                 task = loop.create_task(
                     self.output.invalidate_stream(stream_id, reason="stream_config_changed")
                 )
-                self._track_task(task)
+                self._turns.track_task(task)
         return new_sit
 
     async def update_stream_config(
@@ -866,7 +546,7 @@ class CognitiveEngine:
             capture_policy=capture_policy,
         )
         if existed and new_sit.audience_revision != old_rev:
-            self._abort_stream_turns(stream_id)
+            self._turns.abort_stream_turns(stream_id)
             await self.output.invalidate_stream(stream_id, reason="stream_config_changed")
             self.inference_queue.evict_resident_cache()
         if self.store._conn is not None:
@@ -1002,7 +682,7 @@ class CognitiveEngine:
                 return None
 
             task: asyncio.Task[OutgoingAction | None] = asyncio.create_task(_quarantined())
-            self._track_task(task)
+            self._turns.track_task(task)
             return task
 
         speech_stop_auth = can_issue_stream_control(
@@ -1031,7 +711,7 @@ class CognitiveEngine:
             percept.stream_id, now=percept.timestamp
         )
         last_mono, now_mono = self._compute_latch_mono_args(percept.stream_id, percept.timestamp)
-        has_inflight = bool(self._active_turn_aborts.get(percept.stream_id))
+        has_inflight = self._turns.has_inflight_turns(percept.stream_id)
         pre = evaluate_pre_gate(
             percept=percept,
             speaker_person_id=ident.person_id,
@@ -1076,7 +756,7 @@ class CognitiveEngine:
                 return res
 
             ctrl_task: asyncio.Task[OutgoingAction | None] = asyncio.create_task(_done_control())
-            self._track_task(ctrl_task)
+            self._turns.track_task(ctrl_task)
             return ctrl_task
 
         if (
@@ -1086,14 +766,14 @@ class CognitiveEngine:
             and ident.identity_confidence >= 0.80
             and has_inflight
         ):
-            self._abort_stream_turns(percept.stream_id)
+            self._turns.abort_stream_turns(percept.stream_id)
 
         async def _queued_turn() -> OutgoingAction | None:
-            async with self._stream_lock(percept.stream_id):
+            async with self._turns.stream_lock(percept.stream_id):
                 return await self.handle_percept(percept)
 
         turn_task: asyncio.Task[OutgoingAction | None] = asyncio.create_task(_queued_turn())
-        self._track_task(turn_task)
+        self._turns.track_task(turn_task)
         return turn_task
 
     async def handle_percept(self, percept: Percept) -> OutgoingAction | None:
@@ -1260,7 +940,7 @@ class CognitiveEngine:
             percept.stream_id, now=percept.timestamp
         )
         last_mono, now_mono = self._compute_latch_mono_args(percept.stream_id, percept.timestamp)
-        has_inflight = bool(self._active_turn_aborts.get(percept.stream_id))
+        has_inflight = self._turns.has_inflight_turns(percept.stream_id)
 
         pre = evaluate_pre_gate(
             percept=percept,
@@ -1347,7 +1027,7 @@ class CognitiveEngine:
 
         # Fast Stage 0: SpeechStop (halts playback & in-flight decode; preserves goals & due reminders!)
         if pre.route == "speech_stop":
-            self._abort_stream_turns(percept.stream_id)
+            self._turns.abort_stream_turns(percept.stream_id)
             await self.bus.publish_control(
                 SpeechStopSignal(
                     stream_id=percept.stream_id,
@@ -1359,12 +1039,12 @@ class CognitiveEngine:
 
         # Fast Stage 0: Goal Cancel (also aborts in-flight Executive decode on the same stream — P10!)
         if pre.route == "cancel_goal" and pre.target_goal_ids:
-            async with self._arbiter_lock:
+            async with self._turns.arbiter_lock:
                 is_owner_cancel = (
                     ident.permission_tier == PermissionTier.OWNER
                     and ident.identity_confidence >= 0.90
                 )
-                self._abort_stream_turns(
+                self._turns.abort_stream_turns(
                     percept.stream_id,
                     only_owner_person_id=None if is_owner_cancel else ident.person_id,
                 )
@@ -1388,12 +1068,12 @@ class CognitiveEngine:
             and cancel_kind is not None
             and ident.identity_confidence >= 0.80
         ):
-            async with self._arbiter_lock:
+            async with self._turns.arbiter_lock:
                 is_owner_cancel = (
                     ident.permission_tier == PermissionTier.OWNER
                     and ident.identity_confidence >= 0.90
                 )
-                aborted_cnt = self._abort_stream_turns(
+                aborted_cnt = self._turns.abort_stream_turns(
                     percept.stream_id,
                     only_owner_person_id=(
                         None
@@ -1402,7 +1082,7 @@ class CognitiveEngine:
                     ),
                 )
                 if aborted_cnt == 0 and is_owner_cancel:
-                    aborted_cnt = self._abort_stream_turns(percept.stream_id)
+                    aborted_cnt = self._turns.abort_stream_turns(percept.stream_id)
                 cancelled = await self.goals.cancel_goals_for_speaker(
                     percept.stream_id,
                     ident.person_id,
@@ -1412,7 +1092,7 @@ class CognitiveEngine:
                     now=percept.timestamp,
                 )
                 for cg in cancelled:
-                    self._abort_goal_turns(cg.goal_id)
+                    self._turns.abort_goal_turns(cg.goal_id)
                     await self.workers.cancel_goal_jobs(cg.goal_id)
                     self._goal_handoff_confidence.pop(cg.goal_id, None)
                 if aborted_cnt > 0 or cancelled:
@@ -1490,7 +1170,7 @@ class CognitiveEngine:
                         allowed_scopes=allowed_scopes,
                         now=percept.timestamp,
                     )
-            async with self._arbiter_lock:
+            async with self._turns.arbiter_lock:
                 return await self._handle_confirmation_shortcut(
                     percept=percept,
                     sit=sit,
@@ -1505,7 +1185,7 @@ class CognitiveEngine:
 
         # Register per-turn abort event for Stage 1/2/Executive cancellation (P10)
         turn_abort = asyncio.Event()
-        self._register_turn_abort(percept.stream_id, turn_abort, owner_person_id=ident.person_id)
+        self._turns.register_turn_abort(percept.stream_id, turn_abort, owner_person_id=ident.person_id)
         try:
             return await self._handle_perception_and_executive(
                 percept=percept,
@@ -1531,7 +1211,7 @@ class CognitiveEngine:
                 turn_abort=turn_abort,
             )
         finally:
-            self._unregister_turn_abort(percept.stream_id, turn_abort)
+            self._turns.unregister_turn_abort(percept.stream_id, turn_abort)
 
     async def _handle_perception_and_executive(
         self,
@@ -2245,7 +1925,7 @@ class CognitiveEngine:
             return None
 
         def _bind_goal_abort(goal_obj: GoalRecord) -> None:
-            self._register_goal_abort(goal_obj.goal_id, turn_abort)
+            self._turns.register_goal_abort(goal_obj.goal_id, turn_abort)
             live = self.goals.get_goal(goal_obj.goal_id)
             if (
                 live is None
@@ -3103,7 +2783,7 @@ class CognitiveEngine:
             )
             cur_output_sit = self.world_state.get_situation(stream_target)
             if (
-                self._closing
+                self._turns.closing
                 or turn_abort.is_set()
                 or cur_output_sit.audience_revision != output_sit.audience_revision
                 or self.privacy.any_parent_fenced(handoff_sources)
@@ -3164,7 +2844,7 @@ class CognitiveEngine:
             post_ack_sit = self.world_state.get_situation(stream_target)
             post_goal = await self.goals.refresh_goal_from_store(active_goal.goal_id)
             if (
-                self._closing
+                self._turns.closing
                 or turn_abort.is_set()
                 or post_ack_sit.audience_revision != output_sit.audience_revision
                 or self.privacy.any_parent_fenced(handoff_sources)
@@ -3857,7 +3537,7 @@ class CognitiveEngine:
                     abort_ev.set()
 
                 abort_bridge_task = asyncio.create_task(_bridge_turn_abort())
-        self._register_turn_abort(stream_target, abort_ev, owner_person_id=owner_person_id)
+        self._turns.register_turn_abort(stream_target, abort_ev, owner_person_id=owner_person_id)
 
         on_delta: Callable[[str], Awaitable[None]] | None = None
         if self.output.has_stream_sinks:
@@ -3972,7 +3652,7 @@ class CognitiveEngine:
                     abort_bridge_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await abort_bridge_task
-            self._unregister_turn_abort(stream_target, abort_ev)
+            self._turns.unregister_turn_abort(stream_target, abort_ev)
             await self.output.end_stream(
                 stream_target,
                 aborted=(was_aborted or abort_ev.is_set()),
@@ -4312,15 +3992,15 @@ class CognitiveEngine:
 
     async def _on_control_signal(self, signal: SpeechStopSignal | CancelGoalSignal) -> None:
         if isinstance(signal, SpeechStopSignal):
-            self._abort_stream_turns(signal.stream_id)
+            self._turns.abort_stream_turns(signal.stream_id)
             self.output.handle_speech_stop(signal.stream_id)
         elif isinstance(signal, CancelGoalSignal):
             for gid in signal.target_goal_ids:
-                self._abort_goal_turns(gid)
-            async with self._arbiter_lock:
+                self._turns.abort_goal_turns(gid)
+            async with self._turns.arbiter_lock:
                 await self.goals.cancel_goals(signal.target_goal_ids, actions=self.actions)
                 for gid in signal.target_goal_ids:
-                    self._abort_goal_turns(gid)
+                    self._turns.abort_goal_turns(gid)
                     await self.workers.cancel_goal_jobs(gid)
                     self._goal_handoff_confidence.pop(gid, None)
 
@@ -4529,7 +4209,7 @@ class CognitiveEngine:
         Fail-closed Slot 1 Executive re-entry for `InternalEvent(cause="worker_completed")`
         (ARCHITECTURE.md v2.3 §3.2, §6.1-6.4, §9; Phase 2 Contracts C4.3, C7.1, C9.5).
         """
-        if self._closing:
+        if self._turns.closing:
             return
         payload = event.payload or {}
         raw_job_id_str = str(payload.get("job_id") or "").strip()
@@ -4554,8 +4234,8 @@ class CognitiveEngine:
 
         now = event.created_at
 
-        async with self._stream_lock(stream_id):
-            if self._closing:
+        async with self._turns.stream_lock(stream_id):
+            if self._turns.closing:
                 return
 
             # H1 + L1-P2: Authoritative one-shot claim against code-owned WorkerRunner
@@ -4918,12 +4598,12 @@ class CognitiveEngine:
                 utterance = f"[Async {worker_name} worker completed for goal: {goal.summary}]"
 
                 turn_abort = asyncio.Event()
-                self._register_turn_abort(stream_id, turn_abort, owner_person_id=owner_person_id)
-                self._register_goal_abort(goal_id, turn_abort)
+                self._turns.register_turn_abort(stream_id, turn_abort, owner_person_id=owner_person_id)
+                self._turns.register_goal_abort(goal_id, turn_abort)
 
                 async def _goal_still_active_for_reentry() -> GoalRecord | None:
                     if (
-                        self._closing
+                        self._turns.closing
                         or turn_abort.is_set()
                         or self.privacy.any_parent_fenced(fence_check_ids)
                         or self.world_state.get_situation(stream_id).audience_revision
@@ -5212,7 +4892,7 @@ class CognitiveEngine:
                                 return
 
                         if (
-                            self._closing
+                            self._turns.closing
                             or turn_abort.is_set()
                             or self.privacy.any_parent_fenced(worker_receipt_source_ids)
                             or self.world_state.get_situation(stream_id).audience_revision
@@ -5280,7 +4960,7 @@ class CognitiveEngine:
                             return
 
                     if (
-                        self._closing
+                        self._turns.closing
                         or turn_abort.is_set()
                         or self.privacy.any_parent_fenced(fence_check_ids)
                         or self.world_state.get_situation(stream_id).audience_revision
@@ -5314,8 +4994,8 @@ class CognitiveEngine:
                             abort_event=turn_abort,
                         )
                 finally:
-                    self._unregister_goal_abort(goal_id, turn_abort)
-                    self._unregister_turn_abort(stream_id, turn_abort)
+                    self._turns.unregister_goal_abort(goal_id, turn_abort)
+                    self._turns.unregister_turn_abort(stream_id, turn_abort)
             finally:
                 await self.goals.remove_active_worker_job(goal_id, job_uuid)
                 # R-WK1: every exit above that drops this job's result (audience or expiry
@@ -5492,12 +5172,12 @@ class CognitiveEngine:
             pre_cancel_sources[gid] = g_sources
 
         for gid in goal_ids:
-            self._abort_goal_turns(gid)
+            self._turns.abort_goal_turns(gid)
         cancelled = await self.goals.cancel_goals(
             goal_ids, actions=self.actions, now=percept.timestamp
         )
         for gid in goal_ids:
-            self._abort_goal_turns(gid)
+            self._turns.abort_goal_turns(gid)
             await self.workers.cancel_goal_jobs(gid)
             self._goal_handoff_confidence.pop(gid, None)
 
@@ -5700,10 +5380,10 @@ class CognitiveEngine:
                     allowed_cancel_ids.append(gid)
             if allowed_cancel_ids:
                 for gid in allowed_cancel_ids:
-                    self._abort_goal_turns(gid)
+                    self._turns.abort_goal_turns(gid)
                 await self.goals.cancel_goals(tuple(allowed_cancel_ids), actions=self.actions)
                 for gid in allowed_cancel_ids:
-                    self._abort_goal_turns(gid)
+                    self._turns.abort_goal_turns(gid)
                     await self.workers.cancel_goal_jobs(gid)
                     self._goal_handoff_confidence.pop(gid, None)
 

@@ -113,6 +113,11 @@ flowchart TB
 ```
 
 ### 1.2 Startup Recovery & Graceful Shutdown (`main.py`, `engine.py`)
+
+Since refactor C6:
+- `runtime/wiring.py` constructs every service once, in a fixed order, as `EngineComponents`. It starts nothing and holds no engine reference.
+- `runtime/turn_control.py` owns the stream and arbiter locks, the turn and goal abort registries, task tracking, the closing flag and idle/shutdown coordination: one `TurnControl` per engine.
+
 - **Startup (`CognitiveEngine.start()`):**
   1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 5`.
   2. Bootstraps static personas (`config/security.yaml`) into `persons` / `person_identities`.
@@ -120,8 +125,8 @@ flowchart TB
   4. Runs `MCPRegistry.reconcile_startup_unknowns()` to transition crashed `EXECUTING` actions to `OUTCOME_UNKNOWN` and execute read-only `reconciliation_hint` probes where permitted.
   5. Starts `ConsolidationDaemon` background idle poller (disabled automatically under `httpx.MockTransport` offline tests unless explicitly opted in).
 - **Graceful Shutdown (`CognitiveEngine.close()`):**
-  1. Sets `_closing = True`, fires all per-stream and per-goal `abort_event`s to halt in-flight SSE decodes.
-  2. Cooperatively stops `ConsolidationDaemon` (`Slot 2`), closes `WorkerRunner` (aborting active worker jobs and awaiting server-confirmed slot release), cancels reminder timer tasks, awaits `_active_turn_tasks`, closes `EmbeddingProvider` and `LlamaServerClient`, and closes SQLite read/write connections cleanly.
+  1. Sets `TurnControl.closing`, fires all per-stream and per-goal `abort_event`s to halt in-flight SSE decodes.
+  2. Cooperatively stops `ConsolidationDaemon` (`Slot 2`), closes `WorkerRunner` (aborting active worker jobs and awaiting server-confirmed slot release), cancels and awaits tracked turn tasks (`TurnControl.cancel_tasks`), cancels reminder timer tasks, closes `EmbeddingProvider` and `LlamaServerClient`, and closes SQLite read/write connections cleanly.
 
 ---
 

@@ -257,6 +257,23 @@ Move genuine pure label helpers and deterministic decisions into appropriate sec
 
 **Exit:** identical public construction/property contracts, no lost tasks or orphan registrations at cancellation/shutdown, no duplicate startup, no changed lifecycle/lock ordering or scheduler admission. Test exception cleanup and concurrent streams/goals.
 
+**C6 close-out.** Every exit criterion is met; the change is mechanical and `engine.py` shrinks from 5,869 to 5,549 lines.
+
+- **`runtime/wiring.py`.** `build_engine_components(...)` returns a frozen `EngineComponents`. It builds the services in the original order, with the same defaults, injected fakes, toolset-alias checks and mock-transport handling. It starts nothing, subscribes nothing and holds no engine reference. The engine passes its eviction and goal-resync hooks, plus `current_client` / `current_queue` callables, as plain arguments. The mock-aware slot checker still reads `engine.client` at each use, because tests swap it after construction. The engine copies each component onto the same public attribute as before (the facade contract is unchanged), keeps the toolset aliases and subscribes to the bus once, in `__init__`.
+- **`runtime/turn_control.py`.** `TurnControl` now owns the stream locks, the arbiter lock, the turn and goal abort registries, task tracking, the `closing` flag, `wait_idle` and shutdown cancellation. Each engine holds exactly one, as `_turns`. Call sites use it directly; the engine's thin private helpers are removed, since no test reached into them. `wait_idle` stays public on the engine as a delegate. `close()` keeps its order: set closing, abort stream turns then goal turns, stop consolidation, close workers, cancel and await turn tasks.
+- **Verbatim.** An AST comparison against the pre-C6 engine shows every moved method unchanged apart from the renames. The constructor body differs from `build_engine_components` only in declarations and in the alias and latch assignments that stay on the engine.
+- **Tests.** `tests/test_c6_wiring_turn_control.py` covers:
+  - turn and goal abort bindings cleaning each other up;
+  - scoped and global aborts, stream-lock identity, and `wait_idle` waiting for tasks spawned while it waits;
+  - registries empty after a turn raises, with two streams in flight at once;
+  - `close()` cancelling an in-flight turn and leaving no registration;
+  - one `TurnControl` per engine;
+  - wiring starting nothing, reusing injected dependencies and rejecting conflicting toolset aliases;
+  - `start()` starting background consolidation once;
+  - neither module importing the engine.
+
+  A mutation run catches each of six seeded faults: stale goal bindings, no task cancellation at close, no unregister in `finally`, wiring starting the consolidator, a single-pass `wait_idle`, and `abort_all_turns` skipping goal-only turns.
+
 ### C7 — Introduce explicit phases inside the engine [mechanical]
 
 - Introduce §5.1 types and split the 1,587-line foreground function into perception, first executive pass, optional second pass, restricted commitment resolution and dispatch/receipt processing.
