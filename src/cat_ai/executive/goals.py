@@ -75,6 +75,47 @@ def _strictest_goal_visibility_scope(
     return clean[0]
 
 
+def unclassified_goal_label(
+    goal: GoalRecord,
+    *,
+    source_ids: Sequence[str] = (),
+    no_store: bool = False,
+) -> InformationLabel:
+    """
+    Conservative label floor for a goal with no recorded label (C3).
+
+    Since schema v4 every goal the runtime creates carries its label in SQLite, so an
+    unlabelled goal is a legacy v3 row whose provenance, taint and expiry are unknown. Code
+    that combines a goal's label must use this floor rather than skipping the goal or
+    assuming it clean: it keeps the goal's visibility constraints and counts it as tainted,
+    inferred content. It is never stored as the goal's label, so the goal stays unclassified
+    and its summary stays withheld from prompts (see `assign_handles`).
+    """
+    constraints = goal.visibility_constraints or (
+        (goal.visibility_scope,) if goal.visibility_scope else (FAIL_CLOSED_SCOPE,)
+    )
+    if no_store:
+        capture = CapturePolicy.NO_STORE
+    elif any(c.startswith("private:") for c in constraints):
+        capture = CapturePolicy.PRIVATE_ONLY
+    else:
+        capture = CapturePolicy.NORMAL
+    return InformationLabel(
+        visibility_constraints=tuple(constraints),
+        capture_policy=capture,
+        provenance="inferred",
+        context_tainted=True,
+        retention_class="derived",
+        content_expires_at=None,
+        source_ids=tuple(source_ids),
+    )
+
+
+def goal_label_or_floor(goal: GoalRecord) -> InformationLabel:
+    """The goal's recorded label, or the fail-closed `unclassified_goal_label` floor."""
+    return goal.label if goal.label is not None else unclassified_goal_label(goal)
+
+
 # R-IF1: kinds of the labelled ContextFragments that carry rendered goal / confirmation text.
 GOAL_FRAGMENT_KIND = "active_goal"
 CONFIRMATION_FRAGMENT_KIND = "pending_confirmation"
@@ -535,23 +576,14 @@ class GoalManager:
                     update={"capture_policy": CapturePolicy.NO_STORE}
                 )
         else:
-            existing_label = InformationLabel(
-                visibility_constraints=existing_constraints,
-                capture_policy=(
-                    CapturePolicy.NO_STORE
-                    if was_ephemeral
-                    else (
-                        CapturePolicy.PRIVATE_ONLY
-                        if any(c.startswith("private:") for c in existing_constraints)
-                        else CapturePolicy.NORMAL
-                    )
-                ),
-                provenance="user_stated",
-                context_tainted=False,
-                retention_class="derived",
-                content_expires_at=None,
-                source_ids=src_ids,
+            # C3: an unlabelled goal is unclassifiable (legacy v3 row). Narrow from the
+            # fail-closed floor, never from an assumed-clean label.
+            existing_label = unclassified_goal_label(
+                existing, source_ids=src_ids, no_store=was_ephemeral
             )
+        # An unclassifiable goal stays unclassified: narrowing still tightens its visibility
+        # (and may make it ephemeral), but no label is attached or stored for it.
+        keeps_unclassified = existing.label is None
 
         combined = combine_labels([existing_label, new_label], retention_class="derived")
         becomes_ephemeral = (
@@ -582,7 +614,7 @@ class GoalManager:
             update={
                 "visibility_scope": strictest_vis,
                 "visibility_constraints": combined.visibility_constraints,
-                "label": combined,
+                "label": None if keeps_unclassified else combined,
                 "preapproved_actions": () if becomes_ephemeral else existing.preapproved_actions,
                 "updated_at": ts,
             }
@@ -648,6 +680,7 @@ class GoalManager:
                                     UPDATE goals
                                     SET summary = '',
                                         preapproved_actions_json = '[]',
+                                        label_json = NULL,
                                         visibility_scope = ?,
                                         visibility_constraints_json = ?,
                                         status = 'cancelled',
@@ -707,7 +740,8 @@ class GoalManager:
                 for cid, conf in self._confirmations.items():
                     if conf.goal_id == goal_id:
                         self._ephemeral_conf_ids.add(cid)
-                self._goal_labels[goal_id] = combined
+                if not keeps_unclassified:
+                    self._goal_labels[goal_id] = combined
                 if all_source_ids:
                     self._goal_source_events[goal_id] = list(all_source_ids)
                 self._goals[goal_id] = updated
@@ -758,7 +792,8 @@ class GoalManager:
                     self._goal_labels.pop(goal_id, None)
                     self._goal_active_worker_job_ids.pop(goal_id, None)
                 return None
-            self._goal_labels[goal_id] = combined
+            if not keeps_unclassified:
+                self._goal_labels[goal_id] = combined
             if all_source_ids:
                 self._goal_source_events[goal_id] = list(all_source_ids)
             db_goal = self._restore_ram_goal_metadata(db_goal)
@@ -1214,8 +1249,8 @@ class GoalManager:
 
         A goal without a label is unclassifiable: it yields no fragment and its confirmations
         are excluded, rather than rendered under a guessed label (`assign_handles` lists it
-        with its summary withheld). Labels are held in RAM, so goals reloaded after a restart
-        stay unlabelled until C3 makes goal labels durable.
+        with its summary withheld). Since schema v4 labels are stored with the goal, so only
+        legacy v3 goals are unlabelled after a restart.
         """
         allowed_set = set(allowed_scopes)
         frags: list[ContextFragment] = []

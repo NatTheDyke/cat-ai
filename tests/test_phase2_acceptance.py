@@ -3961,7 +3961,7 @@ async def test_p2_8_schema_migrations_v1_and_v2_to_v3(tmp_path: Path) -> None:
     for reopen_pass in range(2):
         async with SqliteCognitiveStore(v1_path) as store:
             async with store.read_conn.execute("PRAGMA user_version") as cur:
-                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 3
+                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 4
 
             b_untr = await store.get_belief_assertion("b_v1_untr")
             assert b_untr is not None and b_untr.context_tainted is True
@@ -4068,7 +4068,7 @@ async def test_p2_8_schema_migrations_v1_and_v2_to_v3(tmp_path: Path) -> None:
     for reopen_pass in range(2):
         async with SqliteCognitiveStore(v2_path) as store:
             async with store.read_conn.execute("PRAGMA user_version") as cur:
-                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 3
+                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 4
 
             # Existing anchor, goal, grant, belief, and episode preserved + v3 backfills applied!
             assert (await store.get_source_anchor("anc_v2_1")) is not None
@@ -7356,7 +7356,7 @@ async def test_audit_p2_l2_l3_v1_taint_backfill_coding_floor_and_active_goals_bl
     for _ in range(2):
         async with SqliteCognitiveStore(v1_db) as store:
             async with store.read_conn.execute("PRAGMA user_version") as cur:
-                assert int((await cur.fetchone())[0]) == SCHEMA_VERSION == 3
+                assert int((await cur.fetchone())[0]) == SCHEMA_VERSION == 4
             async with store.read_conn.execute(
                 "SELECT event_id, context_tainted FROM short_term_events ORDER BY event_id"
             ) as cur:

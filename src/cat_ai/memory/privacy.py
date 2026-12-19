@@ -1062,7 +1062,7 @@ class PrivacyManager:
                     conn,
                     """
                     UPDATE goals
-                    SET summary = '', preapproved_actions_json = '[]',
+                    SET summary = '', preapproved_actions_json = '[]', label_json = NULL,
                         visibility_constraints_json = '["private:__none__"]',
                         status = 'cancelled', tombstoned_at = ?, updated_at = ?
                     WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL
@@ -2567,7 +2567,7 @@ class PrivacyManager:
                         conn,
                         """
                         UPDATE goals
-                        SET summary = '', preapproved_actions_json = '[]',
+                        SET summary = '', preapproved_actions_json = '[]', label_json = NULL,
                             visibility_constraints_json = '["private:__none__"]',
                             status = 'cancelled', tombstoned_at = ?, updated_at = ?
                         WHERE goal_id IN ({ph}) AND tombstoned_at IS NULL

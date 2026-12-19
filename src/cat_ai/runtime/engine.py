@@ -46,6 +46,8 @@ from cat_ai.executive.goals import (
     CONFIRMATION_FRAGMENT_KIND,
     GOAL_FRAGMENT_KIND,
     GoalManager,
+    goal_label_or_floor,
+    unclassified_goal_label,
 )
 from cat_ai.executive.planner import (
     ExecutiveCallResult,
@@ -5260,9 +5262,11 @@ class CognitiveEngine:
 
                 # H1 + H2: Combine authoritative handoff_label, worker_label, goal.label, and
                 # dynamic Decision 1 untrusted floor (with concrete content_expires_at <= 1d).
-                label_inputs: list[InformationLabel] = [submitted.handoff_label, worker_label]
-                if goal.label is not None:
-                    label_inputs.append(goal.label)
+                label_inputs: list[InformationLabel] = [
+                    submitted.handoff_label,
+                    worker_label,
+                    goal_label_or_floor(goal),
+                ]
                 if (
                     worker_name == "research"
                     or worker_result.provenance == "external_untrusted"
@@ -6276,23 +6280,10 @@ class CognitiveEngine:
             if parent_goal.label is not None:
                 label_inputs.append(parent_goal.label)
             else:
-                g_constraints = parent_goal.visibility_constraints or (
-                    (parent_goal.visibility_scope,)
-                    if parent_goal.visibility_scope
-                    else (FAIL_CLOSED_SCOPE,)
-                )
+                # C3: an unclassifiable (legacy) parent goal counts as tainted, never clean.
                 label_inputs.append(
-                    InformationLabel(
-                        visibility_constraints=g_constraints,
-                        capture_policy=(
-                            CapturePolicy.PRIVATE_ONLY
-                            if any(c.startswith("private:") for c in g_constraints)
-                            else sit.capture_policy
-                        ),
-                        provenance="user_stated",
-                        context_tainted=False,
-                        retention_class="derived",
-                        source_ids=tuple(outcome.source_event_ids),
+                    unclassified_goal_label(
+                        parent_goal, source_ids=tuple(outcome.source_event_ids)
                     )
                 )
         conf_label = combine_labels(label_inputs, retention_class="derived").model_copy(
@@ -6461,7 +6452,7 @@ class CognitiveEngine:
         effective_goal_tainted = (
             context_tainted
             or commitment_label.context_tainted
-            or (goal.label is not None and goal.label.context_tainted)
+            or goal_label_or_floor(goal).context_tainted
         )
         if (
             proposed_pre

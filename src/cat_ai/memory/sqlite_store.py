@@ -47,7 +47,7 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.state import ObservedEntityState, SituationalState, WatchItem
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 EMBEDDING_DIMENSIONS = 384
 _SQL_CHUNK_SIZE = 500
 _TERMINAL_GOAL_STATUSES = frozenset({"cancelled", "superseded", "completed"})
@@ -497,7 +497,8 @@ CREATE TABLE IF NOT EXISTS goals (
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    tombstoned_at TEXT
+    tombstoned_at TEXT,
+    label_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_goals_stream_status ON goals(stream_id, status);
 
@@ -685,6 +686,13 @@ _V23_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
         ("created_at", "TEXT"),
         ("label_json", "TEXT"),
     ),
+}
+
+# v4 (Phase 2 C3): the goal's complete InformationLabel, so enforcement metadata survives a
+# restart. Nullable with no backfill: a legacy goal has no recorded label and stays
+# unclassifiable (fail-closed: summary withheld, counted as tainted), never given a guessed one.
+_V4_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "goals": (("label_json", "TEXT"),),
 }
 
 _V3_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -877,6 +885,24 @@ class ConsolidationEpisodeWrite:
     source_anchor_ids: tuple[str, ...] = ()
 
 
+def _goal_label_to_json(label: InformationLabel | None) -> str | None:
+    """Serialize a goal's InformationLabel for `goals.label_json` (None stays NULL)."""
+    return None if label is None else label.model_dump_json()
+
+
+def _goal_label_from_json(raw: str | None) -> InformationLabel | None:
+    """
+    Parse `goals.label_json`. NULL (a legacy v3 row) or an unparseable value yields None: the
+    goal is unclassifiable and callers fail closed, rather than receiving a guessed label.
+    """
+    if not raw:
+        return None
+    try:
+        return InformationLabel.model_validate_json(raw)
+    except ValueError:  # pydantic.ValidationError subclasses ValueError
+        return None
+
+
 class SqliteCognitiveStore:
     """Async single-database store backing all Phase 1-2 cognitive state."""
 
@@ -968,13 +994,17 @@ class SqliteCognitiveStore:
         return False
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
-        """Idempotently migrate v0/v1/v2 databases to SCHEMA_VERSION = 3."""
+        """Idempotently migrate v0/v1/v2/v3 databases to SCHEMA_VERSION = 4."""
         async with conn.execute("PRAGMA user_version;") as cur:
             row = await cur.fetchone()
         current_version = int(row[0]) if row is not None else 0
 
-        # 1. Inspect existing tables and apply missing v2 and v3 ALTER TABLE ADD COLUMN statements
-        for migration_map in (_V23_COLUMN_MIGRATIONS, _V3_COLUMN_MIGRATIONS):
+        # 1. Inspect existing tables and apply missing v2, v3 and v4 ALTER TABLE ADD COLUMN statements
+        for migration_map in (
+            _V23_COLUMN_MIGRATIONS,
+            _V3_COLUMN_MIGRATIONS,
+            _V4_COLUMN_MIGRATIONS,
+        ):
             for table_name, columns in migration_map.items():
                 async with conn.execute(f"PRAGMA table_info({table_name});") as cur:
                     existing_cols = {str(r[1]) for r in await cur.fetchall()}
@@ -3559,6 +3589,7 @@ class SqliteCognitiveStore:
         preapproved_json = json.dumps(
             [p.model_dump(mode="json") for p in goal.preapproved_actions]
         )
+        label_json = _goal_label_to_json(goal.label)
         updated_iso = to_utc_iso(goal.updated_at)
         async with self.transaction() as conn:
             if self._is_fenced([str(goal.goal_id), *(str(e) for e in source_event_ids)]):
@@ -3570,8 +3601,8 @@ class SqliteCognitiveStore:
                 INSERT INTO goals (
                     goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
                     visibility_constraints_json, summary, preapproved_actions_json,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, updated_at, label_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(goal_id) DO UPDATE SET
                     goal_version = excluded.goal_version,
                     visibility_scope = excluded.visibility_scope,
@@ -3579,7 +3610,8 @@ class SqliteCognitiveStore:
                     summary = excluded.summary,
                     preapproved_actions_json = excluded.preapproved_actions_json,
                     status = excluded.status,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    label_json = COALESCE(excluded.label_json, goals.label_json)
                 WHERE goals.tombstoned_at IS NULL
                   AND excluded.goal_version >= goals.goal_version
                   AND (
@@ -3602,6 +3634,7 @@ class SqliteCognitiveStore:
                     goal.status,
                     to_utc_iso(goal.created_at),
                     updated_iso,
+                    label_json,
                 ),
             ) as cur:
                 if cur.rowcount <= 0:
@@ -3643,6 +3676,7 @@ class SqliteCognitiveStore:
         preapproved_json = json.dumps(
             [p.model_dump(mode="json") for p in goal.preapproved_actions]
         )
+        label_json = _goal_label_to_json(goal.label)
         updated_iso = to_utc_iso(goal.updated_at)
         async with self.transaction() as conn:
             if self._is_fenced([str(goal.goal_id), *(str(e) for e in source_event_ids)]):
@@ -3656,8 +3690,8 @@ class SqliteCognitiveStore:
                     INSERT OR IGNORE INTO goals (
                         goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
                         visibility_constraints_json, summary, preapproved_actions_json,
-                        status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        status, created_at, updated_at, label_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(goal.goal_id),
@@ -3671,6 +3705,7 @@ class SqliteCognitiveStore:
                         goal.status,
                         to_utc_iso(goal.created_at),
                         updated_iso,
+                        label_json,
                     ),
                 ) as cur:
                     if cur.rowcount <= 0:
@@ -3686,6 +3721,7 @@ class SqliteCognitiveStore:
                     preapproved_json,
                     goal.status,
                     updated_iso,
+                    label_json,
                     str(goal.goal_id),
                     expected_version,
                 ]
@@ -3717,7 +3753,8 @@ class SqliteCognitiveStore:
                         summary = ?,
                         preapproved_actions_json = ?,
                         status = ?,
-                        updated_at = ?
+                        updated_at = ?,
+                        label_json = COALESCE(?, label_json)
                     WHERE goal_id = ?
                       AND goal_version = ?
                       AND tombstoned_at IS NULL
@@ -3767,6 +3804,7 @@ class SqliteCognitiveStore:
             preapproved_actions=pre,
             status=row[8],
             action_ids=action_ids,
+            label=_goal_label_from_json(row[11] if len(row) > 11 else None),
             created_at=datetime.fromisoformat(row[9]),
             updated_at=datetime.fromisoformat(row[10]),
         )
@@ -3776,7 +3814,7 @@ class SqliteCognitiveStore:
             """
             SELECT goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
                    visibility_constraints_json, summary, preapproved_actions_json,
-                   status, created_at, updated_at
+                   status, created_at, updated_at, label_json
             FROM goals
             WHERE goal_id = ? AND tombstoned_at IS NULL
             """,
@@ -3795,7 +3833,7 @@ class SqliteCognitiveStore:
                 """
                 SELECT goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
                        visibility_constraints_json, summary, preapproved_actions_json,
-                       status, created_at, updated_at
+                       status, created_at, updated_at, label_json
                 FROM goals
                 WHERE stream_id = ?
                   AND status IN ('active', 'awaiting_worker', 'awaiting_confirmation')
@@ -3810,7 +3848,7 @@ class SqliteCognitiveStore:
                 """
                 SELECT goal_id, goal_version, stream_id, owner_person_id, visibility_scope,
                        visibility_constraints_json, summary, preapproved_actions_json,
-                       status, created_at, updated_at
+                       status, created_at, updated_at, label_json
                 FROM goals
                 WHERE status IN ('active', 'awaiting_worker', 'awaiting_confirmation')
                   AND tombstoned_at IS NULL
