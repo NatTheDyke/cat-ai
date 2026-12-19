@@ -523,6 +523,22 @@ def _has_ungrounded_durable_args(
 EFFERENCE_HORIZON_TURNS = 8
 
 
+def _is_other_or_lower_trust_turn(turn: WindowTurn, speaker_person_id: str | None) -> bool:
+    """
+    A window turn whose content the current speaker cannot vouch for (MEDIUM-2): another
+    speaker's, a guest's or untrusted speaker's, an unverified (< 0.80) or tainted human turn,
+    or a tainted efference copy.
+    """
+    if turn.is_efference_copy:
+        return turn.effective_label.context_tainted
+    return (
+        turn.speaker_person_id != speaker_person_id
+        or turn.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
+        or turn.identity_confidence < 0.80
+        or turn.effective_label.context_tainted
+    )
+
+
 def _merge_restrictions(
     parts: Sequence[InheritedRestriction],
 ) -> tuple[InheritedRestriction, ...]:
@@ -2586,6 +2602,30 @@ class CognitiveEngine:
             ):
                 turn_abort.set()
 
+        request_summary = percept.content.strip()[:120] or "User request"
+
+        def _eligible_goal_summary(final_out: object, isolated: bool) -> str:
+            """
+            C2 commitment provenance: the summary a new goal is stored with. A summary the
+            restricted commitment pass produced is formed in the authorized context and kept.
+            Any other candidate (the deliberation's own summary, or one carried across
+            escalation) must pass `_goal_summary_is_eligible`; otherwise the goal is summarized
+            by the current request, which is always in the restricted context.
+            """
+            own = getattr(final_out, "goal_summary", None)
+            if own and isolated:
+                return str(own)
+            candidate = str(own or safe_default_summary)
+            if self._goal_summary_is_eligible(
+                candidate,
+                commitment_bundle=commitment_bundle,
+                admitted_window_turns=admitted_window_turns,
+                goal_fragments=admitted_goal_frags,
+                speaker_person_id=ident.person_id,
+            ):
+                return candidate
+            return request_summary
+
         async def _observe_after_restricted_pass(
             obs: ObserveOnlyOutput, restricted_label: InformationLabel
         ) -> None:
@@ -2697,6 +2737,7 @@ class CognitiveEngine:
                     default_summary=safe_default_summary,
                     ephemeral=commitment_ephemeral,
                     now=percept.timestamp,
+                    summary=_eligible_goal_summary(out, commitment_isolated),
                 )
                 if active_goal is None or self.privacy.any_parent_fenced(
                     [*broad_source_ids, str(active_goal.goal_id)]
@@ -2863,6 +2904,7 @@ class CognitiveEngine:
                         ephemeral=commitment_ephemeral,
                         existing_goal=active_goal,
                         now=percept.timestamp,
+                        summary=_eligible_goal_summary(out, commitment_isolated),
                     )
                     if updated_goal is None or self.privacy.any_parent_fenced(
                         [*broad_source_ids, str(updated_goal.goal_id)]
@@ -3121,6 +3163,7 @@ class CognitiveEngine:
                         ephemeral=commitment_ephemeral,
                         existing_goal=active_goal,
                         now=percept.timestamp,
+                        summary=_eligible_goal_summary(out, commitment_isolated),
                     )
                     if updated_goal is None or self.privacy.any_parent_fenced(
                         [*broad_source_ids, str(updated_goal.goal_id)]
@@ -3735,6 +3778,33 @@ class CognitiveEngine:
             return True
         return any(prop.kind == "watch_item" for prop in getattr(out, "memory_proposals", ()))
 
+    @staticmethod
+    def _goal_summary_is_eligible(
+        summary: str,
+        *,
+        commitment_bundle: ContextBundle,
+        admitted_window_turns: Sequence[WindowTurn],
+        goal_fragments: Sequence[ContextFragment],
+        speaker_person_id: str | None,
+    ) -> bool:
+        """
+        C2 commitment provenance: a goal summary is stored with the goal, so it may keep words
+        the restricted commitment context does not contain only when nothing in view is another
+        speaker's, lower-trust or tainted. Otherwise a paraphrase of that content could be
+        stored under the clean commitment label merely because its words differ.
+        """
+        bundle_text = " ".join(f.content for f in commitment_bundle.fragments)
+        if not (_extract_content_tokens(summary) - _extract_content_tokens(bundle_text)):
+            return True
+        if any(
+            _is_other_or_lower_trust_turn(t, speaker_person_id) for t in admitted_window_turns
+        ):
+            return False
+        return not any(
+            f.label.context_tainted or f.label.provenance == "external_untrusted"
+            for f in goal_fragments
+        )
+
     def _resolve_commitment_label(
         self,
         *,
@@ -3796,17 +3866,7 @@ class CognitiveEngine:
             for turn in admitted_window_turns:
                 if turn.event_id in seen_turn_ids:
                     continue
-                is_other_or_lower_trust = (
-                    (not turn.is_efference_copy)
-                    and (
-                        turn.speaker_person_id != speaker_person_id
-                        or turn.speaker_permission
-                        in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
-                        or turn.identity_confidence < 0.80
-                        or turn.effective_label.context_tainted
-                    )
-                ) or (turn.is_efference_copy and turn.effective_label.context_tainted)
-                if is_other_or_lower_trust:
+                if _is_other_or_lower_trust_turn(turn, speaker_person_id):
                     contributing_labels.append(turn.effective_label)
                     seen_turn_ids.add(turn.event_id)
             for frag in goal_fragments:
@@ -6301,6 +6361,7 @@ class CognitiveEngine:
         ephemeral: bool,
         existing_goal: GoalRecord | None = None,
         now: datetime | None = None,
+        summary: str | None = None,
     ) -> tuple[GoalRecord | None, bool]:
         """
         Apply Executive goal operations with strict speaker ownership, restricted commitment
@@ -6369,7 +6430,9 @@ class CognitiveEngine:
                 )
 
         if goal is None:
-            summary = getattr(out, "goal_summary", None) or default_summary or "Interaction"
+            summary = (
+                summary or getattr(out, "goal_summary", None) or default_summary or "Interaction"
+            )
             # H1-P3 remediation 1: ownership needs the verified identity floor (>= 0.80,
             # ARCHITECTURE.md §6.3/§6.4). An unverified claim must not make a goal owned, and so
             # protected from retention, by the person it names.

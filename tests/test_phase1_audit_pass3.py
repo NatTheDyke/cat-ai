@@ -1165,11 +1165,15 @@ async def test_h4_public_watch_and_window_derivative_purge_vs_guest_retention_pr
         assert any(owner_rem_text in r.text for r in engine.personal_mcp._reminders.values())
         assert any(owner_rem_text in r.text for r in await engine.store.list_reminders(owner_person_id="alice"))
         living_goals = engine.goals.active_goals_for_stream("room:living_room")
-        assert any("ALICE_SURVIVING_GOAL_909" in g.summary for g in living_goals)
+        # C2 commitment provenance: Charlie (guest) is in Alice's window and the model's summary
+        # "ALICE_SURVIVING_GOAL_909" is not grounded in her request, so the goal is stored with
+        # her request as its summary; it stays clean and owner-owned, and survives the sweep.
+        surviving_marker = "start tracking my ongoing project"
+        assert any(surviving_marker in g.summary for g in living_goals)
         assert owner_watch.watch_id in engine.agenda._items
 
         # Surviving owner goal can STILL be updated in SQLite (expired guest ID scrubbed from _goal_source_events!)
-        surviving_goal = next(g for g in living_goals if "ALICE_SURVIVING_GOAL_909" in g.summary)
+        surviving_goal = next(g for g in living_goals if surviving_marker in g.summary)
         done_goal = await engine.goals.update_status(surviving_goal.goal_id, "completed", now=future)
         assert done_goal is not None
         persisted_done = await engine.store.get_goal(surviving_goal.goal_id)

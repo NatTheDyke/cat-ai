@@ -350,7 +350,9 @@ async def test_c0_goal_continue_by_non_owner_creates_own_goal(tmp_path: Path) ->
     assert await rig.run() == _expected(
         calls=2,
         traces=_TWO_TURN_TRACES,
-        goals=[("active", "First goal", "alice"), ("completed", "Second summary", "bob")],
+        # C2 commitment provenance: "Second summary" is not grounded in Bob's request while
+        # Alice (another speaker) is in his window, so the goal is summarized by the request.
+        goals=[("active", "First goal", "alice"), ("completed", "@cat the kitchen", "bob")],
         ram=["active"],
         emitted=["Which room?", "Done."],
     )
