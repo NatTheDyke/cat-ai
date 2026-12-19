@@ -352,6 +352,15 @@ class GoalManager:
                 if c.confirmation_id in conf_sources:
                     self._conf_source_events[c.confirmation_id] = conf_sources[c.confirmation_id]
 
+        # R-WK1 / D-I: no worker job survives a restart, so every reloaded `awaiting_worker`
+        # goal is stranded. Release each one to `active` with a version bump.
+        load_ts = utc_now()
+        for g in active_goals:
+            if g.status == "awaiting_worker":
+                await self.release_stranded_worker_goal(
+                    g.goal_id, expected_version=g.goal_version, now=load_ts
+                )
+
     async def refresh_goal_from_store(self, goal_id: UUID) -> GoalRecord | None:
         """
         Reload `goal_id` from SQLite and synchronize RAM cache so callers always observe
@@ -924,6 +933,42 @@ class GoalManager:
             self._goals[goal_id] = db_goal
             return db_goal
 
+    async def release_stranded_worker_goal(
+        self,
+        goal_id: UUID,
+        *,
+        expected_version: int,
+        now: datetime | None = None,
+    ) -> GoalRecord | None:
+        """
+        R-WK1 / decision D-I: return a goal whose worker work was dropped to `active`.
+
+        CAS from exactly `awaiting_worker` at `expected_version` to `active`, bumping
+        `goal_version` so a late completion of the dropped job (bound to the old version) can no
+        longer match, and clearing the goal's active worker job IDs. A goal that still has an
+        active worker job is left alone. If cancellation or purge already ended the goal, the
+        CAS fails and the terminal state stands. Bumping the version also leaves any grants
+        bound to the old version unusable: authority can shrink here, never grow.
+        """
+        async with self._state_lock:
+            cur = self._goals.get(goal_id)
+            if self._goal_active_worker_job_ids.get(goal_id) or (
+                cur is not None and cur.active_worker_job_ids
+            ):
+                return None
+        released = await self.update_status(
+            goal_id,
+            "active",
+            bump_version=True,
+            expected_version=expected_version,
+            from_statuses=("awaiting_worker",),
+            now=now,
+        )
+        if released is not None:
+            async with self._state_lock:
+                self._goal_active_worker_job_ids.pop(goal_id, None)
+        return released
+
     async def update_status(
         self,
         goal_id: UUID,
@@ -938,8 +983,16 @@ class GoalManager:
         *,
         bump_version: bool = False,
         expected_version: int | None = None,
+        from_statuses: Sequence[str] = ACTIVE_GOAL_STATUSES,
         now: datetime | None = None,
     ) -> GoalRecord | None:
+        """
+        CAS the goal's status. `from_statuses` (a subset of ACTIVE_GOAL_STATUSES) restricts which
+        current statuses may transition, in RAM and in the SQLite CAS; by default any active one.
+        """
+        allowed_from = tuple(s for s in from_statuses if s in ACTIVE_GOAL_STATUSES)
+        if not allowed_from:
+            return None
         async with self._state_lock:
             goal = self._goals.get(goal_id)
             ephemeral = goal_id in self._ephemeral_goal_ids
@@ -947,12 +1000,12 @@ class GoalManager:
 
         if goal is None and not ephemeral:
             db_goal = await self._store.get_goal(goal_id)
-            if db_goal is None or db_goal.status not in ACTIVE_GOAL_STATUSES:
+            if db_goal is None or db_goal.status not in allowed_from:
                 return None
             async with self._state_lock:
                 goal = self._restore_ram_goal_metadata(db_goal)
 
-        if goal is None or goal.status not in ACTIVE_GOAL_STATUSES:
+        if goal is None or goal.status not in allowed_from:
             return None
 
         prev_version = expected_version if expected_version is not None else goal.goal_version
@@ -974,7 +1027,7 @@ class GoalManager:
                 cur = self._goals.get(goal_id)
                 if (
                     cur is None
-                    or cur.status not in ACTIVE_GOAL_STATUSES
+                    or cur.status not in allowed_from
                     or cur.goal_version != prev_version
                 ):
                     return None
@@ -991,7 +1044,7 @@ class GoalManager:
         persisted = await self._store.upsert_goal_cas(
             updated,
             expected_version=prev_version,
-            allowed_statuses=ACTIVE_GOAL_STATUSES,
+            allowed_statuses=allowed_from,
             source_event_ids=src_ids,
         )
         if not persisted:
@@ -1009,7 +1062,7 @@ class GoalManager:
             cur = self._goals.get(goal_id)
             if (
                 cur is not None
-                and cur.status in ACTIVE_GOAL_STATUSES
+                and cur.status in allowed_from
                 and cur.goal_version == prev_version
                 and not self._store.is_fenced([str(goal_id), *src_ids])
             ):

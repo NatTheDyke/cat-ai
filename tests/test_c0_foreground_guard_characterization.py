@@ -277,8 +277,11 @@ async def test_c0_ack_cancel_before_submit_skips_worker(tmp_path: Path) -> None:
     )
 
 
-async def test_c0_ack_roster_change_before_submit_strands_goal(tmp_path: Path) -> None:
-    """R-WK1 (inventory §3; reversed in C3 per D-I): no job is submitted, yet the goal stays awaiting_worker."""
+async def test_c0_ack_roster_change_before_submit_releases_goal(tmp_path: Path) -> None:
+    """
+    R-WK1 (inventory §3), reversed in C3 per D-I: no job is submitted, so the goal returns from
+    awaiting_worker to active with a bumped version and no active job (it was stranded before).
+    """
     rig = _GuardRig(
         tmp_path,
         turns=[("alice", "@cat look at calc.py")],
@@ -286,13 +289,32 @@ async def test_c0_ack_roster_change_before_submit_strands_goal(tmp_path: Path) -
         slot2=[{"action": "finish", "summary": "unused"}],
     )
     rig.pause_on_first_emit = True
-    assert await rig.run(while_paused=rig.change_roster) == _expected(
-        calls=1,
-        traces=[*BASE_TRACES, "executive_plan:ack_and_work"],
-        goals=[("awaiting_worker", "C0 ack goal", "alice")],
-        ram=["awaiting_worker"],
-        emitted=["On it."],
-    )
+    paused_versions: list[int] = []
+
+    async def _change_roster(engine: CognitiveEngine) -> None:
+        (goal,) = engine.goals.active_goals_for_stream(ROOM)
+        assert goal.status == "awaiting_worker"
+        paused_versions.append(goal.goal_version)
+        await rig.change_roster(engine)
+
+    async def _inspect(engine: CognitiveEngine) -> dict[str, Any]:
+        (goal,) = engine.goals.active_goals_for_stream(ROOM)
+        return {
+            "version_bump": goal.goal_version - paused_versions[0],
+            "active_jobs": (goal.active_worker_job_ids, engine.workers.active_job_ids()),
+        }
+
+    assert await rig.run(while_paused=_change_roster, inspect=_inspect) == {
+        **_expected(
+            calls=1,
+            traces=[*BASE_TRACES, "executive_plan:ack_and_work"],
+            goals=[("active", "C0 ack goal", "alice")],
+            ram=["active"],
+            emitted=["On it."],
+        ),
+        "version_bump": 1,
+        "active_jobs": ((), ()),
+    }
 
 
 # --- _apply_goal_ops continue ------------------------------------------------------------------

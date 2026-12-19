@@ -1003,6 +1003,24 @@ class CognitiveEngine:
             self._goal_handoff_confidence.pop(goal_id, None)
         return updated
 
+    async def _release_stranded_worker_goal(
+        self, goal_id: UUID, *, expected_version: int, now: datetime
+    ) -> None:
+        """
+        R-WK1 / D-I: an exit dropped this goal's worker work without ending the goal, so CAS it
+        from `awaiting_worker` back to `active` (version bump, no active job). Skipped while
+        closing: the next start releases every reloaded `awaiting_worker` goal instead.
+        """
+        if self._closing:
+            return
+        released = await self.goals.release_stranded_worker_goal(
+            goal_id, expected_version=expected_version, now=now
+        )
+        if released is not None:
+            self._goal_handoff_confidence.pop(goal_id, None)
+            # TODO(D-I): tell the owner privately that the work was dropped. Deferred in this
+            # phase (docs/REMAINING_WORK.md §4).
+
     def _evict_belief_conflicts(self, target_ids: set[str]) -> None:
         if not target_ids or not self._belief_conflicts_by_stream:
             return
@@ -3528,6 +3546,13 @@ class CognitiveEngine:
                     or post_goal.goal_version != active_goal.goal_version
                 ):
                     self._goal_handoff_confidence.pop(active_goal.goal_id, None)
+                elif not self.privacy.any_parent_fenced(handoff_sources):
+                    # R-WK1: no job was submitted, so the goal would be stranded.
+                    await self._release_stranded_worker_goal(
+                        active_goal.goal_id,
+                        expected_version=active_goal.goal_version,
+                        now=percept.timestamp,
+                    )
                 return ack_action
 
             submitted_job_ids: list[UUID] = []
@@ -5937,6 +5962,12 @@ class CognitiveEngine:
                     self._unregister_turn_abort(stream_id, turn_abort)
             finally:
                 await self.goals.remove_active_worker_job(goal_id, job_uuid)
+                # R-WK1: every exit above that drops this job's result (audience or expiry
+                # checks, re-entry liveness abort) leaves the goal `awaiting_worker` at the
+                # job's version; a delivered re-entry has already moved it on, so this CAS fails.
+                await self._release_stranded_worker_goal(
+                    goal_id, expected_version=event_goal_version, now=now
+                )
                 if self.goals.get_goal(goal_id) is None:
                     self._goal_handoff_confidence.pop(goal_id, None)
 

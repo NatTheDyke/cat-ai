@@ -9,7 +9,8 @@ lane), never from inside the task being cancelled.
 
 Pinned values characterize baseline behavior and are not endorsed here. Rows flagged in
 docs/phase2_refactor_c0_branch_inventory.md §4.3 (re-entry stance handling) await an architect
-decision. The R-WK1 pins (§3: stranded awaiting_worker goals) are reversed in C3 per D-I.
+decision. The R-WK1 pins (§3: stranded awaiting_worker goals) were reversed in C3 per D-I: the
+goal now returns to active with a bumped version.
 """
 
 from __future__ import annotations
@@ -366,32 +367,64 @@ async def test_c0_worker_purge_during_reentry_emits_nothing(tmp_path: Path) -> N
     )
 
 
-async def test_c0_worker_roster_change_during_job_strands_goal(tmp_path: Path) -> None:
-    """R-WK1 (inventory §3; reversed in C3 per D-I): the dropped result leaves an awaiting_worker goal with no job."""
+def _assert_released(rig: _WorkerRig, paused_version: int) -> None:
+    """R-WK1 / D-I: active again, version bumped by one, and no job left on the goal."""
+    assert rig.engine is not None
+    (goal,) = rig.engine.goals.active_goals_for_stream(ROOM)
+    assert goal.status == "active"
+    assert goal.goal_version == paused_version + 1
+    assert goal.active_worker_job_ids == ()
+    assert rig.engine.workers.active_job_ids() == ()
+
+
+async def _roster_change_recording_version(
+    rig: _WorkerRig, engine: CognitiveEngine, versions: list[int]
+) -> None:
+    (goal,) = engine.goals.active_goals_for_stream(ROOM)
+    assert goal.status == "awaiting_worker"
+    versions.append(goal.goal_version)
+    await rig.change_roster(engine)
+
+
+async def test_c0_worker_roster_change_during_job_releases_goal(tmp_path: Path) -> None:
+    """
+    R-WK1 (inventory §3), reversed in C3 per D-I: the dropped result returns the goal to active
+    (it was stranded in awaiting_worker before). Delivering the dropped job's completion again,
+    as is or re-stamped with the new goal version, is rejected.
+    """
     rig = _WorkerRig(tmp_path, _LATE)
     rig.pause_worker()
-    effects = await rig.run(while_paused=rig.change_roster)
-    assert effects == _guard_effects(
-        calls=1,
-        traces=[_PLAN_ACK],
-        goal=("awaiting_worker", _GOAL),
-        ram="awaiting_worker",
+    versions: list[int] = []
+    redeliveries: list[int] = []
+
+    async def _redeliver(
+        handler: Callable[[InternalEvent], Awaitable[None]], event: InternalEvent
+    ) -> None:
+        await handler(event)
+        assert event.goal_version is not None
+        for late in (event, event.model_copy(update={"goal_version": event.goal_version + 1})):
+            await handler(late)
+            redeliveries.append(len(rig.harness.queues[1]))
+
+    rig.on_completion = _redeliver
+    effects = await rig.run(
+        while_paused=lambda engine: _roster_change_recording_version(rig, engine, versions)
     )
-    assert rig.engine is not None and rig.engine.workers.active_job_ids() == ()
+    assert effects == _guard_effects(calls=1, traces=[_PLAN_ACK], goal=("active", _GOAL), ram="active")
+    assert redeliveries == [len(_LATE), len(_LATE)]  # no re-entry call was made
+    _assert_released(rig, versions[0])
 
 
-async def test_c0_worker_roster_change_during_reentry_strands_goal(tmp_path: Path) -> None:
-    """R-WK1 (inventory §3; reversed in C3 per D-I): the aborted re-entry leaves an awaiting_worker goal with no job."""
+async def test_c0_worker_roster_change_during_reentry_releases_goal(tmp_path: Path) -> None:
+    """R-WK1 (inventory §3), reversed in C3 per D-I: the aborted re-entry returns the goal to active."""
     rig = _WorkerRig(tmp_path, _LATE)
     rig.pause_reentry()
-    effects = await rig.run(while_paused=rig.change_roster)
-    assert effects == _guard_effects(
-        calls=2,
-        traces=[_PLAN_ACK],
-        goal=("awaiting_worker", _GOAL),
-        ram="awaiting_worker",
+    versions: list[int] = []
+    effects = await rig.run(
+        while_paused=lambda engine: _roster_change_recording_version(rig, engine, versions)
     )
-    assert rig.engine is not None and rig.engine.workers.active_job_ids() == ()
+    assert effects == _guard_effects(calls=2, traces=[_PLAN_ACK], goal=("active", _GOAL), ram="active")
+    _assert_released(rig, versions[0])
 
 
 def _claim_variants(event: InternalEvent) -> dict[str, InternalEvent]:
