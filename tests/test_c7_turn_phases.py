@@ -193,12 +193,13 @@ def _assert_goal_released(rig: _WorkerRig, paused_version: int) -> None:
     assert _registries_empty(rig.engine._turns)
 
 
-@pytest.mark.parametrize("ending_phase", ["_wk_validate_reentry", "_wk_build_reentry_context", "_wk_deliberate"])
+@pytest.mark.parametrize("ending_phase", ["validate_reentry", "build_reentry_context", "deliberate"])
 async def test_worker_phase_ending_reentry_skips_the_rest_and_still_cleans_up(
     tmp_path: Path, ending_phase: str
 ) -> None:
     rig = _WorkerRig(tmp_path, _LATE)
-    order = ("_wk_validate_reentry", "_wk_build_reentry_context", "_wk_deliberate", "_wk_dispatch")
+    # The worker re-entry phases on `WorkerReentry` (C11).
+    order = ("validate_reentry", "build_reentry_context", "deliberate", "dispatch")
     seen: dict[str, Any] = {"ran": [], "registered_during_deliberate": None}
 
     async def _hook(handler: Callable[[InternalEvent], Awaitable[None]], event: InternalEvent) -> None:
@@ -207,12 +208,12 @@ async def test_worker_phase_ending_reentry_skips_the_rest_and_still_cleans_up(
         (goal,) = engine.goals.active_goals_for_stream(WROOM)
         seen["version"] = goal.goal_version
         for name in order:
-            original = getattr(engine, name)
+            original = getattr(engine._worker_reentry, name)
 
             def _wrap(name: str = name, original: Any = original) -> Callable[..., Awaitable[Any]]:
                 async def _phase(*args: Any, **kwargs: Any) -> Any:
                     seen["ran"].append(name)
-                    if name == "_wk_deliberate":
+                    if name == "deliberate":
                         seen["registered_during_deliberate"] = (
                             engine._turns.has_inflight_turns(WROOM),
                             goal.goal_id in engine._turns.goal_ids_with_turns(),
@@ -224,13 +225,13 @@ async def test_worker_phase_ending_reentry_skips_the_rest_and_still_cleans_up(
 
                 return _phase
 
-            setattr(engine, name, _wrap())
+            setattr(engine._worker_reentry, name, _wrap())
         await handler(event)
 
     rig.on_completion = _hook
     effects = await rig.run()
     assert seen["ran"] == list(order[: order.index(ending_phase) + 1])
-    if ending_phase == "_wk_deliberate":
+    if ending_phase == "deliberate":
         assert seen["registered_during_deliberate"] == (
             True,
             True,
@@ -477,7 +478,7 @@ async def test_exception_in_each_foreground_phase_propagates_and_releases_the_tu
 
 # phase -> (patch target, method, executive calls); the result is dropped and the goal released.
 WORKER_FAILURES: dict[str, tuple[_Target, str, int]] = {
-    "validate": (None, "_allowed_scopes_for_stream", 1),
+    "validate": ("_worker_reentry", "_allowed_scopes_for_stream", 1),
     "context": ("world_state", "format_present_snapshot", 1),
     "deliberate": ("_deliberation", "deliberate", 1),
     "dispatch": (stance_handlers, "extract_streamable_reply", 2),

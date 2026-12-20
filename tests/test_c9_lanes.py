@@ -146,7 +146,7 @@ async def test_non_regex_forget_request_purges_its_own_persisted_command(tmp_pat
         percept = _percept("alice", "@cat please drop my last message", stream_id=ROOM, mention=True)
         event_id = str(percept.percept_id)
         seen: dict[str, Any] = {}
-        original = engine._handle_forget_request
+        original = engine._forget.handle_forget_request
 
         async def _forget(**kwargs: Any) -> Any:
             seen["was_persisted"] = kwargs["was_persisted_to_stm"]

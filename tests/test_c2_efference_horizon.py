@@ -107,7 +107,7 @@ async def _run_conversation(
         await engine.wait_idle()
         if idx == 0:
             # The goal leaves the prompt; from here on only replies can carry its restriction.
-            await engine._update_goal_status(goal.goal_id, "completed")
+            await engine._goal_ops.update_goal_status(goal.goal_id, "completed")
         async with engine.store.read_conn.execute(
             "SELECT payload_json FROM cognitive_traces WHERE event_id = ? AND stage = ?",
             (str(p.percept_id), "executive_plan"),

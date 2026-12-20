@@ -143,7 +143,13 @@ Since C10, the engine's `_handle_perception_and_executive` only sequences the fo
 - `ExecutiveDeliberation` (`runtime/deliberation.py`) is the one Slot 1 Executive call. The foreground passes, the receipt pass, the private watch lane and worker re-entry all use it. It takes the inference-queue reservation, applies the turn-token, audience-revision and label checks, and owns streaming and abort handling.
 - `GoalContextRenderer` (`runtime/goal_context.py`) renders goal and confirmation blocks from admitted fragments only (R-IF1).
 
-The goal-operation bridge, cancel handles, goal transitions and stranded-goal release stay on the engine until C11. They are passed in as bound engine methods.
+Since C11, the engine keeps composition, start/stop, the public facade, event routing and RAM eviction. The remaining turn-adjacent flows are modules too:
+
+- `GoalOps` (`runtime/goal_ops.py`) is the goal-operation bridge: speaker-authorized cancel handles, the create / continue / complete operations (`apply_goal_ops`), `update_goal_status` and the R-WK1 `release_stranded_worker_goal`. Status authority stays with `GoalManager`'s CAS. The bridge adds the runtime bookkeeping: it aborts a cancelled goal's turns, cancels its worker jobs and prunes the hand-off confidence.
+- `WorkerReentry` (`runtime/worker_reentry.py`) handles `worker_completed`. It takes the one-shot registry claim, then runs the four re-entry phases (validation, context, deliberation, dispatch). Every exit releases the job and a stranded goal.
+- `ForgetFlow` (`runtime/forget_flow.py`) runs the always-ephemeral forget command and the adapter-facing `forget_last_in_stream`. It orchestrates `PrivacyManager`, and the engine's RAM eviction is passed in.
+
+Each class receives its components and the operations it calls back explicitly, as bound methods of their owners. None of them imports the engine.
 
 - **Startup (`CognitiveEngine.start()`):**
   1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 5`.
@@ -382,7 +388,7 @@ stateDiagram-v2
 - **CAS `GoalManager` (`executive/goals.py`):**
   - Every mutation uses SQLite compare-and-set (`upsert_goal_cas` on `(expected_version, allowed_statuses)`), preventing stale async tasks from resurrecting `cancelled` or `completed` goals.
   - `narrow_goal_label` monotonically narrows `visibility_constraints`, `capture_policy`, `provenance`, `context_tainted`, and `content_expires_at` when Pass-2 recall escalation or `goal_op == "continue"` introduces restricted data (deleting/wiping the SQLite `goals` row if narrowed to `NO_STORE`).
-  - `_apply_goal_ops` fails closed (`(None, False)`) if `goal_op == "continue"` targets a handle cancelled or purged mid-deliberation (`H1-P2`).
+  - `GoalOps.apply_goal_ops` fails closed (`(None, False)`) if `goal_op == "continue"` targets a handle cancelled or purged mid-deliberation (`H1-P2`).
 - **Linearized Dispatch Point & Durable Side-Effect Gate (`mcp/registry.py`, `sqlite_store.py::claim_action_for_execution`):**
   - Immediately before invoking any MCP write tool, `claim_action_for_execution` runs a single `BEGIN IMMEDIATE` transaction checking: (1) active goal + exact `expected_goal_version`, (2) expected action state + unique idempotency key + canonical args, (3) zero privacy fences across `[action_id, goal_id, *source_ids]` and every `bound_audience_revisions` snapshot still valid, (4) live stream admission + RBAC/ACL + risk tier + taint, (5) durable side-effect gate (`NO_STORE` writes rejected—never executed via ephemeral bookkeeping), and (6) atomic decrement of `preapproved_grants.remaining_uses` (`1 -> 0`) + transition to `EXECUTING` **before** the transaction releases for the MCP call.
 - **Built-In Fast MCP Servers (`mcp/builtin_servers/`):**

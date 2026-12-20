@@ -97,7 +97,7 @@ def _pre_c8_worker(outcomes: Any, has_open: bool) -> str:
 
 
 def _worker(outcomes: Any, has_open: bool) -> str:
-    # Mirrors CognitiveEngine._wk_dispatch with no jobs remaining.
+    # Mirrors WorkerReentry.dispatch with no jobs remaining.
     verdict = classify_tool_batch(outcomes)
     if has_open or verdict == "pending_confirmation":
         return "awaiting_confirmation"
@@ -254,7 +254,7 @@ async def test_worker_receipt_folds_in_its_label_taint(tmp_path: Path) -> None:
     rig = _WorkerRig(
         tmp_path, [{"stance": "execute_tools", "direct_tool_calls": [_TOGGLE]}, _RECEIPT]
     )
-    await _reentry_with(rig, lambda e: _taint_goal_context_label_for(e, "_wk_dispatch"))
+    await _reentry_with(rig, lambda e: _taint_goal_context_label_for(e, "dispatch"))
     await rig.run()
     _ack, reentry, receipt = _slot1_prompts(rig.harness)
     assert "TAINTED (" not in reentry
@@ -268,7 +268,7 @@ async def test_worker_reentry_is_tainted_by_a_tainted_worker_output_label(tmp_pa
     runs. That fold is a backstop: changing it alone is not observable (an equivalent mutant)."""
 
     def _patch(engine: CognitiveEngine) -> None:
-        original = engine._wk_validate_reentry
+        original = engine._worker_reentry.validate_reentry
 
         async def _validate(*args: Any, **kwargs: Any) -> Any:
             adm = await original(*args, **kwargs)
@@ -277,7 +277,7 @@ async def test_worker_reentry_is_tainted_by_a_tainted_worker_output_label(tmp_pa
             tainted = adm.effective_label.model_copy(update={"context_tainted": True})
             return dataclasses.replace(adm, effective_label=tainted)
 
-        engine._wk_validate_reentry = _validate  # type: ignore[method-assign]
+        engine._worker_reentry.validate_reentry = _validate  # type: ignore[method-assign]
 
     rig = _WorkerRig(tmp_path, [{"stance": "respond", "streamable_reply": "Read it."}])
     payloads: list[dict[str, Any]] = []

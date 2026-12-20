@@ -480,6 +480,54 @@ A mutation run catches every non-equivalent fault. The equivalent ones are the l
 
     The deliberation fault is equivalent in current behaviour, because every deliberation caller also passes a turn abort it has already registered. The identity pin keeps that defence in depth.
 
+**C11 close-out.** Worker re-entry, the goal-operation bridge and the forget flow are extracted. `engine.py` goes from 2,528 to 1,122 lines. The change is mechanical, apart from one small store accessor (below).
+
+- **`runtime/goal_ops.py` (`GoalOps`).** `apply_goal_ops`, `apply_cancel_handles`, `update_goal_status` and `release_stranded_worker_goal`. Every transition is still `GoalManager`'s CAS. The bridge keeps the bookkeeping around it unchanged: it aborts the goal's turns, cancels its worker jobs and prunes the hand-off confidence.
+- **`runtime/worker_reentry.py` (`WorkerReentry`).**
+  - `handle_completed` and the four C7 phases, renamed without the `_wk_` prefix: `validate_reentry`, `build_reentry_context`, `deliberate`, `dispatch`.
+  - It also holds the untrusted output floor.
+  - Job identity and version, the one-shot claim, source and fence checks, taint and expiry, the verbatim coding block, and the R-WK1 release on every exit are unchanged.
+- **`runtime/forget_flow.py` (`ForgetFlow`).**
+  - `handle_forget_request` (always ephemeral) and the body of `forget_last_in_stream`. The public method stays on the engine as a one-line delegate, so the facade contract is unchanged.
+  - Grant semantics, the write-ahead ledger and closure stay in `PrivacyManager`, untouched.
+- **Engine.**
+  - It keeps composition, start/stop, the public facade, the pinned compatibility delegates, event routing (`_on_internal_event` now calls `WorkerReentry.handle_completed`) and RAM eviction (passed to the forget flow as `evict_ram_ids`).
+  - Every lane and handler that called a goal transition now holds a `GoalOps` bound method.
+- **Store accessor (API addition).**
+  - The moved worker code read `store._conn is not None`, private access the exit criteria rule out. The engine had five more copies.
+  - `SqliteCognitiveStore.is_open` (a read-only property, `self._conn is not None`) replaces all six. Behaviour is identical.
+- **Tests retargeted**, with expectations unchanged:
+  - the worker rig's completion hook;
+  - the C7 worker phase wrappers and the scope-failure injection;
+  - the C8 validation and taint wrappers;
+  - the C9 forget spy;
+  - the C2 horizon test's status call;
+  - the C10 bound-method pin, which now names `GoalOps`.
+- **Verification.**
+  - AST comparison against the pre-C11 engine:
+    - all 12 moved methods match after the declared renames and the `is_open` substitution (0 differing lines);
+    - `_on_internal_event` differs only in its worker route;
+    - `close`, `update_stream_config` and `resume_stream_playback` differ only by `is_open`;
+    - every other engine method is unchanged.
+  - Golden prompts are unchanged.
+  - `tests/test_c11_worker_goal_forget.py` (12 tests) pins:
+    - a terminal transition prunes the shared hand-off confidence;
+    - a cancel handle aborts the goal's registered turn;
+    - the hand-off map, turn registry, event index and services are shared;
+    - the worker floor uses the configured untrusted retention;
+    - the callbacks are bound methods of their owners;
+    - `is_open` tracks the connection;
+    - the module boundaries hold, and the engine no longer reads `_conn`.
+  - A mutation run seeded 10 wiring faults, and all 10 are caught. Five are caught only by the new pins:
+    - goal ops given a private hand-off map;
+    - goal ops given their own `TurnControl`;
+    - the forget flow given its own event index;
+    - `is_open` always true;
+    - the worker's untrusted retention changed. This is a real behaviour change: with the configured 1 day, untrusted worker output would expire after 2 days.
+- **Left in the engine** (not in C11's scope):
+  - the reminder delivery inside `_on_internal_event` (about 150 lines of audience and delivery checks);
+  - the two `world_state._situations` reads in `configure_stream` / `update_stream_config`, which need a public membership accessor on `WorldStateManager`.
+
 ### C12 — Extract retention sweep planning and application [mechanical after C3]
 
 The goal/commitment filtering phase may already have been extracted as C12a (see C3). C12 extracts the remaining phases and must not reorder or change C12a's behavior.

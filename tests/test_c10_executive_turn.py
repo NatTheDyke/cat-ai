@@ -11,7 +11,7 @@ tests pin what the new structure must keep:
   registries and the worker hand-off confidences shares the engine's single instance, so a
   speaker cancel, a closing engine or a worker re-entry sees the state the foreground wrote;
 - the engine operations the executive turn and the stance handlers call back (goal ops,
-  cancel handles, scope resolution, goal transitions) are the engine's own bound methods;
+  cancel handles, scope resolution, goal transitions) are bound methods of their owners;
 - the private watch lane grounds its nudge text like every other reply (M3 / P11);
 - the prompt-token estimate the queue reservations use is unchanged and shared.
 
@@ -33,6 +33,7 @@ from cat_ai.executive.planner import build_receipt_grounded_fallback
 from cat_ai.runtime import deliberation as deliberation_module
 from cat_ai.runtime import inference_queue, perception_turn
 from cat_ai.runtime.engine import CognitiveEngine
+from cat_ai.runtime.goal_ops import GoalOps
 from cat_ai.runtime.inference_queue import estimate_prompt_tokens
 from cat_ai.runtime.stance_handlers import grounded_reply_text
 from cat_ai.runtime.turn_types import TurnState
@@ -156,24 +157,31 @@ async def test_executive_services_share_the_engines_component_instances(tmp_path
         assert watch._grounded_reply_text is grounded_reply_text
 
 
-CALLBACKS = {
-    "_executive_turn": (
-        "_allowed_scopes_for_stream",
-        "_apply_goal_ops",
-        "_apply_cancel_handles",
-    ),
-    "_stances": ("_update_goal_status", "_release_stranded_worker_goal"),
+# holder -> {callback attribute: (owner of the bound method, class, method)}. Since C11 the goal
+# operations are `GoalOps` methods; scope resolution stays on the engine.
+CALLBACKS: dict[str, dict[str, tuple[str | None, type[Any], str]]] = {
+    "_executive_turn": {
+        "_allowed_scopes_for_stream": (None, CognitiveEngine, "_allowed_scopes_for_stream"),
+        "_apply_goal_ops": ("_goal_ops", GoalOps, "apply_goal_ops"),
+        "_apply_cancel_handles": ("_goal_ops", GoalOps, "apply_cancel_handles"),
+    },
+    "_stances": {
+        "_update_goal_status": ("_goal_ops", GoalOps, "update_goal_status"),
+        "_release_stranded_worker_goal": ("_goal_ops", GoalOps, "release_stranded_worker_goal"),
+    },
 }
 
 
-async def test_engine_operations_are_passed_as_the_engines_bound_methods(tmp_path: Path) -> None:
+async def test_engine_operations_are_passed_as_bound_methods_of_their_owners(
+    tmp_path: Path,
+) -> None:
     async with _engine(tmp_path) as engine:
-        for holder_name, names in CALLBACKS.items():
+        for holder_name, callbacks in CALLBACKS.items():
             holder = getattr(engine, holder_name)
-            for name in names:
+            for name, (owner, cls, method) in callbacks.items():
                 bound = getattr(holder, name)
-                assert bound.__self__ is engine, (holder_name, name)
-                assert bound.__func__ is getattr(CognitiveEngine, name), (holder_name, name)
+                assert bound.__self__ is (engine if owner is None else getattr(engine, owner))
+                assert bound.__func__ is getattr(cls, method), (holder_name, name)
 
 
 async def test_prompt_token_estimate_is_unchanged_and_shared() -> None:

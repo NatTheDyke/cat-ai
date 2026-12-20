@@ -23,9 +23,7 @@ Integrates all v2.3 normative amendments:
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import re
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -36,23 +34,20 @@ from cat_ai.bus.event_bus import EventBus
 from cat_ai.config import AppConfig
 from cat_ai.executive.actions import ActionLedger
 from cat_ai.executive.goals import (
-    ACTIVE_GOAL_STATUSES,
     GoalManager,
-    goal_label_or_floor,
 )
 from cat_ai.executive.planner import (
     ExecutiveFunction,
 )
-from cat_ai.executive.tool_outcomes import classify_tool_batch
 from cat_ai.mcp.builtin_servers.personal import PersonalMcpServer, ReminderEntry
 from cat_ai.mcp.builtin_servers.virtual_home import VirtualHomeMcpServer
-from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
+from cat_ai.mcp.registry import MCPRegistry
 from cat_ai.memory.consolidator import ConsolidationDaemon
 from cat_ai.memory.merger import (
     MemoryMerger,
 )
 from cat_ai.memory.privacy import PrivacyManager, PurgeReport
-from cat_ai.memory.sqlite_store import SourceAnchor, SqliteCognitiveStore
+from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.output.coordinator import (
     OutputCoordinator,
     OutputSink,
@@ -70,7 +65,9 @@ from cat_ai.runtime.embeddings import (
     EmbeddingProvider,
 )
 from cat_ai.runtime.executive_turn import ExecutiveTurn
+from cat_ai.runtime.forget_flow import ForgetFlow
 from cat_ai.runtime.goal_context import GoalContextRenderer
+from cat_ai.runtime.goal_ops import GoalOps
 from cat_ai.runtime.inference_queue import (
     InferenceQueue,
     SlotReleaseChecker,
@@ -78,7 +75,7 @@ from cat_ai.runtime.inference_queue import (
 from cat_ai.runtime.llama_client import LlamaServerClient
 from cat_ai.runtime.perception_turn import PerceptionTurn, is_forget_candidate
 from cat_ai.runtime.private_watch_lane import PrivateWatchLane, ensure_private_dm_situation
-from cat_ai.runtime.stance_handlers import StanceHandlers, grounded_reply_text, receipt_reply_text
+from cat_ai.runtime.stance_handlers import StanceHandlers, grounded_reply_text
 from cat_ai.runtime.turn_control import TurnControl
 from cat_ai.runtime.turn_types import (
     CONTINUE_TURN,
@@ -86,12 +83,9 @@ from cat_ai.runtime.turn_types import (
     PerceptionResult,
     TurnContext,
     TurnState,
-    WorkerDeliberation,
-    WorkerReentryAdmission,
-    WorkerReentryContext,
-    WorkerTurnContext,
 )
 from cat_ai.runtime.wiring import build_engine_components
+from cat_ai.runtime.worker_reentry import WorkerReentry
 from cat_ai.schemas.common import (
     CapturePolicy,
     ContextBundle,
@@ -99,38 +93,21 @@ from cat_ai.schemas.common import (
     InformationLabel,
     PermissionTier,
     ReminderDeliveryState,
-    to_utc_iso,
 )
 from cat_ai.schemas.executive import (
-    AskConfirmOutput,
-    ExecuteToolsOutput,
-    GoalRecord,
-    ObserveOnlyOutput,
     OutgoingAction,
-    RespondOutput,
 )
 from cat_ai.schemas.perception import FullParseLLMOutput, InternalEvent, Percept
 from cat_ai.schemas.state import SituationalState, WatchItem
 from cat_ai.security.context_assembler import (
-    FAIL_CLOSED_SCOPE,
-    assemble_context_bundle,
-    combine_labels,
-    goal_visible_to_audience,
-    label_not_expired,
     label_permits_persistence,
-    label_permitted_for_audience,
     owner_scoped_observation_label,
-    untrusted_worker_floor,
 )
 from cat_ai.security.efference_labels import compute_efference_label
 from cat_ai.security.policy import (
     SecurityPolicyEngine,
-    add_label_taint,
-    audience_capped_read_tier,
-    compute_turn_taint,
     evaluate_stream_scopes,
     is_sender_admitted_for_turn,
-    is_sender_admitted_to_stream,
 )
 from cat_ai.state.attention_agenda import AttentionAgendaManager
 from cat_ai.state.world_state import WindowTurn, WorldStateManager
@@ -139,11 +116,6 @@ from cat_ai.workers import (
     ResearchWorker,
     WorkerRunner,
     WorkerToolset,
-)
-from cat_ai.workers.base import (
-    SubmittedWorkerJob,
-    WorkerExecutionRecord,
-    wrap_untrusted_external_data,
 )
 
 logger = logging.getLogger(__name__)
@@ -250,6 +222,26 @@ class CognitiveEngine:
             turns=self._turns,
         )
         self._goal_context = GoalContextRenderer(goals=self.goals)
+        # The goal-operation bridge and the forget flow (C11).
+        self._goal_ops = GoalOps(
+            goals=self.goals,
+            policy=self.policy,
+            privacy=self.privacy,
+            actions=self.actions,
+            workers=self.workers,
+            personal_mcp=self.personal_mcp,
+            turns=self._turns,
+            goal_handoff_confidence=self._goal_handoff_confidence,
+        )
+        self._forget = ForgetFlow(
+            world_state=self.world_state,
+            store=self.store,
+            privacy=self.privacy,
+            output=self.output,
+            inference_queue=self.inference_queue,
+            last_event_by_stream=self._last_event_by_stream,
+            evict_ram_ids=self._evict_ram_ids,
+        )
         # Foreground lanes (C9). Each gets explicit components and the engine operations it uses;
         # the watch lane comes first because perception hands private watch matches to it.
         self._watch_lane = PrivateWatchLane(
@@ -263,7 +255,7 @@ class CognitiveEngine:
             allowed_scopes_for_stream=self._allowed_scopes_for_stream,
             deliberate=self._deliberation.deliberate,
             render_goal_context=self._goal_context.render_goal_context,
-            update_goal_status=self._update_goal_status,
+            update_goal_status=self._goal_ops.update_goal_status,
             grounded_reply_text=grounded_reply_text,
         )
         self._control = ControlLane(
@@ -281,7 +273,7 @@ class CognitiveEngine:
             goal_handoff_confidence=self._goal_handoff_confidence,
             use_monotonic_latch=use_monotonic_latch,
             allowed_scopes_for_stream=self._allowed_scopes_for_stream,
-            update_goal_status=self._update_goal_status,
+            update_goal_status=self._goal_ops.update_goal_status,
         )
         self._perception = PerceptionTurn(
             config=self.config,
@@ -301,7 +293,7 @@ class CognitiveEngine:
             last_event_by_stream=self._last_event_by_stream,
             untrusted_retention_days=self._untrusted_retention_days,
             allowed_scopes_for_stream=self._allowed_scopes_for_stream,
-            handle_forget_request=self._handle_forget_request,
+            handle_forget_request=self._forget.handle_forget_request,
         )
         # The executive turn and stance dispatch (C10).
         self._executive_turn = ExecutiveTurn(
@@ -318,8 +310,8 @@ class CognitiveEngine:
             deliberation=self._deliberation,
             goal_context=self._goal_context,
             allowed_scopes_for_stream=self._allowed_scopes_for_stream,
-            apply_goal_ops=self._apply_goal_ops,
-            apply_cancel_handles=self._apply_cancel_handles,
+            apply_goal_ops=self._goal_ops.apply_goal_ops,
+            apply_cancel_handles=self._goal_ops.apply_cancel_handles,
         )
         self._stances = StanceHandlers(
             world_state=self.world_state,
@@ -334,64 +326,37 @@ class CognitiveEngine:
             goal_handoff_confidence=self._goal_handoff_confidence,
             deliberation=self._deliberation,
             goal_context=self._goal_context,
-            update_goal_status=self._update_goal_status,
-            release_stranded_worker_goal=self._release_stranded_worker_goal,
+            update_goal_status=self._goal_ops.update_goal_status,
+            release_stranded_worker_goal=self._goal_ops.release_stranded_worker_goal,
+        )
+        # Worker re-entry (C11).
+        self._worker_reentry = WorkerReentry(
+            config=self.config,
+            world_state=self.world_state,
+            store=self.store,
+            policy=self.policy,
+            goals=self.goals,
+            privacy=self.privacy,
+            mcp=self.mcp,
+            workers=self.workers,
+            output=self.output,
+            turns=self._turns,
+            goal_handoff_confidence=self._goal_handoff_confidence,
+            untrusted_retention_days=self._untrusted_retention_days,
+            deliberation=self._deliberation,
+            goal_context=self._goal_context,
+            allowed_scopes_for_stream=self._allowed_scopes_for_stream,
+            update_goal_status=self._goal_ops.update_goal_status,
+            release_stranded_worker_goal=self._goal_ops.release_stranded_worker_goal,
         )
         self.bus.subscribe_percepts(self._on_percept)
         self.bus.subscribe_internal(self._on_internal_event)
         self.bus.subscribe_control(self._control.on_control_signal)
 
-    def _untrusted_worker_floor(self, now: datetime) -> InformationLabel:
-        """Build dynamic untrusted research floor bound to configured untrusted retention days."""
-        return untrusted_worker_floor(now, self._untrusted_retention_days)
-
     async def wait_idle(self) -> None:
         """Await completion of all pending turn tasks and active Slot 2 worker jobs."""
         await self._turns.wait_idle(self.workers)
 
-    async def _update_goal_status(
-        self,
-        goal_id: UUID,
-        status: Literal[
-            "active",
-            "awaiting_worker",
-            "awaiting_confirmation",
-            "completed",
-            "cancelled",
-            "superseded",
-        ],
-        *,
-        bump_version: bool = False,
-        expected_version: int | None = None,
-        now: datetime | None = None,
-    ) -> GoalRecord | None:
-        """Transition goal status via CAS and prune handoff confidence on terminal transitions."""
-        updated = await self.goals.update_status(
-            goal_id,
-            status,
-            bump_version=bump_version,
-            expected_version=expected_version,
-            now=now,
-        )
-        if status in ("completed", "cancelled", "superseded"):
-            self._goal_handoff_confidence.pop(goal_id, None)
-        return updated
-
-    async def _release_stranded_worker_goal(
-        self, goal_id: UUID, *, expected_version: int, now: datetime
-    ) -> None:
-        """
-        R-WK1 / D-I: an exit dropped this goal's worker work without ending the goal, so CAS it
-        from `awaiting_worker` back to `active` (version bump, no active job). Skipped while
-        closing: the next start releases every reloaded `awaiting_worker` goal instead.
-        """
-        if self._turns.closing:
-            return
-        released = await self.goals.release_stranded_worker_goal(
-            goal_id, expected_version=expected_version, now=now
-        )
-        if released is not None:
-            self._goal_handoff_confidence.pop(goal_id, None)
             # TODO(D-I): tell the owner privately that the work was dropped. Deferred in this
             # phase (docs/REMAINING_WORK.md §4).
 
@@ -505,7 +470,7 @@ class CognitiveEngine:
             await self._turns.cancel_tasks()
 
             await self.personal_mcp.aclose()
-            if self.store._conn is not None:
+            if self.store.is_open:
                 await self.world_state.persist_all_situations()
         finally:
             try:
@@ -597,7 +562,7 @@ class CognitiveEngine:
             self._turns.abort_stream_turns(stream_id)
             await self.output.invalidate_stream(stream_id, reason="stream_config_changed")
             self.inference_queue.evict_resident_cache()
-        if self.store._conn is not None:
+        if self.store.is_open:
             await self.world_state.persist_situation(stream_id)
         return new_sit
 
@@ -614,7 +579,7 @@ class CognitiveEngine:
             if entry.stream_id == stream_id:
                 candidates[rid] = entry
 
-        if self.store._conn is not None:
+        if self.store.is_open:
             for row in await self.store.list_due_reminders_for_recovery():
                 if row.stream_id != stream_id or row.reminder_id in candidates:
                     continue
@@ -650,36 +615,7 @@ class CognitiveEngine:
 
     async def forget_last_in_stream(self, stream_id: str, count: int = 1) -> PurgeReport:
         """Purge the most recent `count` non-efference events (SQLite + RAM) in `stream_id`."""
-        if count <= 0:
-            return await self.privacy.purge_events([])
-        targets = await self.store.recent_non_efference_event_ids(stream_id, limit=count)
-        if not targets:
-            evs = self._last_event_by_stream.get(stream_id, [])
-            targets = list(evs[-count:])
-
-        ram_ids: set[str] = set()
-        if not targets:
-            window_turns = self.world_state.get_recent_turns(
-                stream_id, limit=20, include_expired=True
-            )
-            human_indices = [
-                idx for idx, t in enumerate(window_turns) if not t.is_efference_copy
-            ]
-            for idx in human_indices[-count:]:
-                ram_ids.add(window_turns[idx].event_id)
-                for later in window_turns[idx + 1 :]:
-                    if not later.is_efference_copy:
-                        break
-                    ram_ids.add(later.event_id)
-            if not ram_ids:
-                ram_ids = {t.event_id for t in window_turns[-count:]}
-
-        report = await self.privacy.purge_events(targets)
-        if ram_ids:
-            self._evict_ram_ids(ram_ids)
-        await self.output.invalidate_stream(stream_id, reason="privacy_purge")
-        self.inference_queue.evict_resident_cache()
-        return report
+        return await self._forget.forget_last_in_stream(stream_id, count)
 
     # ------------------------------------------------------------------
     # Concurrent Interrupt-Capable Ingress (`submit_percept`) & Main Loop
@@ -982,256 +918,12 @@ class CognitiveEngine:
             recent_turns=recent_turns,
         )
 
-    async def _handle_forget_request(
-        self,
-        *,
-        percept: Percept,
-        sit: SituationalState,
-        ident: ResolvedIdentity,
-        parsed: FullParseLLMOutput,
-        allowed_scopes: tuple[str, ...],
-        vis_scope: str,
-        forget_event_id: str,
-        was_persisted_to_stm: bool,
-    ) -> OutgoingAction | None:
-        """
-        Always-ephemeral, direct-authorship-authorized forget command handler (HIGH-2, CRITICAL-1, P4, P5):
-        - NEVER persists forget command text or candidate secrets to SQLite on ANY branch.
-        - ALWAYS evicts `forget_event_id` from RAM before returning (matched, unmatched, denied, low-conf).
-        - Resolves roots across STM FTS5 + surviving LTM via `PrivacyManager.resolve_forget_targets`
-          and authorizes roots strictly via `PrivacyManager.authorize_forget_roots`.
-        """
-        ephemeral_status_label = InformationLabel(
-            visibility_constraints=(vis_scope,),
-            capture_policy=CapturePolicy.NO_STORE,
-            provenance="system_internal",
-            context_tainted=False,
-            retention_class="derived",
-            content_expires_at=None,
-            source_ids=(),
-        )
-        try:
-            # Defensively purge the forget command itself if non-regex wording persisted it earlier
-            if was_persisted_to_stm:
-                await self.privacy.purge_events([forget_event_id], now=percept.timestamp)
-
-            if ident.person_id is None or ident.identity_confidence < 0.80:
-                return await self.output.emit(
-                    trace_id=percept.trace_id,
-                    goal_id=uuid4(),
-                    target_stream_id=percept.stream_id,
-                    text=(
-                        "I can't verify your identity strongly enough to delete records, so nothing was removed."
-                    ),
-                    visibility_scope=vis_scope,
-                    persist_efference=False,
-                    label=ephemeral_status_label,
-                    expected_audience_revision=sit.audience_revision,
-                    now=percept.timestamp,
-                )
-
-            is_verified_owner = (
-                ident.permission_tier == PermissionTier.OWNER and ident.identity_confidence >= 0.90
-            )
-            search_queries = [
-                q.strip()
-                for q in (*parsed.memory_queries, *parsed.mentioned_entities)
-                if q and q.strip()
-            ]
-
-            # 1. Resolve authorized DB roots across live STM AND surviving LTM source_anchors!
-            db_root_ids = await self.privacy.resolve_forget_targets(
-                queries=search_queries,
-                actor_person_id=ident.person_id,
-                actor_permission=ident.permission_tier,
-                actor_confidence=ident.identity_confidence,
-                allowed_visibility_scopes=allowed_scopes,
-                stream_id=percept.stream_id,
-            )
-            db_root_ids = [rid for rid in db_root_ids if rid != forget_event_id]
-
-            # 2. Scan RAM window turns (for NO_STORE ephemeral turns) with direct authorship only
-            ram_evict_ids: set[str] = set()
-            unauthorized_hit_seen = False
-            window_turns = self.world_state.get_recent_turns(
-                percept.stream_id, limit=20, now=percept.timestamp, include_expired=True
-            )
-
-            def _is_direct_ram_author(turn: WindowTurn, idx: int) -> bool:
-                if is_verified_owner:
-                    return True
-                if not turn.is_efference_copy:
-                    return turn.speaker_person_id == ident.person_id
-                # Efference copy in RAM: allow only if immediate preceding human turn was authored by speaker
-                for prev in reversed(window_turns[:idx]):
-                    if not prev.is_efference_copy:
-                        return prev.speaker_person_id == ident.person_id
-                return False
-
-            if search_queries:
-                def _query_matches_text(q: str, low_text: str) -> bool:
-                    toks = [tok for tok in q.lower().split() if len(tok) > 1]
-                    if toks:
-                        return all(tok in low_text for tok in toks)
-                    stripped = q.lower().strip()
-                    if not stripped:
-                        return False
-                    return re.search(rf"(?<!\w){re.escape(stripped)}(?!\w)", low_text) is not None
-
-                for idx, t in enumerate(window_turns):
-                    if t.event_id == forget_event_id or t.event_id in db_root_ids:
-                        continue
-                    if any(_query_matches_text(q, t.content.lower()) for q in search_queries):
-                        if _is_direct_ram_author(t, idx):
-                            ram_evict_ids.add(t.event_id)
-                        else:
-                            unauthorized_hit_seen = True
-
-                # Check if SQLite had unauthorized matches when nothing authorized matched
-                if not db_root_ids and not ram_evict_ids and not unauthorized_hit_seen:
-                    for q in search_queries:
-                        hits = await self.store.search_stm_fts(
-                            query=q,
-                            allowed_visibility_scopes=allowed_scopes,
-                            limit=10,
-                            require_all_tokens=True,
-                        )
-                        if any(
-                            h.stream_id == percept.stream_id and h.event_id != forget_event_id
-                            for h in hits
-                        ):
-                            unauthorized_hit_seen = True
-                            break
-            else:
-                # Bare "forget that" fallback for NO_STORE RAM-only streams
-                if not db_root_ids:
-                    ram_recent = [
-                        (idx, t)
-                        for idx, t in enumerate(window_turns[-12:])
-                        if t.event_id != forget_event_id and not t.is_efference_copy
-                    ]
-                    if is_verified_owner and ram_recent:
-                        ram_evict_ids.add(ram_recent[-1][1].event_id)
-                    else:
-                        own_ram = [
-                            t for _, t in ram_recent if t.speaker_person_id == ident.person_id
-                        ]
-                        if own_ram:
-                            ram_evict_ids.add(own_ram[-1].event_id)
-                        elif ram_recent:
-                            unauthorized_hit_seen = True
-
-                if not db_root_ids and not ram_evict_ids and not unauthorized_hit_seen:
-                    recent_db = await self.store.recent_stm_events(
-                        stream_id=percept.stream_id,
-                        allowed_visibility_scopes=allowed_scopes,
-                        limit=12,
-                    )
-                    if any(
-                        e.event_id != forget_event_id and not e.is_efference_copy for e in recent_db
-                    ):
-                        unauthorized_hit_seen = True
-
-            # Also evict immediately following AI efference copy turn(s) in RAM for forgotten human turns
-            forgotten_human_ids = set(db_root_ids) | (ram_evict_ids - {forget_event_id})
-            for idx, turn in enumerate(window_turns):
-                if turn.is_efference_copy or turn.event_id not in forgotten_human_ids:
-                    continue
-                for later in window_turns[idx + 1 :]:
-                    if not later.is_efference_copy:
-                        break
-                    ram_evict_ids.add(later.event_id)
-
-            if not db_root_ids and not ram_evict_ids:
-                if unauthorized_hit_seen:
-                    msg = (
-                        "You can only forget your own messages, so I didn't remove anyone else's records."
-                    )
-                else:
-                    msg = "I couldn't find an authorized matching message in this stream to forget."
-                return await self.output.emit(
-                    trace_id=percept.trace_id,
-                    goal_id=uuid4(),
-                    target_stream_id=percept.stream_id,
-                    text=msg,
-                    visibility_scope=vis_scope,
-                    persist_efference=False,
-                    label=ephemeral_status_label,
-                    expected_audience_revision=sit.audience_revision,
-                    now=percept.timestamp,
-                )
-
-            # Enforce direct authorization one final time before committing purge
-            authorized_roots = (
-                await self.privacy.authorize_forget_roots(
-                    db_root_ids,
-                    actor_person_id=ident.person_id,
-                    actor_permission=ident.permission_tier,
-                    actor_confidence=ident.identity_confidence,
-                )
-                if db_root_ids
-                else []
-            )
-            # Capture non-content metadata (speaker + timestamp) for audit receipt before wiping
-            root_meta_desc: list[str] = []
-            if authorized_roots:
-                ph = ",".join("?" for _ in authorized_roots)
-                async with self.store.read_conn.execute(
-                    f"SELECT speaker_person_id, event_timestamp FROM short_term_events WHERE event_id IN ({ph})",
-                    authorized_roots,
-                ) as cur:
-                    for spk, ets in await cur.fetchall():
-                        root_meta_desc.append(f"{spk or 'unknown'} ({str(ets)[:19]}Z)")
-                if not root_meta_desc:
-                    async with self.store.read_conn.execute(
-                        f"SELECT author_person_id, created_at FROM source_anchors WHERE source_id IN ({ph})",
-                        authorized_roots,
-                    ) as cur:
-                        for spk, cts in await cur.fetchall():
-                            root_meta_desc.append(f"{spk or 'unknown'} ({str(cts)[:19]}Z)")
-
-            report = await self.privacy.purge_events(authorized_roots, now=percept.timestamp)
-            if ram_evict_ids:
-                self._evict_ram_ids(ram_evict_ids)
-
-            # Invalidate active streams and clear resident KV cache slots after purge!
-            await self.output.invalidate_stream(percept.stream_id, reason="privacy_purge")
-            self.inference_queue.evict_resident_cache()
-
-            ephemeral_only_count = len(ram_evict_ids - {forget_event_id} - set(authorized_roots))
-            total_msgs = len(authorized_roots) + ephemeral_only_count
-            desc_parts = list(root_meta_desc) or (
-                [f"{len(authorized_roots)} persisted root(s)"] if authorized_roots else []
-            )
-            if ephemeral_only_count:
-                desc_parts.append("ephemeral RAM turn(s)")
-            summary = ", ".join(desc_parts) or "matched item(s)"
-            return await self.output.emit(
-                trace_id=percept.trace_id,
-                goal_id=uuid4(),
-                target_stream_id=percept.stream_id,
-                text=(
-                    f"Forgotten {total_msgs} message(s) [{summary}]: removed {report.stm_purged} "
-                    f"event(s), {report.fts_deleted} search entries, {report.reminders_purged} "
-                    f"reminder(s), and {report.traces_purged} trace rows."
-                ),
-                visibility_scope=vis_scope,
-                persist_efference=False,
-                label=ephemeral_status_label,
-                expected_audience_revision=sit.audience_revision,
-                now=percept.timestamp,
-            )
-        finally:
-            # ALWAYS evict forget command from RAM on EVERY branch (matched, unmatched, denied, low-conf)!
-            self.world_state.evict_ids({forget_event_id})
-            self.privacy.add_to_purge_fence({forget_event_id})
-
     async def _on_percept(self, percept: Percept) -> None:
         await self.handle_percept(percept)
 
     async def _on_internal_event(self, event: InternalEvent) -> None:
         if event.cause == "worker_completed":
-            await self._handle_worker_completed(event)
+            await self._worker_reentry.handle_completed(event)
             return
         if event.cause == "belief_conflict_detected":
             self._handle_belief_conflict_detected(event)
@@ -1279,7 +971,7 @@ class CognitiveEngine:
 
             # Revalidate DB reminder state if persisted (never publish cancelled/purged/delivered!)
             is_eph_rem = bool(event.payload.get("ephemeral", False))
-            if rem_id and not is_eph_rem and self.store._conn is not None:
+            if rem_id and not is_eph_rem and self.store.is_open:
                 rem_row = await self.store.get_reminder(str(rem_id))
                 if rem_row is None or rem_row.status not in (
                     ReminderDeliveryState.DUE.value,
@@ -1333,7 +1025,7 @@ class CognitiveEngine:
 
             # Compute earliest retention expiry across source events (if any) for derived efference (P5)
             earliest_exp: datetime | None = None
-            if src_ids and self.store._conn is not None:
+            if src_ids and self.store.is_open:
                 ph = ",".join("?" for _ in src_ids)
                 async with self.store.read_conn.execute(
                     f"SELECT retention_expires_at FROM short_term_events WHERE event_id IN ({ph}) "
@@ -1428,1101 +1120,3 @@ class CognitiveEngine:
             stream_id,
             len(assertion_ids),
         )
-
-    async def _handle_worker_completed(self, event: InternalEvent) -> None:
-        """
-        Fail-closed Slot 1 Executive re-entry for `InternalEvent(cause="worker_completed")`
-        (ARCHITECTURE.md v2.3 §3.2, §6.1-6.4, §9; Phase 2 Contracts C4.3, C7.1, C9.5).
-        """
-        if self._turns.closing:
-            return
-        payload = event.payload or {}
-        raw_job_id_str = str(payload.get("job_id") or "").strip()
-        raw_worker_name = str(payload.get("worker") or "").strip()
-        goal_id = event.goal_id
-        event_goal_version = event.goal_version
-        stream_id = event.stream_id
-
-        if (
-            not raw_job_id_str
-            or goal_id is None
-            or event_goal_version is None
-            or not stream_id
-            or raw_worker_name not in ("research", "coding")
-        ):
-            return
-
-        try:
-            job_uuid = UUID(raw_job_id_str)
-        except ValueError:
-            return
-
-        now = event.created_at
-
-        async with self._turns.stream_lock(stream_id):
-            if self._turns.closing:
-                return
-
-            # H1 + L1-P2: Authoritative one-shot claim against code-owned WorkerRunner
-            # completed registry. Fails closed on unknown, in-flight, already-consumed,
-            # suppressed, fenced, or mismatched jobs.
-            claimed: tuple[SubmittedWorkerJob, WorkerExecutionRecord] | None = (
-                self.workers.claim_completed_job(
-                    job_uuid,
-                    goal_id=goal_id,
-                    goal_version=event_goal_version,
-                    stream_id=stream_id,
-                    worker=raw_worker_name,
-                )
-            )
-            if claimed is None:
-                return
-
-            submitted, exec_record = claimed
-            worker_result = exec_record.result
-            job_id_str = str(submitted.job_id)
-
-            # Derive ALL worker metadata & output strictly from (submitted, exec_record) — never payload!
-            worker_name = submitted.worker
-            status = worker_result.status
-            worker_label = exec_record.label
-            summary = worker_result.summary or ""
-            structured_data = (
-                dict(worker_result.structured_data)
-                if isinstance(worker_result.structured_data, dict)
-                else {}
-            )
-            verbatim_block: str | None = (
-                worker_result.verbatim_block
-                if (worker_name == "coding" and isinstance(worker_result.verbatim_block, str))
-                else None
-            )
-            error_text = worker_result.error or ""
-            handoff_audience_revision = submitted.audience_revision
-            trace_id = submitted.trace_id
-            submitted_owner_person_id = submitted.owner_person_id
-
-            try:
-                wctx = WorkerTurnContext(
-                    event=event,
-                    goal_id=goal_id,
-                    event_goal_version=event_goal_version,
-                    stream_id=stream_id,
-                    job_uuid=job_uuid,
-                    now=now,
-                    submitted=submitted,
-                    worker_result=worker_result,
-                    job_id_str=job_id_str,
-                    worker_name=worker_name,
-                    status=status,
-                    worker_label=worker_label,
-                    summary=summary,
-                    structured_data=structured_data,
-                    verbatim_block=verbatim_block,
-                    error_text=error_text,
-                    handoff_audience_revision=handoff_audience_revision,
-                    trace_id=trace_id,
-                    submitted_owner_person_id=submitted_owner_person_id,
-                )
-                adm = await self._wk_validate_reentry(wctx)
-                if adm is None:
-                    return
-                wrc = await self._wk_build_reentry_context(wctx, adm)
-                if wrc is None:
-                    return
-
-
-                turn_abort = asyncio.Event()
-                self._turns.register_turn_abort(stream_id, turn_abort, owner_person_id=adm.owner_person_id)
-                self._turns.register_goal_abort(goal_id, turn_abort)
-
-                async def _goal_still_active_for_reentry() -> GoalRecord | None:
-                    if (
-                        self._turns.closing
-                        or turn_abort.is_set()
-                        or self.privacy.any_parent_fenced(wrc.fence_check_ids)
-                        or self.world_state.get_situation(stream_id).audience_revision
-                        != handoff_audience_revision
-                    ):
-                        return None
-                    live_goal = (
-                        self.goals.get_goal(goal_id)
-                        if adm.is_goal_ephemeral
-                        else await self.goals.refresh_goal_from_store(goal_id)
-                    )
-                    if (
-                        live_goal is None
-                        or live_goal.status not in ACTIVE_GOAL_STATUSES
-                        or live_goal.goal_version != event_goal_version
-                    ):
-                        return None
-                    return live_goal
-
-                try:
-                    wd = await self._wk_deliberate(
-                        wctx,
-                        adm,
-                        wrc,
-                        turn_abort=turn_abort,
-                        _goal_still_active_for_reentry=_goal_still_active_for_reentry,
-                    )
-                    if wd is None:
-                        return
-                    await self._wk_dispatch(
-                        wctx,
-                        adm,
-                        wrc,
-                        wd,
-                        turn_abort=turn_abort,
-                        _goal_still_active_for_reentry=_goal_still_active_for_reentry,
-                    )
-                finally:
-                    self._turns.unregister_goal_abort(goal_id, turn_abort)
-                    self._turns.unregister_turn_abort(stream_id, turn_abort)
-            finally:
-                await self.goals.remove_active_worker_job(goal_id, job_uuid)
-                # R-WK1: every exit above that drops this job's result (audience or expiry
-                # checks, re-entry liveness abort) leaves the goal `awaiting_worker` at the
-                # job's version; a delivered re-entry has already moved it on, so this CAS fails.
-                await self._release_stranded_worker_goal(
-                    goal_id, expected_version=event_goal_version, now=now
-                )
-                if self.goals.get_goal(goal_id) is None:
-                    self._goal_handoff_confidence.pop(goal_id, None)
-
-    async def _wk_validate_reentry(
-        self, wctx: WorkerTurnContext
-    ) -> WorkerReentryAdmission | None:
-        """
-        Worker re-entry phase 1, authoritative validation: job bookkeeping, cancellation and
-        expiry, fences, the live goal and its version, the combined label, the audience
-        revision, the owner, stream admission and audience visibility. `None` ends the re-entry.
-        """
-        await self.goals.remove_active_worker_job(wctx.goal_id, wctx.job_uuid)
-
-        if wctx.status == "cancelled" or not label_not_expired(wctx.worker_label, now=wctx.now):
-            return
-
-        goal_src_ids = list(self.goals.source_events_for_goal(wctx.goal_id))
-        is_goal_ephemeral = self.goals.is_ephemeral(wctx.goal_id)
-        if not is_goal_ephemeral and self.store._conn is not None:
-            goal_src_ids.extend(await self.store.list_parent_events_for_node(str(wctx.goal_id)))
-        goal_src_ids = list(dict.fromkeys(s for s in goal_src_ids if s))
-
-        pre_fence_ids = [
-            wctx.job_id_str,
-            str(wctx.goal_id),
-            *wctx.submitted.handoff_label.source_ids,
-            *wctx.worker_label.source_ids,
-            *goal_src_ids,
-        ]
-        if self.privacy.any_parent_fenced(pre_fence_ids):
-            return
-
-        goal = (
-            self.goals.get_goal(wctx.goal_id)
-            if is_goal_ephemeral
-            else await self.goals.refresh_goal_from_store(wctx.goal_id)
-        )
-        if (
-            goal is None
-            or goal.status != "awaiting_worker"
-            or goal.goal_version != wctx.event_goal_version
-            or goal.stream_id != wctx.stream_id
-        ):
-            return
-
-        if (
-            wctx.submitted_owner_person_id is not None
-            and goal.owner_person_id is not None
-            and wctx.submitted_owner_person_id != goal.owner_person_id
-        ):
-            return
-        owner_person_id = (
-            wctx.submitted_owner_person_id
-            if wctx.submitted_owner_person_id is not None
-            else goal.owner_person_id
-        )
-
-        # H1 + H2: Combine authoritative handoff_label, worker_label, goal.label, and
-        # dynamic Decision 1 untrusted floor (with concrete content_expires_at <= 1d).
-        label_inputs: list[InformationLabel] = [
-            wctx.submitted.handoff_label,
-            wctx.worker_label,
-            goal_label_or_floor(goal),
-        ]
-        if (
-            wctx.worker_name == "research"
-            or wctx.worker_result.provenance == "external_untrusted"
-            or wctx.worker_label.provenance == "external_untrusted"
-            or wctx.submitted.handoff_label.provenance == "external_untrusted"
-        ):
-            label_inputs.append(self._untrusted_worker_floor(wctx.now))
-        effective_label = combine_labels(label_inputs, retention_class="derived")
-
-        sit = self.world_state.get_situation(wctx.stream_id)
-        if sit.audience_revision != wctx.handoff_audience_revision:
-            return
-        if (
-            goal.audience_revision is not None
-            and sit.audience_revision != goal.audience_revision
-        ):
-            return
-
-        owner_person = (
-            await self.store.get_person(owner_person_id)
-            if owner_person_id is not None
-            else None
-        )
-        owner_tier = (
-            owner_person.permission_tier
-            if owner_person is not None
-            else PermissionTier.UNTRUSTED
-        )
-        owner_display = (
-            owner_person.display_name
-            if owner_person is not None
-            else (owner_person_id or "Unknown")
-        )
-        if wctx.goal_id not in self._goal_handoff_confidence:
-            return
-        owner_confidence = self._goal_handoff_confidence[wctx.goal_id]
-
-        recent_before_raw = self.world_state.get_recent_turns(wctx.stream_id, limit=8, now=wctx.now)
-        allowed_scopes = await self._allowed_scopes_for_stream(
-            sit,
-            current_speaker_id=owner_person_id,
-            current_speaker_tier=owner_tier,
-            current_speaker_confidence=owner_confidence,
-            recent_turns=recent_before_raw,
-        )
-        if not is_sender_admitted_to_stream(
-            sit,
-            speaker_person_id=owner_person_id,
-            identity_confidence=owner_confidence,
-        ):
-            return
-        if not goal_visible_to_audience(goal, allowed_scopes):
-            return
-        if not label_permitted_for_audience(effective_label, allowed_scopes):
-            return
-        if not label_not_expired(effective_label, now=wctx.now):
-            return
-
-        return WorkerReentryAdmission(
-            goal_src_ids=goal_src_ids,
-            is_goal_ephemeral=is_goal_ephemeral,
-            goal=goal,
-            owner_person_id=owner_person_id,
-            effective_label=effective_label,
-            sit=sit,
-            owner_tier=owner_tier,
-            owner_display=owner_display,
-            owner_confidence=owner_confidence,
-            recent_before_raw=recent_before_raw,
-            allowed_scopes=allowed_scopes,
-        )
-
-    async def _wk_build_reentry_context(
-        self, wctx: WorkerTurnContext, adm: WorkerReentryAdmission
-    ) -> WorkerReentryContext | None:
-        """
-        Worker re-entry phase 2, re-entry context: the (wrapped) worker result, the resume
-        bundle and goal blocks, taint, snapshot, grants, dependency and exposure IDs, the fence
-        check, trace policy and anchor, and the budget. `None` ends the re-entry.
-        """
-        is_untrusted_worker = (
-            wctx.worker_name == "research"
-            or adm.effective_label.provenance == "external_untrusted"
-            or adm.effective_label.context_tainted
-        )
-        body_lines = [
-            f"worker={wctx.worker_name} status={wctx.status} provenance={adm.effective_label.provenance}",
-            f"goal_summary={adm.goal.summary}",
-        ]
-        if wctx.summary:
-            body_lines.append(f"summary={wctx.summary}")
-        if wctx.structured_data:
-            body_lines.append(
-                "structured_data="
-                + json.dumps(wctx.structured_data, ensure_ascii=False, sort_keys=True, default=str)
-            )
-        if wctx.error_text:
-            body_lines.append(f"error={wctx.error_text}")
-        if wctx.verbatim_block is not None:
-            body_lines.append(
-                "(coding worker returned a verbatim_block that will be delivered verbatim)"
-            )
-        raw_worker_body = "\n".join(body_lines)
-        if is_untrusted_worker:
-            worker_result_block = (
-                f"Worker `{wctx.worker_name}` completed (status={wctx.status}, UNTRUSTED EXTERNAL DATA):\n"
-                f"{wrap_untrusted_external_data(raw_worker_body)}"
-            )
-        else:
-            worker_result_block = (
-                f"Worker `{wctx.worker_name}` completed (status={wctx.status}):\n{raw_worker_body}"
-            )
-
-        recent_admitted = self.world_state.get_recent_turns(
-            wctx.stream_id, limit=8, allowed_scopes=adm.allowed_scopes, now=wctx.now
-        )
-        window_fragments = tuple(
-            ContextFragment(
-                fragment_id=t.event_id,
-                kind="window_turn",
-                content=f"{t.speaker_label}: {t.content}",
-                label=t.effective_label,
-            )
-            for t in recent_admitted
-        )
-        worker_frag = ContextFragment(
-            fragment_id=wctx.job_id_str or str(wctx.event.event_id),
-            kind="worker_result",
-            content=worker_result_block,
-            label=adm.effective_label,
-        )
-        goal_allows_no_store = (
-            adm.is_goal_ephemeral
-            or adm.sit.capture_policy == CapturePolicy.NO_STORE
-            or not label_permits_persistence(adm.effective_label)
-        )
-        # R-IF1: the re-entry prompt's goal / confirmation text is labelled context.
-        worker_goal_frags = self.goals.context_fragments(
-            wctx.stream_id, allowed_scopes=adm.allowed_scopes, now=wctx.now
-        )
-        resume_bundle, _ = assemble_context_bundle(
-            purpose="worker_completed_reentry",
-            situation=adm.sit,
-            allowed_scopes=adm.allowed_scopes,
-            fragments=[worker_frag, *window_fragments, *worker_goal_frags],
-            allow_no_store=goal_allows_no_store,
-            now=wctx.now,
-        )
-        worker_handle_map, goals_block, pending_conf_block = self._goal_context.render_goal_context(
-            wctx.stream_id, bundle=resume_bundle, allowed_scopes=adm.allowed_scopes, now=wctx.now
-        )
-        if not any(f.kind == "worker_result" for f in resume_bundle.fragments):
-            return
-        if not (
-            label_permitted_for_audience(resume_bundle.effective_label, adm.allowed_scopes)
-            and label_not_expired(resume_bundle.effective_label, now=wctx.now)
-        ):
-            return
-
-        admitted_window_lines = tuple(
-            f.content for f in resume_bundle.fragments if f.kind == "window_turn"
-        )
-        context_tainted, taint_sources = compute_turn_taint(
-            recent_turns=adm.recent_before_raw,
-            speaker_permission=adm.owner_tier,
-            identity_confidence=adm.owner_confidence,
-            has_untrusted_worker=(
-                wctx.worker_name == "research"
-                or adm.effective_label.provenance == "external_untrusted"
-            ),
-            has_untrusted_memory=resume_bundle.effective_label.context_tainted,
-        )
-        context_tainted, taint_sources = add_label_taint(
-            context_tainted,
-            taint_sources,
-            label_tainted=adm.effective_label.context_tainted,
-            source="worker_output_tainted",
-        )
-
-        owner_ident = ResolvedIdentity(
-            person_id=adm.owner_person_id,
-            display_name=adm.owner_display,
-            permission_tier=adm.owner_tier,
-            identity_confidence=adm.owner_confidence,
-        )
-        effective_read_tier = audience_capped_read_tier(
-            sit=adm.sit,
-            ident=owner_ident,
-            allowed_scopes=adm.allowed_scopes,
-            recent_turns=adm.recent_before_raw,
-        )
-
-        _can_read_entity = self.policy.entity_read_filter(
-            permission_tier=effective_read_tier, speaker_person_id=adm.owner_person_id
-        )
-
-        snapshot = self.world_state.format_present_snapshot(
-            wctx.stream_id, now=wctx.now, entity_filter=_can_read_entity
-        )
-        active_grants = [
-            g
-            for g in adm.goal.preapproved_actions
-            if g.revoked_at is None
-            and g.remaining_uses > 0
-            and g.goal_version == adm.goal.goal_version
-            and (g.expires_at is None or g.expires_at > wctx.now)
-        ]
-        if active_grants:
-            grant_lines = [
-                f"  - {g.tool_name}({json.dumps(g.arguments, sort_keys=True)}) "
-                f"[remaining_uses={g.remaining_uses}]"
-                for g in active_grants
-            ]
-            goals_block = (
-                f"{goals_block}\nActive goal frozen PreApprovedActions:\n"
-                + "\n".join(grant_lines)
-            )
-
-        primary_source_event_id = adm.goal_src_ids[0] if adm.goal_src_ids else None
-        resume_source_ids = list(
-            dict.fromkeys(
-                [
-                    *adm.goal_src_ids,
-                    *adm.effective_label.source_ids,
-                    *resume_bundle.effective_label.source_ids,
-                ]
-            )
-        )
-        fence_check_ids = list(
-            dict.fromkeys(
-                [
-                    *resume_source_ids,
-                    str(wctx.goal_id),
-                    wctx.job_id_str,
-                ]
-            )
-        )
-        resume_ctx_ids = list(
-            dict.fromkeys(
-                [
-                    *(
-                        f.fragment_id
-                        for f in resume_bundle.fragments
-                        if f.kind == "window_turn"
-                    ),
-                    *adm.goal_src_ids,
-                    *adm.effective_label.source_ids,
-                    str(wctx.goal_id),
-                    wctx.job_id_str,
-                    *(str(gid) for gid in worker_handle_map.values()),
-                ]
-            )
-        )
-        if self.privacy.any_parent_fenced(fence_check_ids):
-            return
-
-        resume_ephemeral = (
-            adm.is_goal_ephemeral
-            or adm.sit.capture_policy == CapturePolicy.NO_STORE
-            or not label_permits_persistence(adm.effective_label)
-            or not label_permits_persistence(resume_bundle.effective_label)
-        )
-        resume_trace_capture = (
-            CapturePolicy.NO_STORE if resume_ephemeral else adm.sit.capture_policy
-        )
-        vis_scope = adm.goal.visibility_scope or (
-            adm.effective_label.visibility_constraints[0]
-            if adm.effective_label.visibility_constraints
-            else FAIL_CLOSED_SCOPE
-        )
-        worker_trace_anchor: SourceAnchor | None = None
-        if (
-            resume_trace_capture != CapturePolicy.NO_STORE
-            and wctx.job_id_str
-            and resume_bundle.effective_label.content_expires_at is not None
-        ):
-            worker_trace_anchor = SourceAnchor(
-                source_id=wctx.job_id_str,
-                author_person_id=None if is_untrusted_worker else adm.owner_person_id,
-                visibility_scope=vis_scope,
-                retention_class="derived",
-                created_at=to_utc_iso(wctx.now),
-                content_expires_at=to_utc_iso(
-                    resume_bundle.effective_label.content_expires_at
-                ),
-            )
-        exec_role = self.config.models.current_profile.roles["executive"]
-        reentry_budget = exec_role.thinking_budgets.get("tool_simple", 256)
-        speaker_header = f"{adm.owner_display} ({adm.owner_tier.value}, internal goal resume)"
-        utterance = f"[Async {wctx.worker_name} worker completed for goal: {adm.goal.summary}]"
-
-        return WorkerReentryContext(
-            worker_result_block=worker_result_block,
-            goal_allows_no_store=goal_allows_no_store,
-            resume_bundle=resume_bundle,
-            goals_block=goals_block,
-            pending_conf_block=pending_conf_block,
-            admitted_window_lines=admitted_window_lines,
-            context_tainted=context_tainted,
-            taint_sources=taint_sources,
-            can_read_entity=_can_read_entity,
-            snapshot=snapshot,
-            primary_source_event_id=primary_source_event_id,
-            fence_check_ids=fence_check_ids,
-            resume_ctx_ids=resume_ctx_ids,
-            resume_ephemeral=resume_ephemeral,
-            resume_trace_capture=resume_trace_capture,
-            vis_scope=vis_scope,
-            worker_trace_anchor=worker_trace_anchor,
-            reentry_budget=reentry_budget,
-            speaker_header=speaker_header,
-            utterance=utterance,
-        )
-
-    async def _wk_deliberate(
-        self,
-        wctx: WorkerTurnContext,
-        adm: WorkerReentryAdmission,
-        wrc: WorkerReentryContext,
-        *,
-        turn_abort: asyncio.Event,
-        _goal_still_active_for_reentry: Callable[[], Awaitable[GoalRecord | None]],
-    ) -> WorkerDeliberation | None:
-        """
-        Worker re-entry phase 3, deliberation: live-goal checks before and after the Slot 1
-        call, and its trace. `None` ends the re-entry.
-        """
-        live_pre_delib = await _goal_still_active_for_reentry()
-        if live_pre_delib is None:
-            return
-        goal = live_pre_delib
-
-        exec_res = await self._deliberation.deliberate(
-            stream_target=wctx.stream_id,
-            target_sit=adm.sit,
-            target_allowed_scopes=adm.allowed_scopes,
-            stream_label=wrc.resume_bundle.effective_label,
-            source_event_ids=wrc.fence_check_ids,
-            present_snapshot=wrc.snapshot,
-            active_goals_block=wrc.goals_block,
-            recent_history=wrc.admitted_window_lines,
-            recalled_snippets=(),
-            speaker_header=wrc.speaker_header,
-            utterance=wrc.utterance,
-            thinking_budget=wrc.reentry_budget,
-            context_tainted=wrc.context_tainted,
-            taint_sources=wrc.taint_sources,
-            pending_confirmations_block=wrc.pending_conf_block,
-            worker_result_block=wrc.worker_result_block,
-            owner_person_id=adm.owner_person_id,
-            turn_abort=turn_abort,
-            now=wctx.now,
-        )
-        live_post_delib = await _goal_still_active_for_reentry()
-        if exec_res.aborted or live_post_delib is None:
-            return
-        goal = live_post_delib
-
-        await self.store.record_trace(
-            trace_id=wctx.trace_id,
-            event_id=wrc.primary_source_event_id,
-            context_event_ids=wrc.resume_ctx_ids,
-            stage="executive_worker_reentry",
-            payload={
-                "goal_id": str(wctx.goal_id),
-                "goal_version": wctx.event_goal_version,
-                "worker": wctx.worker_name,
-                "job_id": wctx.job_id_str,
-                "status": wctx.status,
-                "output": exec_res.output.model_dump(mode="json"),
-                "context_tainted": wrc.context_tainted,
-                "taint_sources": list(wrc.taint_sources),
-                "ungrounded_claim": exec_res.ungrounded_claim_detected,
-                "streamed_chars": exec_res.streamed_chars,
-                "input_trimmed": exec_res.input_trimmed,
-                "wall_ms": round(exec_res.wall_ms, 1),
-            },
-            capture_policy=wrc.resume_trace_capture,
-            ephemeral_source_anchor=wrc.worker_trace_anchor,
-        )
-
-        out = exec_res.output
-
-        return WorkerDeliberation(
-            goal=goal,
-            exec_res=exec_res,
-            out=out,
-        )
-
-    async def _wk_dispatch(
-        self,
-        wctx: WorkerTurnContext,
-        adm: WorkerReentryAdmission,
-        wrc: WorkerReentryContext,
-        wd: WorkerDeliberation,
-        *,
-        turn_abort: asyncio.Event,
-        _goal_still_active_for_reentry: Callable[[], Awaitable[GoalRecord | None]],
-    ) -> None:
-        """
-        Worker re-entry phase 4, dispatch: observe-only, tool execution, or the tool-free reply,
-        with the goal status transition.
-        """
-        remaining_jobs = [
-            jid
-            for jid in self.workers.active_jobs_for_goal(wctx.goal_id)
-            if jid != wctx.job_uuid
-        ]
-
-        # C8 decision 3: an observe-only re-entry without a coding worker's verbatim block
-        # settles the goal silently. With one, it takes the tool-free path below, so the block is
-        # delivered after the same liveness and pre-emit checks and the goal settles as for
-        # observe-only (completed, or awaiting confirmation while confirmations are open).
-        if isinstance(wd.out, ObserveOnlyOutput) and wctx.verbatim_block is None:
-            if not remaining_jobs:
-                next_obs_status: Literal["completed", "awaiting_confirmation"] = (
-                    "awaiting_confirmation"
-                    if self.goals.has_open_confirmations(wctx.goal_id, now=wctx.now)
-                    else "completed"
-                )
-                await self._update_goal_status(
-                    wctx.goal_id,
-                    next_obs_status,
-                    expected_version=wctx.event_goal_version,
-                    now=wctx.now,
-                )
-            return
-
-        if isinstance(wd.out, ExecuteToolsOutput):
-            outcomes: list[ToolExecutionOutcome] = []
-            current_goal = wd.goal
-            for call in wd.out.direct_tool_calls:
-                live_for_call = await _goal_still_active_for_reentry()
-                if live_for_call is None:
-                    return
-                current_goal = live_for_call
-
-                call_label = combine_labels(
-                    [adm.effective_label, wrc.resume_bundle.effective_label],
-                    retention_class="derived",
-                )
-                call_ephemeral = (
-                    adm.is_goal_ephemeral
-                    or adm.sit.capture_policy == CapturePolicy.NO_STORE
-                    or not label_permits_persistence(call_label)
-                )
-                if wrc.worker_trace_anchor is not None and not call_ephemeral:
-                    await self.store.upsert_source_anchor(wrc.worker_trace_anchor)
-                outcome = await self.mcp.execute_call(
-                    call=call,
-                    goal=current_goal,
-                    speaker_person_id=adm.owner_person_id,
-                    speaker_permission=adm.owner_tier,
-                    identity_confidence=adm.owner_confidence,
-                    context_tainted=wrc.context_tainted,
-                    allowed_scopes=adm.allowed_scopes,
-                    source_event_id=wrc.primary_source_event_id,
-                    extra_source_ids=(
-                        (wrc.worker_trace_anchor.source_id,)
-                        if wrc.worker_trace_anchor is not None
-                        else ()
-                    ),
-                    ephemeral=call_ephemeral,
-                    effective_label=call_label,
-                    expected_audience_revision=wctx.handoff_audience_revision,
-                    is_internal_goal_resume=True,
-                    now=wctx.now,
-                )
-                if outcome.reason == "purged_by_privacy_fence" or self.privacy.any_parent_fenced(
-                    wrc.fence_check_ids
-                ):
-                    return
-                outcomes.append(outcome)
-                post_goal = await _goal_still_active_for_reentry()
-                if post_goal is None:
-                    return
-                current_goal = post_goal
-
-            if await _goal_still_active_for_reentry() is None:
-                return
-
-            # R-IF1: the receipt prompt re-renders the goal block; label it.
-            (
-                worker_receipt_handle_map,
-                worker_receipt_goals_block,
-                worker_receipt_label,
-                _,
-            ) = self._goal_context.goal_context_with_label(
-                wctx.stream_id,
-                situation=adm.sit,
-                allowed_scopes=adm.allowed_scopes,
-                base_label=wrc.resume_bundle.effective_label,
-                now=wctx.now,
-                allow_no_store=wrc.goal_allows_no_store,
-            )
-            worker_receipt_tainted, worker_receipt_taint_sources = add_label_taint(
-                wrc.context_tainted,
-                wrc.taint_sources,
-                label_tainted=worker_receipt_label.context_tainted,
-                source="labelled_context_taint",
-            )
-            worker_receipt_source_ids = list(
-                dict.fromkeys([*wrc.fence_check_ids, *worker_receipt_label.source_ids])
-            )
-            final_res = await self._deliberation.deliberate(
-                stream_target=wctx.stream_id,
-                target_sit=adm.sit,
-                target_allowed_scopes=adm.allowed_scopes,
-                stream_label=worker_receipt_label,
-                source_event_ids=worker_receipt_source_ids,
-                present_snapshot=self.world_state.format_present_snapshot(
-                    wctx.stream_id, now=wctx.now, entity_filter=wrc.can_read_entity
-                ),
-                active_goals_block=worker_receipt_goals_block,
-                recent_history=wrc.admitted_window_lines,
-                recalled_snippets=(),
-                speaker_header=wrc.speaker_header,
-                utterance=wrc.utterance,
-                thinking_budget=0,
-                context_tainted=worker_receipt_tainted,
-                taint_sources=worker_receipt_taint_sources,
-                receipts=tuple(outcomes),
-                worker_result_block=wrc.worker_result_block,
-                owner_person_id=adm.owner_person_id,
-                turn_abort=turn_abort,
-                now=wctx.now,
-            )
-            if final_res.aborted or await _goal_still_active_for_reentry() is None:
-                return
-
-            worker_receipt_ctx_ids = list(
-                dict.fromkeys(
-                    [
-                        *wrc.resume_ctx_ids,
-                        *(str(gid) for gid in worker_receipt_handle_map.values()),
-                    ]
-                )
-            )
-            await self.store.record_trace(
-                trace_id=wctx.trace_id,
-                event_id=wrc.primary_source_event_id,
-                context_event_ids=worker_receipt_ctx_ids,
-                stage="executive_worker_receipt_reply",
-                payload={
-                    "goal_id": str(wctx.goal_id),
-                    "goal_version": wctx.event_goal_version,
-                    "worker": wctx.worker_name,
-                    "job_id": wctx.job_id_str,
-                    "output": final_res.output.model_dump(mode="json"),
-                    "outcomes": [
-                        {
-                            "tool": o.action.tool_name,
-                            "decision": o.decision.value,
-                            "state": o.action.state.value,
-                        }
-                        for o in outcomes
-                    ],
-                    "ungrounded_claim": final_res.ungrounded_claim_detected,
-                    "wall_ms": round(final_res.wall_ms, 1),
-                },
-                capture_policy=(
-                    CapturePolicy.NO_STORE
-                    if not label_permits_persistence(worker_receipt_label)
-                    else wrc.resume_trace_capture
-                ),
-                ephemeral_source_anchor=wrc.worker_trace_anchor,
-            )
-
-            reply_text = receipt_reply_text(final_res, outcomes)
-
-            # M3: Verify CAS status transition succeeds (non-None) or goal stays live before emitting!
-            verdict = classify_tool_batch(outcomes)
-            has_open_confs = self.goals.has_open_confirmations(wctx.goal_id, now=wctx.now)
-            if has_open_confs or verdict == "pending_confirmation":
-                status_updated = await self._update_goal_status(
-                    wctx.goal_id,
-                    "awaiting_confirmation",
-                    expected_version=wctx.event_goal_version,
-                    now=wctx.now,
-                )
-                if status_updated is None:
-                    return
-            elif not remaining_jobs:
-                # Re-entry acts on the goal that dispatched it, so it always settles it.
-                next_tool_status: Literal["completed", "cancelled", "active"] = (
-                    "completed"
-                    if verdict == "succeeded"
-                    else "cancelled"
-                    if verdict == "all_unsuccessful"
-                    else "active"
-                )
-                status_updated = await self._update_goal_status(
-                    wctx.goal_id,
-                    next_tool_status,
-                    expected_version=wctx.event_goal_version,
-                    now=wctx.now,
-                )
-                if status_updated is None:
-                    return
-            else:
-                if await _goal_still_active_for_reentry() is None:
-                    return
-
-            if (
-                self._turns.closing
-                or turn_abort.is_set()
-                or self.privacy.any_parent_fenced(worker_receipt_source_ids)
-                or self.world_state.get_situation(wctx.stream_id).audience_revision
-                != wctx.handoff_audience_revision
-            ):
-                return
-
-            out_label = combine_labels(
-                [adm.effective_label, worker_receipt_label],
-                retention_class="derived",
-            )
-            out_sources = list(
-                dict.fromkeys([*adm.goal_src_ids, *out_label.source_ids])
-            )
-            out_ephemeral = wrc.resume_ephemeral or not label_permits_persistence(out_label)
-            await self.output.emit(
-                trace_id=wctx.trace_id,
-                goal_id=wctx.goal_id,
-                target_stream_id=wctx.stream_id,
-                text=reply_text,
-                verbatim_block=wctx.verbatim_block,
-                action_ids=tuple(o.action.action_id for o in outcomes),
-                source_event_ids=out_sources,
-                visibility_scope=wrc.vis_scope,
-                persist_efference=(not out_ephemeral),
-                label=out_label,
-                expected_audience_revision=wctx.handoff_audience_revision,
-                retention_expires_at=out_label.content_expires_at,
-                allowed_scopes=adm.allowed_scopes,
-                now=wctx.now,
-                abort_event=turn_abort,
-            )
-            return
-
-        # Tool-free worker re-entry reply (RespondOutput / ClarifyOutput / AskConfirmOutput, and
-        # ObserveOnlyOutput carrying a verbatim block)
-        reply_text = grounded_reply_text(wd.out, wd.exec_res)
-        if reply_text is None and wctx.verbatim_block is None and wctx.summary:
-            reply_text = wctx.summary
-
-        # M3: Re-verify live goal & check CAS status transition before emitting!
-        if await _goal_still_active_for_reentry() is None:
-            return
-
-        has_open_confs = self.goals.has_open_confirmations(wctx.goal_id, now=wctx.now)
-        if not remaining_jobs:
-            next_tf_status: Literal["completed", "awaiting_confirmation", "active"]
-            if isinstance(wd.out, (RespondOutput, ObserveOnlyOutput)) and not has_open_confs:
-                next_tf_status = "completed"
-            elif has_open_confs or isinstance(wd.out, AskConfirmOutput):
-                next_tf_status = "awaiting_confirmation"
-            else:
-                next_tf_status = "active"
-            status_updated = await self._update_goal_status(
-                wctx.goal_id,
-                next_tf_status,
-                expected_version=wctx.event_goal_version,
-                now=wctx.now,
-            )
-            if status_updated is None:
-                return
-        else:
-            if await _goal_still_active_for_reentry() is None:
-                return
-
-        if (
-            self._turns.closing
-            or turn_abort.is_set()
-            or self.privacy.any_parent_fenced(wrc.fence_check_ids)
-            or self.world_state.get_situation(wctx.stream_id).audience_revision
-            != wctx.handoff_audience_revision
-        ):
-            return
-
-        if reply_text or wctx.verbatim_block is not None:
-            out_label = combine_labels(
-                [adm.effective_label, wrc.resume_bundle.effective_label],
-                retention_class="derived",
-            )
-            out_sources = list(
-                dict.fromkeys([*adm.goal_src_ids, *out_label.source_ids])
-            )
-            out_ephemeral = wrc.resume_ephemeral or not label_permits_persistence(out_label)
-            await self.output.emit(
-                trace_id=wctx.trace_id,
-                goal_id=wctx.goal_id,
-                target_stream_id=wctx.stream_id,
-                text=reply_text,
-                verbatim_block=wctx.verbatim_block,
-                source_event_ids=out_sources,
-                visibility_scope=wrc.vis_scope,
-                persist_efference=(not out_ephemeral),
-                label=out_label,
-                expected_audience_revision=wctx.handoff_audience_revision,
-                retention_expires_at=out_label.content_expires_at,
-                allowed_scopes=adm.allowed_scopes,
-                now=wctx.now,
-                abort_event=turn_abort,
-            )
-
-    async def _apply_cancel_handles(
-        self,
-        *,
-        out: object,
-        handle_map: dict[str, UUID],
-        ident: ResolvedIdentity,
-    ) -> None:
-        """Apply speaker-authorized goal cancellations with ActionLedger cleanup."""
-        is_verified_owner = (
-            ident.permission_tier == PermissionTier.OWNER and ident.identity_confidence >= 0.90
-        )
-        cancel_handles = getattr(out, "cancel_goal_handles", ())
-        if cancel_handles and ident.identity_confidence >= 0.80:
-            allowed_cancel_ids: list[UUID] = []
-            for h in cancel_handles:
-                gid = handle_map.get(h)
-                if gid is None:
-                    continue
-                g = self.goals.get_goal(gid)
-                if g is not None and (is_verified_owner or g.owner_person_id == ident.person_id):
-                    allowed_cancel_ids.append(gid)
-            if allowed_cancel_ids:
-                for gid in allowed_cancel_ids:
-                    self._turns.abort_goal_turns(gid)
-                await self.goals.cancel_goals(tuple(allowed_cancel_ids), actions=self.actions)
-                for gid in allowed_cancel_ids:
-                    self._turns.abort_goal_turns(gid)
-                    await self.workers.cancel_goal_jobs(gid)
-                    self._goal_handoff_confidence.pop(gid, None)
-
-    async def _apply_goal_ops(
-        self,
-        *,
-        out: object,
-        handle_map: dict[str, UUID],
-        stream_id: str,
-        output_sit: SituationalState,
-        ident: ResolvedIdentity,
-        vis_scope: str,
-        source_event_id: str,
-        commitment_parent_ids: tuple[str, ...],
-        commitment_label: InformationLabel,
-        context_tainted: bool,
-        default_summary: str,
-        ephemeral: bool,
-        existing_goal: GoalRecord | None = None,
-        now: datetime | None = None,
-        summary: str | None = None,
-    ) -> tuple[GoalRecord | None, bool]:
-        """
-        Apply Executive goal operations with strict speaker ownership, restricted commitment
-        lineage (CRITICAL-1 / P3), monotonic label narrowing (H4), CAS grant freezing (M5),
-        and fence checks.
-        """
-        await self._apply_cancel_handles(out=out, handle_map=handle_map, ident=ident)
-
-        goal_op = getattr(out, "goal_op", "none")
-        target_handle = getattr(out, "target_goal_handle", None)
-        goal: GoalRecord | None = existing_goal
-        created_here = False
-        if goal_op == "continue" and target_handle in handle_map:
-            target_gid = handle_map[target_handle]
-            if self.privacy.any_parent_fenced([str(target_gid)]):
-                return None, False
-            candidate = self.goals.get_goal(target_gid)
-            if candidate is not None and not self.goals.is_ephemeral(target_gid):
-                candidate = await self.goals.refresh_goal_from_store(target_gid)
-            if candidate is None or candidate.status not in ACTIVE_GOAL_STATUSES:
-                return None, False
-            if (
-                ident.person_id is not None
-                and candidate.owner_person_id == ident.person_id
-            ):
-                narrowed = await self.goals.narrow_goal_label(
-                    candidate.goal_id,
-                    commitment_label,
-                    ephemeral=ephemeral,
-                    now=now,
-                )
-                if narrowed is None:
-                    return None, False
-                goal = narrowed
-                goal_is_ephemeral = ephemeral or self.goals.is_ephemeral(goal.goal_id)
-                await self.goals.link_goal_source_event(
-                    goal.goal_id,
-                    source_event_id,
-                    ephemeral=goal_is_ephemeral,
-                    now=now,
-                )
-                for rec_id in commitment_parent_ids:
-                    await self.goals.link_goal_source_event(
-                        goal.goal_id,
-                        rec_id,
-                        ephemeral=goal_is_ephemeral,
-                        now=now,
-                    )
-        elif goal is not None:
-            narrowed = await self.goals.narrow_goal_label(
-                goal.goal_id,
-                commitment_label,
-                ephemeral=ephemeral,
-                now=now,
-            )
-            if narrowed is None:
-                return None, False
-            goal = narrowed
-            goal_is_ephemeral = ephemeral or self.goals.is_ephemeral(goal.goal_id)
-            for rec_id in commitment_parent_ids:
-                await self.goals.link_goal_source_event(
-                    goal.goal_id,
-                    rec_id,
-                    ephemeral=goal_is_ephemeral,
-                    now=now,
-                )
-
-        if goal is None:
-            summary = (
-                summary or getattr(out, "goal_summary", None) or default_summary or "Interaction"
-            )
-            # H1-P3 remediation 1: ownership needs the verified identity floor (>= 0.80,
-            # ARCHITECTURE.md §6.3/§6.4). An unverified claim must not make a goal owned, and so
-            # protected from retention, by the person it names.
-            verified_owner = (
-                ident.person_id if ident.identity_confidence >= 0.80 else None
-            )
-            goal = await self.goals.create_goal(
-                stream_id=stream_id,
-                owner_person_id=verified_owner,
-                visibility_scope=vis_scope,
-                visibility_constraints=commitment_label.visibility_constraints,
-                audience_revision=output_sit.audience_revision,
-                label=commitment_label,
-                summary=summary,
-                source_event_id=source_event_id,
-                extra_parent_event_ids=commitment_parent_ids,
-                ephemeral=ephemeral,
-                now=now,
-            )
-            if self.goals.get_goal(goal.goal_id) is None:
-                return None, False
-            created_here = True
-
-        proposed_pre = getattr(out, "proposed_preapproved_actions", ())
-        goal_is_ephemeral = ephemeral or self.goals.is_ephemeral(goal.goal_id)
-        effective_goal_tainted = (
-            context_tainted
-            or commitment_label.context_tainted
-            or goal_label_or_floor(goal).context_tainted
-        )
-        if (
-            proposed_pre
-            and not goal_is_ephemeral
-            and label_permits_persistence(commitment_label)
-            and (goal.label is None or label_permits_persistence(goal.label))
-        ):
-            updated = await self.goals.freeze_preapproved_actions(
-                goal.goal_id,
-                proposed_pre,
-                speaker_person_id=ident.person_id,
-                speaker_permission=ident.permission_tier,
-                identity_confidence=ident.identity_confidence,
-                context_tainted=effective_goal_tainted,
-                policy=self.policy,
-                reminder_owner_lookup=self.personal_mcp.get_reminder_owner,
-                now=now,
-            )
-            if updated is None:
-                return None, created_here
-            goal = updated
-        return goal, created_here

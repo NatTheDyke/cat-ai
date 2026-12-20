@@ -1287,6 +1287,11 @@ class SqliteCognitiveStore:
         await self.close()
 
     @property
+    def is_open(self) -> bool:
+        """Whether the store's write connection is open (opened and not yet closed)."""
+        return self._conn is not None
+
+    @property
     def conn(self) -> aiosqlite.Connection:
         if self._conn is None:
             raise RuntimeError("SqliteCognitiveStore is not open.")

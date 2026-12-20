@@ -267,13 +267,13 @@ class _WorkerRig:
                 ROOM, audience_mode="complete_member_list", known_audience_ids=("alice",)
             )
             if self.on_completion is not None:
-                handler = engine._handle_worker_completed
+                handler = engine._worker_reentry.handle_completed
                 hook = self.on_completion
 
                 async def _intercept(event: InternalEvent) -> None:
                     await hook(handler, event)
 
-                engine._handle_worker_completed = _intercept  # type: ignore[method-assign]
+                engine._worker_reentry.handle_completed = _intercept  # type: ignore[method-assign]
             await engine.handle_percept(self.percept)
             if while_paused is not None:
                 await asyncio.wait_for(self.paused.wait(), timeout=5.0)
