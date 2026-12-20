@@ -32,7 +32,7 @@ from cat_ai.executive.goals import (
     GoalManager,
     goal_label_or_floor,
 )
-from cat_ai.executive.tool_outcomes import classify_tool_batch
+from cat_ai.executive.tool_outcomes import classify_tool_batch, fold_result_labels
 from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
 from cat_ai.memory.privacy import PrivacyManager
 from cat_ai.memory.sqlite_store import SourceAnchor, SqliteCognitiveStore
@@ -853,6 +853,15 @@ class WorkerReentry:
                 now=wctx.now,
                 allow_no_store=wrc.goal_allows_no_store,
             )
+            # P4-1 (I-01): label the stored content the tool results return (a listed
+            # reminder's text); the receipt prompt and the reply render it.
+            worker_result_source_ids = [
+                sid
+                for o in outcomes
+                if o.result_label is not None
+                for sid in o.result_label.source_ids
+            ]
+            worker_receipt_label = fold_result_labels(worker_receipt_label, outcomes)
             worker_receipt_tainted, worker_receipt_taint_sources = add_label_taint(
                 wrc.context_tainted,
                 wrc.taint_sources,
@@ -893,6 +902,7 @@ class WorkerReentry:
                     [
                         *wrc.resume_ctx_ids,
                         *(str(gid) for gid in worker_receipt_handle_map.values()),
+                        *worker_result_source_ids,
                     ]
                 )
             )

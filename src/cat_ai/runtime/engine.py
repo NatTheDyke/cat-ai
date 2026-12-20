@@ -100,6 +100,7 @@ from cat_ai.schemas.executive import (
 from cat_ai.schemas.perception import FullParseLLMOutput, InternalEvent, Percept
 from cat_ai.schemas.state import SituationalState, WatchItem
 from cat_ai.security.context_assembler import (
+    combine_labels,
     label_permits_persistence,
     owner_scoped_observation_label,
 )
@@ -958,6 +959,10 @@ class CognitiveEngine:
                 raw_src_ids.extend(await self.store.list_parent_events_for_node(str(gid)))
             if rem_id:
                 raw_src_ids.extend(await self.store.list_parent_events_for_node(str(rem_id)))
+            # P4-1: the label the reminder was created under (None for a legacy, pre-v6 row).
+            stored_rem_label = self.personal_mcp.get_reminder_label(str(rem_id)) if rem_id else None
+            if stored_rem_label is not None:
+                raw_src_ids.extend(stored_rem_label.source_ids)
             src_ids = list(dict.fromkeys(raw_src_ids))
 
             # Fence-check reminder_id, goal_id, and source_event_ids BEFORE audience/delivery (HIGH-6, P8)
@@ -1045,6 +1050,34 @@ class CognitiveEngine:
                 content_expires_at=earliest_exp,
                 source_ids=tuple(src_ids),
             )
+            # P4-1: the delivered text keeps the taint, provenance, expiry, capture floor and
+            # lineage it was created under. Routing above still decides the audience, so the
+            # visibility stays the delivery scope. A legacy reminder has no recorded label: it
+            # is delivered as tainted, expiring with its goal's label or its sources.
+            if stored_rem_label is not None:
+                rem_label = combine_labels(
+                    [rem_label, stored_rem_label], retention_class="derived"
+                ).model_copy(update={"visibility_constraints": (vis_scope,)})
+            elif rem_id:
+                rem_goal = self.goals.get_goal(gid) if gid is not None else None
+                legacy_expiries = [
+                    e
+                    for e in (
+                        earliest_exp,
+                        rem_goal.label.content_expires_at
+                        if rem_goal is not None and rem_goal.label is not None
+                        else None,
+                    )
+                    if e is not None
+                ]
+                rem_label = rem_label.model_copy(
+                    update={
+                        "context_tainted": True,
+                        "provenance": "inferred",
+                        "content_expires_at": min(legacy_expiries) if legacy_expiries else None,
+                    }
+                )
+            earliest_exp = rem_label.content_expires_at
             persist_eff = not is_eph_rem and label_permits_persistence(rem_label)
             prefix = f"{owner.title()}, reminder: " if owner else "Reminder: "
             expected_rev = target_sit.audience_revision

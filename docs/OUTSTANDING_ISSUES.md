@@ -1,10 +1,10 @@
 # `cat-ai` — Phase 2 Outstanding Issues & Audit Ledger
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
-> **Git Baseline:** branch `refactor/phase2-runtime` at `f4e37b4` (refactor C0–C12 on top of the Pass 3 baseline `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `773 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
-> **Audit Status:** **`HOLD`** at the Pass 3 circuit breaker (`0 Critical · 1 High · 1 Medium (invariant-touching) · 2 Low`), unchanged until a fresh-eyes Pass 4 runs. No audit pass has re-run since the fixes below.  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1). Open: `L2-P3` (live GPU probe, C14), `R-EXC1` (recorded, not fixed), `R-TOP1` (open residual).  
+> **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
+> **Automated Health:** `781 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Audit Status:** **`HOLD`** at Pass 4 (December 19, 2026, fresh-eyes read-only, at `3268eb1`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 2 Low` (§7). Pass 4 confirmed every Pass 3 code finding and every refactor-found fix closed except a residual of `R-WK1`, and re-rated `R-TOP1` High.  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` is fixed (commit pending). Open: `P4-2` (R-WK1 residual), `P4-3` (R-EXC1 producer), `P4-4` (file walk before the search deadline).  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -32,23 +32,26 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `H1-P3` | High | Open (Pass 3) | Fixed | `75fda30` (owner guard), `d3847be` (labels, schema v4), `0d24f17` (sweep), `f8e23d1` (reminders/watches, schema v5); C12a `ab9b7c0` | `test_h1_p3_*` (D1–D4) in `tests/test_c0_known_defects.py`; `tests/test_c3_untrusted_goal_retention.py`; `tests/test_c3_goal_label_persistence.py`; `tests/test_c3_untrusted_commitment_retention.py` |
 | `M1-P3` | Medium (invariant) | Open (Pass 3) | Fixed (RE2, D-E) | `dec5d0e` | `test_m1_p3_*`; `tests/test_c4_regex_search_bounds.py` |
 | `L1-P3` | Low | Open (Pass 3) | Fixed | `f7e561e` | `test_l1_p3_*`; `test_c1_roster_change_during_receipt_trace_*` |
-| `L2-P3` | Low (operational) | Open (Pass 3) | **Open**: live probe on an idle RTX 4090 (C14) | — | — |
+| `L2-P3` | Low (operational) | Open (Pass 3) | Refreshed: live probe passed (C14) | — (run at `3268eb1`) | `tools/live_gate.sh`; `data/phase2_c14_live_gate/` (§3.2) |
 | `R-ISO1` | Invariant-touching | Not yet audited | Fixed | `1b03b3a` | `test_r_iso1_*` (3) |
 | `R-IF1` | Extension of `H1-P3` | Not yet audited | Fixed | `4e15886`, `886196c` (summary provenance) | `test_r_if1_*`; `tests/test_c2_goal_context_labels.py`; `tests/test_c2_commitment_provenance.py` |
 | `R-IF2` | Invariant-touching | Not yet audited | Fixed (D-G) | `675647d` (decision), `3fd82a9` | `test_r_if2_*`; `tests/test_c2_efference_horizon.py` |
 | `R-OUT1` | Invariant-touching | Not yet audited | Fixed | `f7e561e` | `test_r_out1_*`; `tests/test_c1_delivery_authorization.py` |
-| `R-WK1` | Invariant-touching | Not yet audited | Fixed (D-I) | `af39f4e` (decision), `9978bc7` | `..._releases_goal` (4); `tests/test_c3_worker_goal_release.py` |
+| `R-WK1` | Invariant-touching | Pass 4: partially closed | Fixed (D-I) for the pinned exits; residual open as `P4-2` | `af39f4e` (decision), `9978bc7` | `..._releases_goal` (4); `tests/test_c3_worker_goal_release.py` |
 | `R-RCP1` | Low | Not yet audited | Fixed | `e551e01` | `tests/test_c8_decisions.py` |
-| `R-EXC1` | Low | Not yet audited | **Recorded, not fixed** (§3.4) | `e551e01` (recorded) | baseline pin in `tests/test_c7_turn_phases.py` |
+| `R-EXC1` | Low | Pass 4: Low confirmed; a producer exists (`P4-3`) | **Recorded, not fixed** (§3.4) | `e551e01` (recorded) | baseline pin in `tests/test_c7_turn_phases.py` |
 | `R-FN1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_fence_ownership.py` |
 | `R-PC1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_sweep_post_commit.py` |
-| `R-TOP1` | Low (residual) | Not yet audited | **Open** (§3.7) | — | — |
+| `R-TOP1` / `P4-1` | **High** (re-rated by Pass 4) | Open (Pass 4) | Fixed (schema v6 reminder labels) | pending | `tests/test_p4_1_reminder_provenance.py` (8) |
+| `P4-2` | Medium (invariant-touching) | Open (Pass 4) | **Open** (§7) | — | — |
+| `P4-3` | Low | Open (Pass 4) | **Open** (§7; closes `R-EXC1`) | — | — |
+| `P4-4` | Low | Open (Pass 4) | **Open** (§7) | — | — |
 
 ---
 
 ## 2. Pass 3 Blocking Findings (Audit: Open until Pass 4 · Implementation: Fixed)
 
-File and line locations in §§2–3 are the audit evidence at the Pass 3 baseline (`7ec294b`). The refactor has since moved most of this code (see [SUBSYSTEM_ARCHITECTURE.md §1.2](SUBSYSTEM_ARCHITECTURE.md#12-startup-recovery--graceful-shutdown-mainpy-enginepy)).
+File and line locations in §§2–3 are the audit evidence at the Pass 3 baseline (`main` at `a410939`). The refactor has since moved most of this code (see [SUBSYSTEM_ARCHITECTURE.md §1.2](SUBSYSTEM_ARCHITECTURE.md#12-startup-recovery--graceful-shutdown-mainpy-enginepy)).
 
 ### 2.1 `[HIGH]` `H1-P3` — Untrusted `goals.summary` Survival, Permanent `source_anchors`, & Post-Restart Taint Laundering
 
@@ -115,7 +118,7 @@ File and line locations in §§2–3 are the audit evidence at the Pass 3 baseli
 
 ### 3.2 `[LOW]` `L2-P3` — Refresh Live RTX 4090 `P2-10` Probe Artifact When Desktop GPU Is Idle
 
-- **Status:** **Open** (operational). Scheduled as the C14 live gate.
+- **Status:** **Refreshed in C14; all gates pass.** At `3268eb1` (clean tree), December 19, 2026, `tools/live_gate.sh`, llama-server build 12977, `Qwen3-30B-A3B-Q4_K_M`, Profile A launch (`--ctx-size 24576 --parallel 3 --kv-unified --kv-unified-per-slot 16384`, flash-attn, q8_0 KV): peak `21.29 GiB` (probe; independent 1 Hz sampler `21,828 MiB`), `12,787` concurrent prompt tokens inside `24,576`, server-confirmed Slot 2 preemption `13.26 ms`, Slot 0 p50/p95 `36.20 / 38.13 ms`; `passes_23_gib_gate`, `concurrent_slots_ok`, `preemption_server_confirmed` and `passes_500ms_p95_gate` all true. Desktop VRAM `2,385 MiB` before, `2,384 MiB` after teardown, no `llama-server` left. Raw JSON and logs: `data/phase2_c14_live_gate/` (gitignored).
 - **Location:** `src/cat_ai/probes/runner.py:755-1162` (`probe_slot2_contention`) vs. recorded Wave 4A JSON artifact.
 - **Detail:** In Wave 4A, the live RTX 4090 `vram` + `slot2_contention` probe and held-out `test` eval passed cleanly (`21.51 GiB / 23.99 GiB` peak VRAM `< 23.0 GiB` with CPU `BAAI/bge-small-en-v1.5` ONNX loaded at `0.00 GiB` VRAM; `12,795` concurrent prompt tokens inside `24,576`; `15.38 ms` server-confirmed Slot 2 preemption; `35.90 / 36.83 ms` Slot 0 p50/p95). Ticket `R6` subsequently enhanced `probe_slot2_contention` to reserve explicit Profile A `thinking_tokens` (`768` / `512` / `384`), pass `enable_thinking=True` on Slots 1 & 2, and estimate Slot 0 prompt tokens dynamically (`~1,150+` vs. `512`). Because desktop apps were using `~8.7 GiB` VRAM after `R6`, live `llama-server` re-capture was deferred to avoid disturbing the desktop.
 - **Fix (Operational):** Once desktop GPU usage is below `~3.0 GiB` (`> 21.0 GiB` free in `nvidia-smi`), run `cat-ai-probes --probe vram slot2_contention` against a `trap`-guarded local `llama-server` to refresh the recorded artifact prior to tagging Phase 2 complete.
@@ -150,12 +153,34 @@ File and line locations in §§2–3 are the audit evidence at the Pass 3 baseli
 - **Fix:** each post-commit step runs even if an earlier one failed. The first failure is re-raised at the end, so the caller still sees it, and later failures are logged. Cancellation still propagates at once. Regressions: `tests/test_c12_sweep_post_commit.py`.
 - **Not changed:** `purge_events` has the same evict-then-checkpoint shape; it is a candidate for the same treatment.
 
-### 3.7 `[LOW]` `R-TOP1` — Receipt Prompts Label Tool Results by the Call, Not Their Stored Source
+### 3.7 `[HIGH]` `R-TOP1` / `P4-1` — Receipt Prompts Label Tool Results by the Call, Not Their Stored Source
 
-- **Status:** **Open** (residual recorded during C2 under R-IF1; not yet scheduled).
+- **Status:** **Fixed in C14 as `P4-1`** (commit pending). Recorded during C2 under R-IF1 as a Low residual; Pass 4 reproduced a laundering path and the architect re-rated it **High** (invariant-touching: §6.1 Principle 3, §7.3 Decision 1, I-01, I-02).
 - **Location:** the receipt pass in `StanceHandlers` (`runtime/stance_handlers.py`) and the worker receipt in `WorkerReentry`, with the receipt helper shared since C8.
 - **Detail:** receipt prompts render each tool's full result payload under the call's commitment label. Web content cannot reach this path: `web_research` is limited to the research worker. But personal read tools return stored reminder text without the labels those reminders were created under. So a reminder created under a guest's restriction could be read back into an owner's receipt prompt under the owner's cleaner commitment label.
-- **Proposed fix:** label tool output by its stored source (tool-output provenance). A read tool returns each item's stored label, and the receipt combines it into the prompt and reply labels like any other admitted fragment.
+- **Pass 4 reproduction:**
+  1. Guest Charlie's text becomes owner Alice's reminder.
+  2. After a restart, Alice lists her reminders. The receipt prompt carries the text under `UNTAINTED`, and the reply copies are stored untainted with no expiry.
+  3. On the next turn an owner thermostat write runs unconfirmed.
+  4. After the day-8 sweep the text survives in short-term memory, its index, `action_records` and traces.
+  
+  Due delivery had the same root cause: its label was built by hand as untainted, so a copy delivered into the room after a restart was stored untainted.
+- **Fix (architect decisions: schema v6 `reminders.label_json`; legacy reminders withheld in receipts; delivery in the same fix):**
+  - **Creation:** a reminder stores the label its creating call ran under (the call's label combined with the goal's).
+  - **Listing:** `MCPRegistry` admits each listed reminder by its own label before the receipt is stored. Items the audience may not read, that have expired or that are fenced are dropped. A legacy reminder keeps its ID and due time, has its text withheld, and counts as tainted. The admitted items' sources are linked to the read's action record.
+  - **Receipts:** the foreground and worker receipts fold the result labels into the prompt, reply, efference (as restrictions introduced at the current turn under D-G) and trace lineage.
+  - **Delivery:** it keeps the stored label's taint, provenance, expiry, capture floor and sources. The delivery route still decides the audience.
+  - **Legacy delivery:** delivered as tainted, expiring with its goal's label or its sources.
+- **Regressions:** `tests/test_p4_1_reminder_provenance.py` (8 tests):
+  - the Pass 4 scenario end to end, with no table or WAL bytes holding the text after the sweep;
+  - in-room delivery after a restart (on the pre-fix code the stored copy is untainted);
+  - per-item admission (audience, expiry, fence, legacy);
+  - unchanged clean listing and clean delivery;
+  - label persistence across restart;
+  - v5→v6 migration;
+  - the worker receipt path.
+  
+  Twelve wiring mutations of the fix are each caught.
 
 ---
 
@@ -200,7 +225,7 @@ Each was reproduced deterministically before its fix. The plan's findings table 
 | `R-EXC1` | An exception in foreground dispatch after goal binding leaves the goal `active`. | Recorded `e551e01`; not fixed (no known producer). |
 | `R-FN1` | A rolled-back sweep or purge unfenced an ID another in-flight flow relied on (two interleavings). | Fixed `b4d429d`. |
 | `R-PC1` | A failed post-commit step skipped the sweep's remaining RAM sync and checkpoint. | Fixed `b4d429d`. |
-| `R-TOP1` | Receipt prompts label stored reminder text by the call, not its source. | Open (§3.7). |
+| `R-TOP1` | Receipt prompts label stored reminder text by the call, not its source. | Re-rated High by Pass 4; fixed as `P4-1` (§3.7). |
 
 ## 6. Approved Deviations, Decisions & API/Schema Changes
 
@@ -214,4 +239,30 @@ Each was reproduced deterministically before its fix. The plan's findings table 
 | C2 trade-off | When another speaker spoke within the last 8 turns, a model-written goal summary that paraphrases the request falls back to the request's own wording. | `886196c`; plan C2 close-out |
 | R-PC1 | After a sweep commits, finish every post-commit step, then re-raise the first failure. | `b4d429d` |
 | API | `SqliteCognitiveStore.is_open` (read-only property). | `766fc75` |
+
+## 7. Pass 4 (Fresh-Eyes, Read-Only) — December 19, 2026
+
+Run by an independent agent with a clean context, against `refactor/phase2-runtime` at `3268eb1`. Every reproduction was run in a scratch copy, and closure evidence came from running the new tests against the pre-fix source.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 1 High · 1 Medium (invariant-touching) · 0 Medium (hygiene) · 2 Low`.
+
+**Closed:** `H1-P3` (D1–D4), `M1-P3`, `L1-P3`, `R-ISO1`, `R-IF1` (goal and confirmation text), `R-IF2` (conforms to D-G), `R-OUT1`, `R-RCP1`, `R-FN1` and `R-PC1`. The `L2-P3` live evidence is consistent. No unapproved schema, API or behaviour drift, and no §14 scope creep.
+
+| ID | Severity | Finding | Disposition |
+| :--- | :--- | :--- | :--- |
+| `P4-1` | High | `R-TOP1` re-rated (§3.7): guest-derived reminder text laundered through receipts into untainted prompts and outlived its retention. | Fixed (§3.7; commit pending). |
+| `P4-2` | Medium (invariant-touching: I-07, D-I) | A source in a worker job's hand-off label is forgotten while the job runs. `WorkerRunner` then suppresses the completion, or the re-entry claim fails before the `finally` that releases the goal, and the goal stays `awaiting_worker`. This predates the R-WK1 fix. | Open. Fix: release through the R-WK1 path on suppression and on claim failure. |
+| `P4-3` | Low | A stream sink that raises (a disconnecting client) after the tools ran leaves the goal `active` with no reply: a real producer for `R-EXC1`. | Open. Fix: stream sinks fail closed like text sinks, and the goal is settled from a turn-level `finally`. |
+| `P4-4` | Low | `search_code` and `list_files` walk the whole dev root before the 2 s deadline starts (15 s on a 232k-file root). This predates C4. | Open. Fix: check the deadline during the walk. |
+
+**Backlog** (does not affect the verdict):
+- The API-change list in §6 omits several additive keyword arguments: `emit(abort_event, efference_restrictions)`, `update_status(from_statuses)` and others.
+- The `continue` goal branch has no 0.80 identity floor.
+- Tool-free replies mark the goal `completed` before the final audience re-check.
+- Private watch nudges pass no `abort_event`.
+- There is a stray `TODO(D-I)` comment in `engine.py`.
+- The C4 close-out's RE2 per-line cost claim is optimistic: 14–41 ms on varied 4 KiB lines. The bound still holds.
+- `purge_events` keeps the evict-then-checkpoint shape.
+
+**Corrected:** the auditor read `dirty=0` in the live-gate metadata as conflicting with the untracked `tools/live_gate.sh`. At run time the script was outside the repository, so the tree was clean. Its baseline note was right, and §2 now cites `a410939`.
 

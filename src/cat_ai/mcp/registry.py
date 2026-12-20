@@ -38,7 +38,12 @@ from cat_ai.schemas.executive import (
     PendingConfirmation,
 )
 from cat_ai.schemas.state import ObservedEntityState, SituationalState
-from cat_ai.security.context_assembler import label_not_expired, label_permits_persistence
+from cat_ai.security.context_assembler import (
+    combine_labels,
+    label_not_expired,
+    label_permits_persistence,
+    label_permitted_for_audience,
+)
 from cat_ai.security.policy import (
     SecurityPolicyEngine,
     allowed_visibility_scopes,
@@ -65,6 +70,19 @@ class ToolExecutionOutcome:
     pending_confirmation: PendingConfirmation | None = None
     reconciled_entity: ObservedEntityState | None = None
     source_event_ids: tuple[str, ...] = ()
+    # P4-1: combined label of the stored content `result_payload` returns (a listed reminder's
+    # text), or None when the result carries none. Receipt prompts and replies fold it in.
+    result_label: InformationLabel | None = None
+
+
+# P4-1: what a receipt shows in place of a legacy (pre-v6) reminder's text, which has no label.
+WITHHELD_REMINDER_TEXT = "[text withheld: reminder has no recorded label]"
+
+
+def _content_label(*labels: InformationLabel | None) -> InformationLabel | None:
+    """The label a call's stored output inherits: its context's labels combined, or None."""
+    present = [lbl for lbl in labels if lbl is not None]
+    return combine_labels(present, retention_class="derived") if present else None
 
 
 class MCPRegistry:
@@ -779,6 +797,7 @@ class MCPRegistry:
             fence_source_ids=fence_source_ids,
             is_read_only=(not is_write),
             ephemeral=is_eph,
+            content_label=_content_label(effective_label, fresh_goal.label),
             now=ts,
         )
 
@@ -1047,6 +1066,7 @@ class MCPRegistry:
             fence_source_ids=outcome_source_ids,
             is_read_only=(not is_write),
             ephemeral=is_eph,
+            content_label=_content_label(effective_label, fresh_goal.label),
             now=ts,
         )
 
@@ -1080,11 +1100,16 @@ class MCPRegistry:
         fence_source_ids: tuple[str, ...] = (),
         is_read_only: bool = False,
         ephemeral: bool,
+        content_label: InformationLabel | None = None,
         now: datetime,
     ) -> ToolExecutionOutcome:
         """
         Invoke the MCP handler strictly AFTER `claim_for_execution` has committed `EXECUTING`
         (and outside any SQLite transaction), then complete via Decision-2-safe `complete_claimed`.
+
+        P4-1: `content_label` is the label the calling context ran under; a created reminder
+        stores it. A reminder listing is admitted item by item before its receipt is stored
+        (`_admit_reminder_listing`), and the admitted items' sources are linked to the action.
         """
         lineage_ids: tuple[str, ...] = source_event_ids or (
             (source_event_id,) if source_event_id is not None else ()
@@ -1108,6 +1133,7 @@ class MCPRegistry:
                     source_event_id=source_event_id,
                     caller_is_owner=caller_is_owner,
                     ephemeral=ephemeral,
+                    label=content_label,
                     now=now,
                 )
             elif exec_action.toolset == "home":
@@ -1148,6 +1174,16 @@ class MCPRegistry:
                         result_payload=None,
                         reconciled_entity=None,
                         source_event_ids=lineage_ids,
+                    )
+
+            result_label: InformationLabel | None = None
+            if exec_action.tool_name == "personal.list_reminders":
+                payload, result_label = self._admit_reminder_listing(
+                    payload, allowed_scopes=allowed_scopes, now=now
+                )
+                if result_label is not None and not ephemeral:
+                    await self._link_result_sources(
+                        exec_action, result_label, skip=lineage_ids, now=now
                     )
 
             receipt = json.dumps(payload, sort_keys=True)
@@ -1197,6 +1233,7 @@ class MCPRegistry:
                 result_payload=payload,
                 reconciled_entity=reconciled_ent,
                 source_event_ids=lineage_ids,
+                result_label=result_label,
             )
 
         except TimeoutError as exc:
@@ -1257,6 +1294,80 @@ class MCPRegistry:
                     else f"tool_failed: {type(exc).__name__}: {exc}"
                 ),
                 source_event_ids=lineage_ids,
+            )
+
+    def _admit_reminder_listing(
+        self,
+        payload: dict[str, Any],
+        *,
+        allowed_scopes: tuple[str, ...],
+        now: datetime,
+    ) -> tuple[dict[str, Any], InformationLabel | None]:
+        """
+        P4-1 (exact admission, I-01): admit each listed reminder by the label it was created
+        under before its text can reach a receipt prompt or the stored receipt. A reminder
+        whose label the current audience may not read, whose label has expired, or whose
+        sources are fenced is dropped. A legacy reminder (no recorded label) keeps its ID and
+        due time, its text is withheld, and it counts as tainted. Returns the filtered payload
+        and the combined label of what it still carries (None when it carries no reminder).
+        """
+        items = payload.get("reminders")
+        if not isinstance(items, list):
+            return payload, None
+        kept: list[dict[str, Any]] = []
+        labels: list[InformationLabel] = []
+        for item in items:
+            rid = str(item.get("reminder_id", ""))
+            label = self.personal.get_reminder_label(rid)
+            if label is None:
+                kept.append({**item, "text": WITHHELD_REMINDER_TEXT})
+                labels.append(
+                    InformationLabel(
+                        visibility_constraints=(str(item.get("visibility_scope", "")),),
+                        capture_policy=CapturePolicy.NORMAL,
+                        provenance="inferred",
+                        context_tainted=True,
+                        retention_class="derived",
+                        content_expires_at=None,
+                        source_ids=(),
+                    )
+                )
+                continue
+            if (
+                not label_permitted_for_audience(label, allowed_scopes)
+                or not label_not_expired(label, now=now)
+                or self._store.is_fenced([rid, *label.source_ids])
+            ):
+                continue
+            kept.append(item)
+            labels.append(label)
+        filtered = {**payload, "reminders": kept}
+        return filtered, (combine_labels(labels, retention_class="derived") if labels else None)
+
+    async def _link_result_sources(
+        self,
+        action: ActionRecord,
+        result_label: InformationLabel,
+        *,
+        skip: Sequence[str],
+        now: datetime,
+    ) -> None:
+        """
+        P4-1: link the sources of the stored content a read returned to its action record, so
+        the retention sweep and forgetting reach the stored receipt along with that content.
+        """
+        skip_ids = {*skip, str(action.goal_id)}
+        sources = [sid for sid in result_label.source_ids if sid and sid not in skip_ids]
+        if not sources:
+            return
+        kinds = await self._store.classify_node_kinds(sources)
+        for sid in sources:
+            await self._store.add_derivation_edge(
+                parent_id=sid,
+                parent_kind=kinds.get(sid, "short_term_event"),
+                child_id=str(action.action_id),
+                child_kind="action_record",
+                now=now,
             )
 
     async def _reconcile_outcome_unknown(

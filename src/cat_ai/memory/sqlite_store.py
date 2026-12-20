@@ -47,7 +47,7 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.state import ObservedEntityState, SituationalState, WatchItem
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 EMBEDDING_DIMENSIONS = 384
 _SQL_CHUNK_SIZE = 500
 _TERMINAL_GOAL_STATUSES = frozenset({"cancelled", "superseded", "completed"})
@@ -617,7 +617,8 @@ CREATE TABLE IF NOT EXISTS reminders (
     status TEXT NOT NULL DEFAULT 'pending',
     delivery_ack_at TEXT,
     created_at TEXT NOT NULL,
-    tombstoned_at TEXT
+    tombstoned_at TEXT,
+    label_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_status_due ON reminders(status, due_at_utc);
 
@@ -695,6 +696,14 @@ _V4_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "goals": (("label_json", "TEXT"),),
 }
 
+# v6 (Phase 2 C14, P4-1): the complete InformationLabel a reminder was created under, so its
+# stored text keeps its taint, expiry and lineage when a read tool returns it or it comes due.
+# Nullable with no backfill, as for goals in v4: a legacy reminder stays unclassified (its text
+# is withheld from receipts and it is delivered as tainted), never given a guessed label.
+_V6_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "reminders": (("label_json", "TEXT"),),
+}
+
 _V3_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "belief_assertions": (
         ("capture_policy", "TEXT NOT NULL DEFAULT 'normal'"),
@@ -751,6 +760,8 @@ class StoredReminder:
     created_at: str
     delivery_id: str | None = None
     delivery_ack_at: str | None = None
+    # v6: the label the reminder was created under; None for a legacy (pre-v6) row.
+    label: InformationLabel | None = None
 
 
 @dataclass(frozen=True)
@@ -886,14 +897,15 @@ class ConsolidationEpisodeWrite:
 
 
 def _goal_label_to_json(label: InformationLabel | None) -> str | None:
-    """Serialize a goal's InformationLabel for `goals.label_json` (None stays NULL)."""
+    """Serialize a goal's or reminder's InformationLabel for `label_json` (None stays NULL)."""
     return None if label is None else label.model_dump_json()
 
 
 def _goal_label_from_json(raw: str | None) -> InformationLabel | None:
     """
-    Parse `goals.label_json`. NULL (a legacy v3 row) or an unparseable value yields None: the
-    goal is unclassifiable and callers fail closed, rather than receiving a guessed label.
+    Parse `goals.label_json` or `reminders.label_json`. NULL (a legacy row: goals before v4,
+    reminders before v6) or an unparseable value yields None: the row is unclassifiable and
+    callers fail closed, rather than receiving a guessed label.
     """
     if not raw:
         return None
@@ -994,16 +1006,18 @@ class SqliteCognitiveStore:
         return False
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
-        """Idempotently migrate v0-v4 databases to SCHEMA_VERSION = 5."""
+        """Idempotently migrate v0-v5 databases to SCHEMA_VERSION = 6."""
         async with conn.execute("PRAGMA user_version;") as cur:
             row = await cur.fetchone()
         current_version = int(row[0]) if row is not None else 0
 
-        # 1. Inspect existing tables and apply missing v2, v3 and v4 ALTER TABLE ADD COLUMN statements
+        # 1. Inspect existing tables and apply missing v2, v3, v4 and v6 ALTER TABLE ADD COLUMN
+        #    statements (v5 is data only)
         for migration_map in (
             _V23_COLUMN_MIGRATIONS,
             _V3_COLUMN_MIGRATIONS,
             _V4_COLUMN_MIGRATIONS,
+            _V6_COLUMN_MIGRATIONS,
         ):
             for table_name, columns in migration_map.items():
                 async with conn.execute(f"PRAGMA table_info({table_name});") as cur:
@@ -4717,6 +4731,7 @@ class SqliteCognitiveStore:
             created_at=r[10],
             delivery_id=r[11],
             delivery_ack_at=r[12],
+            label=_goal_label_from_json(r[13]),
         )
 
     async def upsert_reminder(
@@ -4743,8 +4758,8 @@ class SqliteCognitiveStore:
                 INSERT INTO reminders (
                     reminder_id, delivery_id, goal_id, source_event_id, owner_person_id,
                     stream_id, visibility_scope, text, due_at_utc, due_at_label,
-                    status, delivery_ack_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, delivery_ack_at, created_at, label_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(reminder_id) DO UPDATE SET
                     status = excluded.status,
                     due_at_utc = excluded.due_at_utc,
@@ -4768,6 +4783,7 @@ class SqliteCognitiveStore:
                     reminder.status,
                     reminder.delivery_ack_at,
                     reminder.created_at,
+                    _goal_label_to_json(reminder.label),
                 ),
             ) as cur:
                 return cur.rowcount > 0
@@ -4823,7 +4839,7 @@ class SqliteCognitiveStore:
                 """
                 SELECT reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
                        visibility_scope, text, due_at_utc, due_at_label, status, created_at,
-                       delivery_id, delivery_ack_at, tombstoned_at
+                       delivery_id, delivery_ack_at, tombstoned_at, label_json
                 FROM reminders
                 WHERE reminder_id = ?
                 """,
@@ -4871,6 +4887,7 @@ class SqliteCognitiveStore:
                 created_at=row[10],
                 delivery_id=assigned_delivery_id,
                 delivery_ack_at=row[12],
+                label=_goal_label_from_json(row[14]),
             )
 
     async def mark_reminder_delivered(
@@ -4991,7 +5008,7 @@ class SqliteCognitiveStore:
             """
             SELECT reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
                    visibility_scope, text, due_at_utc, due_at_label, status, created_at,
-                   delivery_id, delivery_ack_at
+                   delivery_id, delivery_ack_at, label_json
             FROM reminders
             WHERE reminder_id = ? AND tombstoned_at IS NULL
             """,
@@ -5020,7 +5037,7 @@ class SqliteCognitiveStore:
             f"""
             SELECT reminder_id, goal_id, source_event_id, owner_person_id, stream_id,
                    visibility_scope, text, due_at_utc, due_at_label, status, created_at,
-                   delivery_id, delivery_ack_at
+                   delivery_id, delivery_ack_at, label_json
             FROM reminders
             WHERE {where}
             ORDER BY created_at ASC

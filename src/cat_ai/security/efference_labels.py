@@ -49,6 +49,7 @@ def compute_efference(
     admitted_window_turns: Sequence[WindowTurn],
     goal_fragments: Sequence[ContextFragment] = (),
     current_seq: int | None = None,
+    result_labels: Sequence[InformationLabel] = (),
 ) -> tuple[InformationLabel, tuple[InheritedRestriction, ...]]:
     """
     Compute the outgoing InformationLabel for a conversational efference copy
@@ -56,8 +57,9 @@ def compute_efference(
     - ALWAYS inherits `percept_label`, `recalled_fragments`, `public_watch_fragments`, the
       admitted goal / pending-confirmation fragments rendered into the prompt (R-IF1), and all
       direct human window turns (`not t.is_efference_copy`) for conservative 1-hop quote/paraphrase
-      erasure (`P4`) and guest/untrusted expiry (`P5`). Those are introduced at the current
-      turn (`current_seq`), or at the human turn's own `seq`.
+      erasure (`P4`) and guest/untrusted expiry (`P5`), and the labels of stored content the
+      receipt prompt rendered from tool results (`result_labels`, P4-1). Those are introduced
+      at the current turn (`current_seq`), or at the human turn's own `seq`.
     - Inherits every restriction a prior efference copy in the window carries, unconditionally,
       while the turn that introduced it is among the stream's last `EFFERENCE_HORIZON_TURNS`
       turns, including a paraphrase that shares no words with it (R-IF2). After the horizon a
@@ -82,6 +84,7 @@ def compute_efference(
             *(f.label for f in recalled_fragments),
             *(f.label for f in public_watch_fragments),
             *(f.label for f in goal_fragments),
+            *result_labels,
         )
     ]
     reply_tokens = extract_content_tokens(reply_text)

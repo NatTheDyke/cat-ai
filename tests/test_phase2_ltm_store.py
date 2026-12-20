@@ -623,9 +623,9 @@ async def test_v1_to_v3_migration_idempotent_backfills_and_virtual_tables(tmp_pa
 
     # First open: v1 -> v3
     async with SqliteCognitiveStore(db_path) as store:
-        assert SCHEMA_VERSION == 5
+        assert SCHEMA_VERSION == 6
         async with store.read_conn.execute("PRAGMA user_version;") as cur:
-            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 5
+            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 6
 
         # Verify v3 virtual tables and indexes exist
         async with store.read_conn.execute(
@@ -697,7 +697,7 @@ async def test_v1_to_v3_migration_idempotent_backfills_and_virtual_tables(tmp_pa
     # Second open: 100% idempotent no-op preserving all rows, vectors, and FTS entries
     async with SqliteCognitiveStore(db_path) as store2:
         async with store2.read_conn.execute("PRAGMA user_version;") as cur:
-            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 5
+            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 6
         async with store2.read_conn.execute("SELECT COUNT(*) FROM ltm_episodes_fts") as cur:
             assert (await cur.fetchone())[0] == 3
         vec_hits2 = await store2.search_ltm_episodes_vec(
@@ -779,7 +779,7 @@ async def test_v2_to_v3_migration_preserves_anchors_grants_edges_and_purges_clea
     async with SqliteCognitiveStore(db_path) as store:
         privacy = PrivacyManager(store)
         async with store.read_conn.execute("PRAGMA user_version;") as cur:
-            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 5
+            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 6
 
         # Preserves anchors and grants intact
         anc = await store.get_source_anchor("anc_v2_1")
@@ -4362,7 +4362,7 @@ async def test_r11_v1_and_v2_to_v3_migration_backfills_stm_context_tainted(
 
     async with SqliteCognitiveStore(db_v1) as store1:
         async with store1.read_conn.execute("PRAGMA user_version;") as cur:
-            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 5
+            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 6
         async with store1.read_conn.execute(
             "SELECT event_id, context_tainted FROM short_term_events ORDER BY event_id"
         ) as cur:
@@ -4400,7 +4400,7 @@ async def test_r11_v1_and_v2_to_v3_migration_backfills_stm_context_tainted(
 
     async with SqliteCognitiveStore(db_v2) as store2:
         async with store2.read_conn.execute("PRAGMA user_version;") as cur:
-            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 5
+            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 6
         async with store2.read_conn.execute(
             "SELECT context_tainted FROM short_term_events WHERE event_id = 'ev_v2_ext_zero'"
         ) as cur:

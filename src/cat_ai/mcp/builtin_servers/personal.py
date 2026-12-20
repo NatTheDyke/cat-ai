@@ -20,7 +20,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cat_ai.bus.event_bus import EventBus
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore, StoredReminder
-from cat_ai.schemas.common import ReminderDeliveryState, to_utc_iso, utc_now
+from cat_ai.schemas.common import (
+    InformationLabel,
+    ReminderDeliveryState,
+    to_utc_iso,
+    utc_now,
+)
 from cat_ai.schemas.perception import InternalEvent
 
 MAX_REMINDER_TIME_LEN = 128
@@ -267,6 +272,8 @@ class ReminderEntry:
     delivery_id: str = field(default_factory=lambda: str(uuid4()))
     status: str = ReminderDeliveryState.PENDING.value
     ephemeral: bool = False
+    # P4-1: the label the creating call ran under (None for a legacy, pre-v6 reminder).
+    label: InformationLabel | None = None
 
 
 class PersonalMcpServer:
@@ -309,6 +316,14 @@ class PersonalMcpServer:
         """Return owner_person_id for ACL derivation (Review N7)."""
         entry = self._reminders.get(reminder_id) or self._due_reminders.get(reminder_id)
         return entry.owner_person_id if entry is not None else None
+
+    def get_reminder_label(self, reminder_id: str) -> InformationLabel | None:
+        """
+        The label reminder `reminder_id` was created under (P4-1). None for an unknown or
+        legacy (pre-v6) reminder: callers treat its text as unclassified and fail closed.
+        """
+        entry = self._reminders.get(reminder_id) or self._due_reminders.get(reminder_id)
+        return entry.label if entry is not None else None
 
     def evict_ids(self, purged_ids: set[str], *, cascade: bool = True) -> None:
         """Cancel and evict any reminders linked to purged events/goals/reminder_ids."""
@@ -371,6 +386,7 @@ class PersonalMcpServer:
                 created_at=r.created_at,
                 delivery_id=r.delivery_id or str(uuid4()),
                 status=ReminderDeliveryState.PENDING.value,
+                label=r.label,
             )
             self._reminders[entry.reminder_id] = entry
             loaded_count += 1
@@ -398,6 +414,7 @@ class PersonalMcpServer:
                 created_at=r.created_at,
                 delivery_id=r.delivery_id or str(uuid4()),
                 status=ReminderDeliveryState.DUE.value,
+                label=r.label,
             )
             self._due_reminders[entry.reminder_id] = entry
             loaded_count += 1
@@ -553,8 +570,14 @@ class PersonalMcpServer:
         source_event_id: str | None = None,
         caller_is_owner: bool = False,
         ephemeral: bool = False,
+        label: InformationLabel | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
+        """
+        Run one personal tool. `label` is the label the calling context ran under; a created
+        reminder stores it (P4-1) so its text keeps its taint, expiry and lineage when it is read
+        back or delivered.
+        """
         owner = caller_person_id or "unknown"
         ts = now or utc_now()
         vis = visibility_scope or (
@@ -599,6 +622,7 @@ class PersonalMcpServer:
                 delivery_id=delivery_id,
                 status=ReminderDeliveryState.PENDING.value,
                 ephemeral=ephemeral,
+                label=label,
             )
             if self._store is not None and self._store.is_fenced(
                 [rid, entry.goal_id, source_event_id]
@@ -621,6 +645,7 @@ class PersonalMcpServer:
                         status=ReminderDeliveryState.PENDING.value,
                         created_at=entry.created_at,
                         delivery_id=delivery_id,
+                        label=label,
                     )
                 )
                 if not persisted:

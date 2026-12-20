@@ -194,7 +194,7 @@ async def test_v5_migration_cleans_up_pre_fix_untrusted_leftovers(tmp_path: Path
         raw.close()
 
     async with SqliteCognitiveStore(db_path) as store:
-        assert (await _rows(store, "PRAGMA user_version"))[0][0] == SCHEMA_VERSION == 5
+        assert (await _rows(store, "PRAGMA user_version"))[0][0] == SCHEMA_VERSION == 6
         marked = dict(await _rows(store, "SELECT source_id, content_expires_at FROM source_anchors"))
         created = to_utc_iso(T0)
         assert marked == {

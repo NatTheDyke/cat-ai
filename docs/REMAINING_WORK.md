@@ -1,7 +1,7 @@
 # `cat-ai` — Remaining Work & Phase Advancement Tracker
 
 > **Last Updated:** December 19, 2026  
-> **Current Position:** **Phase 2 Close-Out Gate.** The Pass 3 code fixes and the runtime refactor (C0–C12) are done on branch `refactor/phase2-runtime` (`f4e37b4`): `773` tests green (`-W error`), `ruff` clean. Remaining: the C13 architect diff sign-off, the idle-GPU probe refresh (`L2-P3`, C14) and the Pass 4 sign-off, before Phase 2 is committed to `main` and Phase 3 begins.  
+> **Current Position:** **Phase 2 Close-Out Gate.** The Pass 3 code fixes and the runtime refactor (C0–C12) are done on branch `refactor/phase2-runtime` (`f4e37b4`): `773` tests green (`-W error`), `ruff` clean. The C13 architect diff sign-off and the idle-GPU probe refresh (`L2-P3`) are done. Pass 4 returned `HOLD` (1 High, 1 invariant-touching Medium, 2 Low). The High (`P4-1`) is fixed; remaining are `P4-2`–`P4-4` and a fresh Pass 4 re-run, before Phase 2 is merged to `main` and Phase 3 begins.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md)
 
 ---
@@ -12,7 +12,7 @@
 | :--- | :--- | :---: | :--- |
 | **Phase 0** | `llama-server` physics probes (`vram`, `logprobs`, `prefix`, `thinking`, `contention`, `kv_pool`), 10-conv closed-loop eval harness, prefix-cached single-MoE `SILENT` baseline | **COMPLETE** (`263e47c`) | `Qwen3-30B-A3B-Q4_K_M` verified `< 23.0 GiB` on RTX 4090; provisional closed-loop Stage 1 thresholds calibrated (`2.80`–`3.50` FP/100). |
 | **Phase 1** | Core stateful cognitive loop, v2.3 `InformationLabel` runtime flow, separated lineage, atomic `BEGIN IMMEDIATE` dispatch & 1-shot grants, `InferenceQueue` + `/slots` release, `P1`–`P12` suite | **COMPLETE** (`7ec294b`) | `215/215` tests green; Pass 6 independent sign-off (`0C · 0H · 0M`); live RTX 4090 `P10` smoke verified (`21.13 GiB` peak, `55.4 ms` server-confirmed release). |
-| **Phase 2** | 3-time bi-temporal LTM (`FTS5` + `sqlite-vec` + CPU ONNX `bge-small-en-v1.5`), adaptive RRF `MemoryMerger` + 1-step escalation, Slot 2 `ConsolidationDaemon`, isolated `ResearchWorker` & `CodingWorker` + sandboxed tools, `P2-1`–`P2-10` | **IN CLOSE-OUT** *(branch `refactor/phase2-runtime`)* | `773/773` tests green (`-W error`), `ruff` clean, Wave 4A RTX 4090 `P2-10` probe passed (`21.51 GiB` peak, `15.38 ms` preemption, `36.83 ms` Slot 0 p95). Pass 3 audit (`0C · 1H · 1M · 2L`) stands until Pass 4; its code findings are fixed on the branch ([OUTSTANDING_ISSUES.md §1.1](OUTSTANDING_ISSUES.md#11-status-by-finding-audit-vs-implementation)). |
+| **Phase 2** | 3-time bi-temporal LTM (`FTS5` + `sqlite-vec` + CPU ONNX `bge-small-en-v1.5`), adaptive RRF `MemoryMerger` + 1-step escalation, Slot 2 `ConsolidationDaemon`, isolated `ResearchWorker` & `CodingWorker` + sandboxed tools, `P2-1`–`P2-10` | **IN CLOSE-OUT** *(branch `refactor/phase2-runtime`)* | `773/773` tests green (`-W error`), `ruff` clean, C14 RTX 4090 `P2-10` live probe passed at `3268eb1` (`21.29 GiB` peak, `13.26 ms` server-confirmed preemption, `38.13 ms` Slot 0 p95; Wave 4A: `21.51 GiB`, `15.38 ms`, `36.83 ms`). Pass 3 audit (`0C · 1H · 1M · 2L`) stands until Pass 4; its code findings are fixed on the branch ([OUTSTANDING_ISSUES.md §1.1](OUTSTANDING_ISSUES.md#11-status-by-finding-audit-vs-implementation)). |
 | **Phase 3** | Trace-driven error analysis & opt-in LoRA evaluation, live trace inspector UI, Matrix/Discord/WebSocket bridges (`complete_member_list`), live Home Assistant MCP, optional Profile B GPU + Audio/Vision adapters | **NOT STARTED** *(Gated on Phase 2 Close-Out)* | Unlocks immediately once Section 2 checklist below is checked off and committed. |
 
 ---
@@ -24,7 +24,7 @@ flowchart LR
     S1["1. Fix H1-P3 (High)<br/>Untrusted Goal Sweep &<br/>Restart Taint Rehydration"] --> S4
     S2["2. Fix M1-P3 (Medium)<br/>Linear-Time RE2 (or AST Cap)<br/>in dev_readonly.py"] --> S4
     S3["3. Fix L1-P3 (Low)<br/>Post-Trace turn_abort Check<br/>in engine.py"] --> S4
-    S4["4. Regression Gate<br/>pytest -W error (773 green)<br/>+ ruff check clean<br/>+ C13 architect diff sign-off"] --> S5
+    S4["4. Regression Gate<br/>pytest -W error (781 green)<br/>+ ruff check clean<br/>+ C13 architect diff sign-off"] --> S5
     S5["5. Idle-GPU P2-10 Refresh (L2-P3)<br/>cat-ai-probes vram slot2_contention<br/>(when desktop VRAM < 3 GiB)"] --> S6
     S6["6. Pass 4 Fresh-Eyes Sign-Off<br/>Verdict: EXIT RECOMMENDED<br/>(0 Critical / 0 High / 0 Inv. Medium)"] --> S7
     S7["7. Commit & Push Phase 2<br/>Unlock Phase 3"]
@@ -56,16 +56,18 @@ Steps 1–3 were carried out by the Phase 2 runtime refactor ([phase2_runtime_re
   - **Target files:** `src/cat_ai/runtime/engine.py` (`line ~3238`), `tests/test_phase2_acceptance.py`
   - **Required change:** Re-check `turn_abort.is_set()` and `privacy.any_parent_fenced(...)` immediately after `record_trace(stage="executive_receipt_reply")` and before `self.output.emit(...)`.
 
-- [ ] **Step 4 — Automated Regression & Lint Gate**
-  - Run `.venv/bin/pytest -W error -q` -> **100% pass, 0 warnings**. *Current: `773 passed`.*
+- [x] **Step 4 — Automated Regression & Lint Gate**
+  - Run `.venv/bin/pytest -W error -q` -> **100% pass, 0 warnings**. *Current: `781 passed`.*
   - Run `.venv/bin/ruff check src tests tools` -> **`All checks passed!`**. *Current: clean.*
-  - Architect diff sign-off (`0` spec drift, `0` §14 scope creep). *Pending: the refactor's C13 documentation diff.*
+  - Architect diff sign-off (`0` spec drift, `0` §14 scope creep). *Done: C13 (`3268eb1`).*
 
-- [ ] **Step 5 — Refresh Live RTX 4090 `P2-10` Probe Artifact (`L2-P3`, Idle GPU Only)**
+- [x] **Step 5 — Refresh Live RTX 4090 `P2-10` Probe Artifact (`L2-P3`, Idle GPU Only)**
+  - **Done (C14):** At `3268eb1` (clean tree), December 19, 2026, `tools/live_gate.sh`, llama-server build 12977, `Qwen3-30B-A3B-Q4_K_M`, Profile A launch (`--ctx-size 24576 --parallel 3 --kv-unified --kv-unified-per-slot 16384`, flash-attn, q8_0 KV): peak `21.29 GiB` (probe; independent 1 Hz sampler `21,828 MiB`), `12,787` concurrent prompt tokens inside `24,576`, server-confirmed Slot 2 preemption `13.26 ms`, Slot 0 p50/p95 `36.20 / 38.13 ms`; `passes_23_gib_gate`, `concurrent_slots_ok`, `preemption_server_confirmed` and `passes_500ms_p95_gate` all true. Desktop VRAM `2,385 MiB` before, `2,384 MiB` after teardown, no `llama-server` left. Raw JSON and logs: `data/phase2_c14_live_gate/` (gitignored).
   - **Precondition:** `nvidia-smi` shows desktop GPU usage `< 3,000 MiB` (`> 21,000 MiB` free) and zero running `llama-server` processes.
   - **Action:** Launch `llama-server` under a `trap` teardown harness, run `.venv/bin/cat-ai-probes --probe vram slot2_contention`, confirm `passes_23_gib_gate == true`, `concurrent_slots_ok == true`, `preemption_server_confirmed == true`, `passes_500ms_p95_gate == true`, and verify post-teardown VRAM returns to desktop baseline.
 
 - [ ] **Step 6 — Pass 4 Fresh-Eyes Independent Sign-Off Audit**
+  - **First run (December 19, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7](OUTSTANDING_ISSUES.md#7-pass-4-fresh-eyes-read-only--december-19-2026)). `P4-1` (High) is fixed. Still to do: `P4-2` (invariant-touching Medium), `P4-3` and `P4-4` (Low), then a fresh re-run.
   - Run a read-only fresh-eyes Auditor pass verifying `H1-P3`, `M1-P3`, `L1-P3`, `L2-P3`, the refactor-found fixes (`R-ISO1`, `R-IF1`, `R-IF2`, `R-OUT1`, `R-WK1`, `R-RCP1`, `R-FN1`, `R-PC1`), the open residuals (`R-EXC1`, `R-TOP1`), and full repository non-regression.
   - **Required verdict:** **`EXIT RECOMMENDED`** (`0 Critical · 0 High`, `0` invariant-touching `Medium`s).
 
@@ -87,8 +89,7 @@ Once Section 2 closes Phase 2 cleanly, **Phase 3** (`ARCHITECTURE.md` §13) expa
 
 ## 4. Deferred TODOs
 
-- **`R-EXC1`: settle the goal after an exception in foreground dispatch** ([OUTSTANDING_ISSUES.md §3.4](OUTSTANDING_ISSUES.md#34-low-r-exc1--exception-in-foreground-dispatch-leaves-the-goal-active)). Recorded, not fixed.
-- **`R-TOP1`: tool-output provenance for receipt prompts** ([OUTSTANDING_ISSUES.md §3.7](OUTSTANDING_ISSUES.md#37-low-r-top1--receipt-prompts-label-tool-results-by-the-call-not-their-stored-source)). Open residual.
+- **Pass 4 backlog** ([OUTSTANDING_ISSUES.md §7](OUTSTANDING_ISSUES.md#7-pass-4-fresh-eyes-read-only--december-19-2026)): items that do not affect the verdict, such as the `continue` branch's identity floor and the tool-free reply's completion order.
 - **`purge_events` post-commit steps.** Candidate for the R-PC1 treatment (finish, then re-raise).
 
 - **TODO (post-Phase 2): private notice for released worker goals (R-WK1, decision D-I).** When C3 returns a stranded `awaiting_worker` goal to `active` after an audience change or a restart, the person who heard "On it." gets no follow-up. Add a private notice to the goal owner only (`dm:<owner>`, never the changed room), without the goal summary or worker output, saying the background task stopped and can be asked for again. It must pass the §5.3 delivery-authorization contract, respect NO_STORE and PRIVATE_ONLY capture, and be suppressed when the goal has meanwhile been cancelled, purged or superseded. Owner: Phase 3 (needs the chat-bridge DM routing from workstream 3.2).

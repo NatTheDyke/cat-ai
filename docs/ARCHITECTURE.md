@@ -1011,6 +1011,7 @@ erDiagram
         text delivery_ack_at
         text created_at
         text tombstoned_at
+        text label_json
     }
 
     COGNITIVE_TRACES {
@@ -1030,11 +1031,13 @@ erDiagram
     }
 ```
 
-**Virtual Index Tables (added in schema v3; current `SCHEMA_VERSION = 5`):** Alongside `short_term_events_fts`, Phase 2 maintains three transactional virtual tables inside the same SQLite WAL database: `ltm_episodes_fts` (`FTS5`, `tokenize='porter unicode61'`, `secure-delete=1`), `ltm_episodes_vec` (`vec0`, `episode_summary_id TEXT PRIMARY KEY`, `embedding float[384] distance_metric=cosine`), and `belief_assertions_vec` (`vec0`, `assertion_id TEXT PRIMARY KEY`, `embedding float[384] distance_metric=cosine`). All three update atomically with their parent rows and delete atomically inside `PrivacyManager.purge_events` and `sweep_expired_retention`.
+**Virtual Index Tables (added in schema v3; current `SCHEMA_VERSION = 6`):** Alongside `short_term_events_fts`, Phase 2 maintains three transactional virtual tables inside the same SQLite WAL database: `ltm_episodes_fts` (`FTS5`, `tokenize='porter unicode61'`, `secure-delete=1`), `ltm_episodes_vec` (`vec0`, `episode_summary_id TEXT PRIMARY KEY`, `embedding float[384] distance_metric=cosine`), and `belief_assertions_vec` (`vec0`, `assertion_id TEXT PRIMARY KEY`, `embedding float[384] distance_metric=cosine`). All three update atomically with their parent rows and delete atomically inside `PrivacyManager.purge_events` and `sweep_expired_retention`.
 
 **Goal labels (added in `SCHEMA_VERSION = 4`):** `goals.label_json` stores each goal's complete `InformationLabel` (visibility, capture policy, provenance, taint, `content_expires_at`, source IDs), written on create and on every label narrowing, and cleared whenever the goal is tombstoned. The v3→v4 migration adds the column with no backfill: a legacy goal has no recorded label and stays *unclassified*. An unclassified goal keeps its handle (so it can be cancelled or continued), its summary is withheld from prompts, it counts as tainted, `inferred` content wherever its label is combined (`unclassified_goal_label`), and narrowing never attaches a label to it. An unparseable `label_json` is treated the same way.
 
 **Legacy anchor cleanup (`SCHEMA_VERSION = 5`, data only):** the v4→v5 migration marks expired, once, every source anchor with no expiry whose author is a guest, untrusted or unregistered person or unrecorded (never `self`). These are leftovers of sweeps before the untrusted-lineage fix. The next retention sweep treats them as expired untrusted roots.
+
+**Reminder labels (added in `SCHEMA_VERSION = 6`):** `reminders.label_json` stores the complete `InformationLabel` the creating call ran under (its context's label combined with the goal's). A reminder's text keeps that label wherever it later appears. When a read tool returns it, each item is admitted by its own label before the receipt prompt or the stored receipt sees it: items the audience may not read, that have expired or that are fenced are dropped, and the rest fold into the receipt, reply and trace labels and lineage (§6.1 item 7). When it comes due, delivery keeps the label's taint, provenance, expiry, capture floor and sources; the delivery route still decides the audience. The v5→v6 migration adds the column with no backfill. A legacy reminder stays unclassified: receipts show its ID and due time with the text withheld and count it as tainted, and it is delivered as tainted, expiring with its goal's label or its sources.
 
 ### 7.3 Separated Lineage, Retention Lifecycle & Explicit Erasure (`PrivacyManager`)
 

@@ -23,7 +23,7 @@ from uuid import UUID
 
 from cat_ai.executive.goals import ACTIVE_GOAL_STATUSES, GoalManager
 from cat_ai.executive.planner import ExecutiveCallResult, build_receipt_grounded_fallback
-from cat_ai.executive.tool_outcomes import classify_tool_batch
+from cat_ai.executive.tool_outcomes import classify_tool_batch, fold_result_labels
 from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
 from cat_ai.memory.privacy import PrivacyManager
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
@@ -244,6 +244,11 @@ class StanceHandlers:
                 now=ctx.percept.timestamp,
             )
         )
+        # P4-1 (I-01): the receipt renders the tool results, so its label covers the stored
+        # content they returned (a listed reminder's text), not only the call's context.
+        result_labels = tuple(o.result_label for o in outcomes if o.result_label is not None)
+        result_source_ids = [sid for lbl in result_labels for sid in lbl.source_ids]
+        receipt_label = fold_result_labels(receipt_label, outcomes)
         receipt_source_ids = list(
             dict.fromkeys([ctx.event_id, *receipt_label.source_ids])
         )
@@ -291,6 +296,7 @@ class StanceHandlers:
                 [
                     *(receipt_source_ids if st.commitment_isolated else st.exec_ctx_ids),
                     *(str(gid) for gid in receipt_handle_map.values()),
+                    *result_source_ids,
                 ]
             )
         )
@@ -341,6 +347,7 @@ class StanceHandlers:
                 public_watch_fragments=ex.public_watch_fragments,
                 admitted_window_turns=ex.admitted_window_turns,
                 goal_fragments=receipt_goal_frags,
+                result_labels=result_labels,
             )
         )
         eff_receipt_sources = list(dict.fromkeys([ctx.event_id, *eff_receipt_label.source_ids]))
@@ -574,6 +581,7 @@ class StanceHandlers:
         public_watch_fragments: Sequence[ContextFragment],
         admitted_window_turns: Sequence[WindowTurn],
         goal_fragments: Sequence[ContextFragment],
+        result_labels: Sequence[InformationLabel] = (),
     ) -> tuple[InformationLabel, tuple[InheritedRestriction, ...]]:
         """
         `compute_efference` for a foreground reply, measured against the percept stream's
@@ -590,5 +598,6 @@ class StanceHandlers:
             admitted_window_turns=admitted_window_turns,
             goal_fragments=goal_fragments,
             current_seq=self.world_state.latest_turn_seq(percept.stream_id),
+            result_labels=result_labels,
         )
         return label, (restrictions if stream_target == percept.stream_id else ())
