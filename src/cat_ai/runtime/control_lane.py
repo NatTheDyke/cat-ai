@@ -57,6 +57,9 @@ from cat_ai.security.policy import SecurityPolicyEngine, can_issue_stream_contro
 from cat_ai.state.world_state import WorldStateManager
 from cat_ai.workers import WorkerRunner
 
+# P4C-2: what a cancel acknowledgement shows for a goal with no recorded label.
+UNCLASSIFIED_GOAL_SUMMARY = "a goal from before labels were recorded"
+
 
 @dataclass(frozen=True)
 class Stage0Evaluation:
@@ -423,6 +426,16 @@ class ControlLane:
             prompt_source_ids.extend(self.goals.source_events_for_goal(c.goal_id))
 
         dedup_sources = list(dict.fromkeys(s for s in prompt_source_ids if s))
+        # P4C-1: the prompt lists the proposals' own text, so it carries their labels too.
+        listed_labels: list[InformationLabel] = [percept_label]
+        for c in visible_confs:
+            conf_goal = self.goals.get_goal(c.goal_id)
+            if conf_goal is not None:
+                listed_labels.append(conf_goal.label or unclassified_goal_label(conf_goal))
+                listed_labels.append(confirmation_proposal_label(c, conf_goal))
+            elif c.label is not None:
+                listed_labels.append(c.label)
+        listed_label = combine_labels(listed_labels, retention_class="derived")
         if visible_confs:
             listed = "; ".join(c.action_summary for c in visible_confs)
             prompt_text = (
@@ -436,11 +449,11 @@ class ControlLane:
             )
             prompt_goal_id = uuid4()
 
-        prompt_label = percept_label.model_copy(
+        prompt_label = listed_label.model_copy(
             update={
                 "capture_policy": CapturePolicy.NO_STORE,
                 "retention_class": "derived",
-                "source_ids": tuple(dedup_sources),
+                "source_ids": tuple(dict.fromkeys([*listed_label.source_ids, *dedup_sources])),
             }
         )
         return await self.output.emit(
@@ -516,22 +529,31 @@ class ControlLane:
             if not goal_visible_to_audience(ref_g, target_allowed_scopes):
                 # CRITICAL-3: Withhold private/restricted goal summary & action details from shared stream!
                 continue
+            goal_sources = pre_cancel_sources.get(g.goal_id, ())
             if ref_g.label is not None:
                 cancel_labels.append(ref_g.label)
-            cancel_source_ids.extend(pre_cancel_sources.get(g.goal_id, ()))
+                summary = g.summary
+            else:
+                # P4C-2: an unclassified (legacy) goal counts as tainted, never clean, and its
+                # summary stays withheld here as it is from prompts (C3, D-B).
+                cancel_labels.append(
+                    unclassified_goal_label(ref_g, source_ids=tuple(goal_sources))
+                )
+                summary = UNCLASSIFIED_GOAL_SUMMARY
+            cancel_source_ids.extend(goal_sources)
             acts = await self.actions.list_for_goal(g.goal_id)
             done = [a for a in acts if a.state == ActionState.SUCCEEDED]
             in_prog = [a for a in acts if a.state == ActionState.EXECUTING]
             unknown = [a for a in acts if a.state == ActionState.OUTCOME_UNKNOWN]
             if done:
                 names = ", ".join(a.tool_name for a in done)
-                notes.append(f"Already executed on '{g.summary}': {names}.")
+                notes.append(f"Already executed on '{summary}': {names}.")
             if in_prog:
                 names = ", ".join(a.tool_name for a in in_prog)
-                notes.append(f"Still in progress on '{g.summary}': {names} (outcome uncertain).")
+                notes.append(f"Still in progress on '{summary}': {names} (outcome uncertain).")
             if unknown:
                 names = ", ".join(a.tool_name for a in unknown)
-                notes.append(f"Outcome uncertain on '{g.summary}': {names}.")
+                notes.append(f"Outcome uncertain on '{summary}': {names}.")
         msg = f"Cancelled {len(cancelled)} goal(s)."
         if notes:
             msg += " " + " ".join(notes)

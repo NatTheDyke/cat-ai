@@ -1372,12 +1372,18 @@ class GoalManager:
             parent = self._goals.get(c.goal_id)
             if parent is None or parent.label is None:
                 continue
+            # P4C-1: the summary is the proposal's own text, so it carries the proposal's label
+            # (schema v7) as well as the goal's; a confirmation stored before v7 counts as
+            # tainted, as at approval. Worker re-entry never narrows the goal's label.
             frags.append(
                 ContextFragment(
                     fragment_id=str(c.confirmation_id),
                     kind=CONFIRMATION_FRAGMENT_KIND,
                     content=c.action_summary,
-                    label=parent.label,
+                    label=combine_labels(
+                        [parent.label, confirmation_proposal_label(c, parent)],
+                        retention_class="derived",
+                    ),
                 )
             )
         return tuple(frags)

@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes through `22def44`) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `803 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
-> **Audit Status:** **`HOLD`** at the Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `22def44`): `0 Critical · 1 High · 0 Medium · 0 Low` (§7.1). It confirmed `P4-2`–`P4-4` and every earlier finding closed, and found `P4B-1`, a path the `P4-1` fix did not cover. The first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`) and the re-run's `P4B-1` (commit pending; schema v7) are fixed. A further fresh Pass 4 re-run is next.  
+> **Automated Health:** `809 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Audit Status:** **`HOLD`** at the second Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `7eb5c30`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 0 Low` (§7.2). It confirmed `P4B-1` closed on the approval path and every earlier finding closed, and found `P4C-1` (the same label class, on the prompt-rendering path) and `P4C-2`. The first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (commit pending) are fixed. A further fresh Pass 4 re-run is next.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -46,7 +46,9 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `P4-2` | Medium (invariant-touching) | Open (Pass 4) | Fixed (dropped jobs release their goal) | `3cd0ff6` | `tests/test_p4_2_dropped_worker_release.py` (6) |
 | `P4-3` | Low | Open (Pass 4) | Fixed (stream sinks fail closed; turn-level settle; closes `R-EXC1`) | `196f53e` | `tests/test_p4_3_turn_failure_settles_goal.py` (6) |
 | `P4-4` | Low | Open (Pass 4) | Fixed (the walk counts against the deadline) | `22def44` | `tests/test_p4_4_dev_walk_deadline.py` (5) |
-| `P4B-1` | **High** | Open (Pass 4 re-run) | Fixed (schema v7 confirmation labels) | pending | `tests/test_p4b_1_confirmation_label.py` (5) |
+| `P4B-1` | **High** | Open (Pass 4 re-run) | Fixed (schema v7 confirmation labels) | `7eb5c30` | `tests/test_p4b_1_confirmation_label.py` (5) |
+| `P4C-1` | **High** | Open (Pass 4 re-run 2) | Fixed (confirmation text rendered under its proposal's label) | pending | `tests/test_p4c_confirmation_fragment_label.py` (5 of 6) |
+| `P4C-2` | Medium (invariant-touching) | Open (Pass 4 re-run 2) | Fixed (cancel ack uses the legacy goal's floor) | pending | `tests/test_p4c_confirmation_fragment_label.py` (1 of 6) |
 
 ---
 
@@ -333,7 +335,7 @@ Run by a new independent agent with a clean context, against `22def44`; the audi
 
 | ID | Severity | Finding | Disposition |
 | :--- | :--- | :--- | :--- |
-| `P4B-1` | High (same class as `P4-1`; §6.1 Principle 3, §7.3 Decision 1, I-01, I-02) | A write proposed during worker re-entry that needs confirmation was stored, on approval, under the approver's "yes" combined with the goal's label. Re-entry never narrows the goal's label, and a confirmation stored no label. So a reminder made from untrusted research output was stored clean with no expiry, and so was the reply copy. After a restart, listing it put the text into an `UNTAINTED` prompt, and the day-8 sweep left it in `reminders`, short-term memory, its index and the list receipt. This predates the first run. | Fixed (commit pending), see below. |
+| `P4B-1` | High (same class as `P4-1`; §6.1 Principle 3, §7.3 Decision 1, I-01, I-02) | A write proposed during worker re-entry that needs confirmation was stored, on approval, under the approver's "yes" combined with the goal's label. Re-entry never narrows the goal's label, and a confirmation stored no label. So a reminder made from untrusted research output was stored clean with no expiry, and so was the reply copy. After a restart, listing it put the text into an `UNTAINTED` prompt, and the day-8 sweep left it in `reminders`, short-term memory, its index and the list receipt. This predates the first run. | Fixed (`7eb5c30`), see below. Closed on the approval path by the second re-run (§7.2). |
 
 **`P4B-1` fix (architect decision: schema v7 `pending_confirmations.label_json`, chosen over narrowing the goal's label as the better long-term design).**
 - **The confirmation keeps its proposal's label:** each confirmation now stores the label its proposing call ran under. That is the call's context label combined with the goal's, with the call's extra sources added, the worker output anchor among them. Before the fix, those extra sources reached only the action record.
@@ -355,4 +357,42 @@ Run by a new independent agent with a clean context, against `22def44`; the audi
 - The `P4-4` deadline is cooperative: `os.walk` lists a whole directory before yielding, and a hanging `stat` or `resolve` is not interrupted.
 - A legacy reminder keeps `due_at_label` while its text is withheld, and its stand-in label has no expiry.
 - The first run's backlog is still open.
+
+### 7.2 Pass 4 Re-Run 2 — December 20, 2026
+
+Run by another new independent agent with a clean context, against `7eb5c30`; the audit copy was checked byte-identical to that commit.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 1 High · 1 Medium (invariant-touching) · 0 Low · 0 Medium (hygiene)`.
+
+**Closed:**
+- The Pass 3 findings `H1-P3`, `M1-P3` and `L1-P3`; `L2-P3` is consistent.
+- Every refactor-found fix, `R-WK1` (D-I) and `R-EXC1` included.
+- `P4-1` on the reported path. The auditor also checked that a reminder made from Alice's private belief is rerouted to `dm:alice` once Bob joins.
+- `P4-2`, `P4-3` and `P4-4` (`search_code` and `list_files` both stop at 2.0 s on `/usr/share`, truncated).
+- `P4B-1` on the approval path: approved output and the reply carry the proposal's label, its sources fence approval, and v6→v7 migrates.
+- No schema, API or scope drift.
+
+| ID | Severity | Finding | Disposition |
+| :--- | :--- | :--- | :--- |
+| `P4C-1` | High (same class as `P4-1` and `P4B-1`; §6.1 Principle 3, §7.3 Decision 1, I-01, I-02) | A pending confirmation's summary was rendered into later prompts (foreground, worker re-entry and the private-watch nudge, all through `GoalManager.context_fragments`) under its goal's label, not its own stored v7 label. After a restart within the confirmation's TTL, Alice's next clean turn put untrusted research text into an `UNTAINTED` prompt: a medium-risk `home.set_thermostat` ran unconfirmed, the reply was stored clean, and a reminder the model copied from the text was stored clean and survived the sweep. A pre-v7 confirmation rendered the same way, and the ambiguous-approval prompt listed proposals under the approver's label. | Fixed (commit pending), see below. |
+| `P4C-2` | Medium (invariant-touching; I-01, D-B) | The cancel acknowledgement skipped a legacy (unlabelled) goal's label and showed its summary, which prompts withhold, so the delivered ack and its stored copy were clean with no expiry. Reachable only on a database migrated from v3 that still holds an active legacy goal. | Fixed (commit pending), see below. |
+
+**Fixes.**
+- **`P4C-1`:** a confirmation's fragment now carries its goal's label combined with `confirmation_proposal_label`, the same label approval uses: the stored proposal label, or the goal's unclassified floor (tainted, inferred) for a confirmation stored before v7. The ambiguous-approval prompt combines the approver's label with each listed proposal's goal and proposal labels.
+- **`P4C-2`:** the cancel acknowledgement combines a legacy goal's unclassified floor and shows `UNCLASSIFIED_GOAL_SUMMARY` ("a goal from before labels were recorded") in place of its summary.
+- **Regressions:** `tests/test_p4c_confirmation_fragment_label.py` (6 tests, built on the auditor's reproductions):
+  - the auditor's scenario: after a restart the owner's next turn is tainted and the medium-risk write is not executed unconfirmed;
+  - the fragment carries the proposal's taint, provenance, expiry and sources;
+  - a confirmation stored before v7 renders as tainted;
+  - text copied from the proposal into a reminder keeps its label and is gone after the day-8 sweep;
+  - the ambiguous-approval prompt is clean for clean proposals and tainted for pre-v7 ones;
+  - the cancel ack for a legacy goal is tainted and withholds the summary.
+
+  On the pre-fix code all six fail.
+- **Mutations:** 6 of 6 caught.
+
+**Backlog** (does not affect the verdict):
+- `label_from_watch_item` makes up a clean `user_stated` label for an unlabelled watch item; the `text_sim` dev command creates such items.
+- Approval's `_validate_dispatch_context` checks the approver's and the goal's labels but not the confirmation's own. Not exploitable now: the audience revision is bound, and the confirmation TTL is shorter than any label expiry.
+- The earlier runs' backlog is still open.
 
