@@ -67,7 +67,7 @@ _PHASES = (
 )
 _FRAMES: dict[type[Any], int] = {
     TurnContext: 21,
-    PerceptionResult: 5,
+    PerceptionResult: 6,  # P4I-1: + agenda_rendered
     ExecutiveContext: 15,
     WorkerTurnContext: 19,
     WorkerReentryAdmission: 11,

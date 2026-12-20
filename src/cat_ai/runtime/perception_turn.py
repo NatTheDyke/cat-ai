@@ -400,6 +400,22 @@ class PerceptionTurn:
                 if w.source_event_id is not None and w.visibility_scope.startswith("private:")
             )
         )
+        # P4I-1: every watch rendered into the Stage 1/2 prompts is context a parse may
+        # paraphrase. Traces exposing them are linked to each watch, its request and its goal.
+        # A watch is itself linked to every source its label records (P4G-1), so forgetting
+        # a recalled fact behind it reaches the trace through the watch.
+        agenda_lineage_ids = list(
+            dict.fromkeys(
+                sid
+                for w in active_agenda.items
+                for sid in (
+                    str(w.watch_id),
+                    str(w.source_event_id) if w.source_event_id is not None else "",
+                    str(w.source_goal_id) if w.source_goal_id is not None else "",
+                )
+                if sid
+            )
+        )
         matched_watches: list[WatchItem] = []
         stage1_msgs: list[dict[str, str]]
         gate_decision: Literal["S", "N", "E"] = "E"
@@ -528,7 +544,13 @@ class PerceptionTurn:
                         trace_id=ctx.percept.trace_id,
                         event_id=ctx.event_id,
                         context_event_ids=list(
-                            dict.fromkeys([*ctx.window_event_ids_for_context, *private_agenda_src_ids])
+                            dict.fromkeys(
+                                [
+                                    *ctx.window_event_ids_for_context,
+                                    *private_agenda_src_ids,
+                                    *agenda_lineage_ids,
+                                ]
+                            )
                         ),
                         stage="stage1_micro_gate",
                         payload=gate_out.result.model_dump(mode="json"),
@@ -674,7 +696,12 @@ class PerceptionTurn:
 
         stage2_ctx_ids = list(
             dict.fromkeys(
-                [*ctx.window_event_ids_for_context, *private_agenda_src_ids, *matched_watch_src_ids]
+                [
+                    *ctx.window_event_ids_for_context,
+                    *private_agenda_src_ids,
+                    *matched_watch_src_ids,
+                    *agenda_lineage_ids,
+                ]
             )
         )
         # M1 / CRITICAL-1: NEVER write parsed_json or shared-room trace when private_agenda_present or NO_STORE!
@@ -700,11 +727,13 @@ class PerceptionTurn:
         # external rolling-window turns entered Stage 2 (self-contained parse). When window turns
         # were exposed, `stage2_full_parse` is already stored in `cognitive_traces` WITH full
         # `trace_context_events` linkage so both explicit forget and retention sweeps purge it cleanly!
+        # P4I-1: a rendered watch is context too, so its parse is not self-contained either.
         if (
             not ctx.is_ephemeral
             and not private_watches
             and not private_agenda_present
             and not ctx.window_event_ids_for_context
+            and not active_agenda.items
             and stage2_trace_cap != CapturePolicy.NO_STORE
             and label_permits_persistence(stage0_bundle_preview.effective_label)
         ):
@@ -827,4 +856,5 @@ class PerceptionTurn:
             public_watches=public_watches,
             public_watch_src_ids=public_watch_src_ids,
             public_parsed=public_parsed,
+            agenda_rendered=bool(active_agenda.items),
         )

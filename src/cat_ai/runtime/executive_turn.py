@@ -289,6 +289,7 @@ class ExecutiveTurn:
             if (
                 perc.private_watches
                 or perc.private_agenda_present
+                or perc.agenda_rendered  # P4I-1: Stage 2 saw the watches' text
                 or st.broad_is_ephemeral
                 or bool(ctx.window_event_ids_for_context)
             )

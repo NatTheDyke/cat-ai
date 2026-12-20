@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes through `22def44`) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `851 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
-> **Audit Status:** **`HOLD`** at the seventh Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `71f0817`): `0 Critical · 0 High · 1 Medium (invariant-touching) · 0 Low` (§7.8). It confirmed every earlier finding and the watch-lifetime decision closed, and found `P4H-1`. The sixth re-run (at `65a0737`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4G-1`, `P4G-2`, §7.7); the fifth re-run (at `6503122`) was `HOLD` with `1 High · 2 Medium (invariant-touching)` (`P4F-1` to `P4F-3`, §7.6); the fourth re-run (at `2121756`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4E-1`, `P4E-2`, §7.5); the third re-run (at `97881e2`) was `HOLD` with `1 High` (`P4D-1`, §7.3); the second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, a label-class sweep followed (§7.4, `2121756`), the fourth re-run's `P4E-1` and `P4E-2` are fixed (`6503122`), the fifth re-run's `P4F-1` to `P4F-3` are fixed (`65a0737`), and the sixth re-run's `P4G-1` and `P4G-2` are fixed (`5a69a31`), with the architect's watch-expiry decision after it (`71f0817`), and the seventh re-run's `P4H-1` is fixed (commit pending). A further fresh Pass 4 re-run is next.  
+> **Automated Health:** `854 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Audit Status:** **`HOLD`** at the eighth Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `cb3e952`): `0 Critical · 0 High · 1 Medium (invariant-touching) · 0 Low` (§7.9). It confirmed every earlier finding closed and found `P4I-1`. The seventh re-run (at `71f0817`) was `HOLD` with `1 Medium (invariant-touching)` (`P4H-1`, §7.8); the sixth re-run (at `65a0737`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4G-1`, `P4G-2`, §7.7); the fifth re-run (at `6503122`) was `HOLD` with `1 High · 2 Medium (invariant-touching)` (`P4F-1` to `P4F-3`, §7.6); the fourth re-run (at `2121756`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4E-1`, `P4E-2`, §7.5); the third re-run (at `97881e2`) was `HOLD` with `1 High` (`P4D-1`, §7.3); the second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, a label-class sweep followed (§7.4, `2121756`), the fourth re-run's `P4E-1` and `P4E-2` are fixed (`6503122`), the fifth re-run's `P4F-1` to `P4F-3` are fixed (`65a0737`), and the sixth re-run's `P4G-1` and `P4G-2` are fixed (`5a69a31`), with the architect's watch-expiry decision after it (`71f0817`), the seventh re-run's `P4H-1` is fixed (`cb3e952`), and the eighth re-run's `P4I-1` is fixed (commit pending). A further fresh Pass 4 re-run is next.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -57,7 +57,8 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `P4F-3` | Medium (invariant-touching) | Open (Pass 4 re-run 5) | Fixed (a source past retention no longer binds a labelled reminder, swept or not) | `65a0737` | `tests/test_p4f_3_reminder_no_restart.py` (2) |
 | `P4G-1` | Medium (invariant-touching) | Open (Pass 4 re-run 6) | Fixed (a watch is linked to, fenced and evicted by its label's sources) | `5a69a31` | `tests/test_p4g_1_watch_label_lineage.py` (3) |
 | `P4G-2` | **High** | Open (Pass 4 re-run 6) | Fixed (the private-watch DM goal is linked to its label's sources) | `5a69a31` | `tests/test_p4g_2_dm_goal_lineage.py` (2) |
-| `P4H-1` | Medium (invariant-touching) | Open (Pass 4 re-run 7) | Fixed (the private watch lane uses only the watches the DM may show) | pending | `tests/test_p4h_1_dropped_watch_text.py` (3) |
+| `P4H-1` | Medium (invariant-touching) | Open (Pass 4 re-run 7) | Fixed (the private watch lane uses only the watches the DM may show) | `cb3e952` | `tests/test_p4h_1_dropped_watch_text.py` (3) |
+| `P4I-1` | Medium (invariant-touching) | Open (Pass 4 re-run 8) | Fixed (perception output from a prompt listing watches is linked to them; goal default summary) | pending | `tests/test_p4i_1_perception_watch_lineage.py` (3) |
 
 ---
 
@@ -661,7 +662,7 @@ Run by another new independent agent with a clean context, against `71f0817`.
 
 | ID | Severity | Finding | Disposition |
 | :--- | :--- | :--- | :--- |
-| `P4H-1` | Medium (invariant-touching; same class as `P4G-1` and `P4G-2`; I-08, I-01, I-02) | A watch proposed from Alice's private recall in a channel has a label holding both `private:alice` and that channel's scope; since the §7.4 watch-scope fix it is routed privately. When Bob's turn in another room matched it, the private watch lane's DM bundle dropped the watch fragment (the channel scope is not allowed in her DM). The lane still put every matched watch's description into the DM prompt (the matched note) and used it as the DM goal summary's fallback, and the goal was linked to none of the watch label's sources. After the fact was purged the goal kept its text, and after a restart it was rendered into Alice's DM prompts. Reachable since `2121756`. | Fixed (commit pending), see below. |
+| `P4H-1` | Medium (invariant-touching; same class as `P4G-1` and `P4G-2`; I-08, I-01, I-02) | A watch proposed from Alice's private recall in a channel has a label holding both `private:alice` and that channel's scope; since the §7.4 watch-scope fix it is routed privately. When Bob's turn in another room matched it, the private watch lane's DM bundle dropped the watch fragment (the channel scope is not allowed in her DM). The lane still put every matched watch's description into the DM prompt (the matched note) and used it as the DM goal summary's fallback, and the goal was linked to none of the watch label's sources. After the fact was purged the goal kept its text, and after a restart it was rendered into Alice's DM prompts. Reachable since `2121756`. | Fixed (`cb3e952`), see below. |
 
 **`P4H-1` fix.**
 - Ambient path: only the watches the DM bundle admitted are used for the matched note, the summary fallback and the goal's links. When none is admitted, the lane sends nothing (its nudge would have been refused at emit anyway).
@@ -677,5 +678,39 @@ Run by another new independent agent with a clean context, against `71f0817`.
 **Backlog** (does not affect the verdict):
 - Worker re-entry shows a legacy goal's raw summary in its utterance, which D-B says to withhold. The prompt is still tainted through the goal's floor. Not reproduced.
 - Two watch checks look only at the watch's own ID, request and goal, not its label sources: the pending-eviction check in `AttentionAgendaManager.load_from_store` and the "fenced mid-flight" filter in `perception_turn.py`. Both are race windows; purge closure itself goes through the `P4G-1` edges.
+- The earlier runs' backlog is still open.
+
+**Commit:** `cb3e952`.
+
+### 7.9 Pass 4 Re-Run 8 — December 20, 2026
+
+Run by another new independent agent with a clean context, against `cb3e952`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 1 Medium (invariant-touching) · 0 Low`.
+
+**Closed:** every earlier finding, including `P4H-1` and the watch-lifetime decision; most by running the fix commit's regressions on its parent tree. No schema, API or scope drift.
+
+| ID | Severity | Finding | Disposition |
+| :--- | :--- | :--- | :--- |
+| `P4I-1` | Medium (invariant-touching; same root cause as `P4G-1` and `P4G-2`; I-08, I-02) | The Stage 1/2 prompts list every eligible public watch's description. What is stored from them (the `stage2_full_parse` trace, and the parse written onto the request's STM row when no window turn was in view) was linked only to the window turns, the request and the matched watches' requests, never to the watches shown. With no window turn in view, a new goal's default summary was Stage 2's `topic_summary`, and the goal-summary rule (`P4F-2`) does not count watches as in view. Scenario: an observe-only watch paraphrasing a recalled fact; after a restart Bob addresses the cat and Stage 2's topic paraphrases the watch; after the fact was purged (the watch goes, `P4G-1`), the paraphrase stayed in the trace, on the STM row and, with a `clarify` reply, in an active goal's summary rendered into Bob's next prompt. Private watches were already guarded (NO_STORE traces, request-text summary). Predates C14. | Fixed (commit pending), see below. |
+
+**`P4I-1` fix.**
+- The Stage 1 and Stage 2 traces are linked to every watch rendered into those prompts, its request and its goal. A watch is itself linked to its label's sources (`P4G-1`), so forgetting a recalled fact behind it reaches the trace through the watch. (Linking the traces to the label sources directly was tried and is redundant: its mutation survived.)
+- A parse is written onto the request's STM row only when nothing but the request was in view: no window turn and, now, no watch. Otherwise it is kept only as the linked trace (P6-HIGH-1).
+- A new goal's default summary is the request, not Stage 2's topic, when any watch was shown (`PerceptionResult.agenda_rendered`, new).
+- `tests/test_c7_turn_phases.py` pins the number of fields of each turn frame; `PerceptionResult` now has 6. This is an internal turn type, not the facade contract.
+- **Regressions:** `tests/test_p4i_1_perception_watch_lineage.py` (3 tests):
+  - the parse of a shown watch is kept only as a linked trace and goes with the fact;
+  - a new goal is summarized by the request, and nothing of the paraphrase is left or rendered after the purge;
+  - a control: a self-contained parse (no window turn, no watch) is still stored on the request's row.
+
+  On the pre-fix code the two defect tests fail and the control passes.
+- **Mutations:** 3 of 3 caught.
+
+**Backlog** (does not affect the verdict):
+- A reminder delivered after its request's 90-day retention stores its delivered copy with no retention deadline. The next start-up sweep removes it through lineage, so nothing outlives its source; it is an inconsistency, not a leak.
+- A matched private watch the DM bundle drops (`P4H-1`) is still marked fired, so its cooldown is spent with no nudge sent.
+- When Stage 2 saw private watches and there are no memory queries, the copied public parse keeps `target_name` and `mentioned_entities` from the private-lane parse. Predates C14.
+- The `P4H-1` filter in the direct nudge checks audience but not label expiry; this matters only for legacy watches.
 - The earlier runs' backlog is still open.
 

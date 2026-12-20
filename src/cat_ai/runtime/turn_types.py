@@ -145,6 +145,9 @@ class PerceptionResult:
     public_watch_src_ids: list[str]
     # The parse the public reply is planned from (re-parsed without private-lane context).
     public_parsed: FullParseLLMOutput
+    # P4I-1: whether any watch was rendered into the Stage 1/2 prompts (context the parse,
+    # and so its topic summary, may paraphrase).
+    agenda_rendered: bool = False
 
 
 @dataclass(frozen=True)
