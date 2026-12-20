@@ -2186,52 +2186,16 @@ class CognitiveEngine:
             ):
                 return None
             deep_budget = ex.exec_role.thinking_budgets.get("complex", 768)
-            st.exec_res = await self._deliberate_with_optional_stream(
-                stream_target=ex.stream_target,
-                target_sit=ex.output_sit,
-                target_allowed_scopes=ex.output_allowed_scopes,
-                stream_label=st.broad_bundle.effective_label,
-                source_event_ids=st.broad_source_ids,
-                present_snapshot=ex.snapshot,
-                active_goals_block=ex.goals_block,
-                recent_history=ex.admitted_window_lines,
-                recalled_snippets=tuple(st.admitted_recalled_lines[:8]),
-                speaker_header=f"{ctx.ident.display_name} ({ctx.ident.permission_tier.value})",
-                utterance=ctx.percept.content,
-                thinking_budget=deep_budget,
-                context_tainted=st.context_tainted,
-                taint_sources=st.taint_sources,
-                pending_confirmations_block=ex.pending_conf_block,
-                extra_note=f"Deeper pass requested ({st.out.escalation_reason}). Finalize now.",
-                owner_person_id=ctx.ident.person_id,
-                turn_abort=ctx.turn_abort,
-                now=ctx.percept.timestamp,
-            )
-            esc_fence_ids = list(st.broad_source_ids)
             if (
-                st.exec_res.aborted
-                or ctx.turn_abort.is_set()
-                or self.privacy.any_parent_fenced(esc_fence_ids)
-            ):
-                return None
-            st.out = st.exec_res.output
-            await self.store.record_trace(
-                trace_id=ctx.percept.trace_id,
-                event_id=ctx.event_id,
-                context_event_ids=st.exec_ctx_ids,
-                stage="executive_escalated_think",
-                payload={
-                    "output": st.out.model_dump(mode="json"),
-                    "context_tainted": st.context_tainted,
-                    "taint_sources": list(st.taint_sources),
-                    "ungrounded_claim": st.exec_res.ungrounded_claim_detected,
-                    "streamed_chars": st.exec_res.streamed_chars,
-                    "wall_ms": round(st.exec_res.wall_ms, 1),
-                },
-                capture_policy=st.broad_trace_capture,
-            )
-            if (
-                await self._fg_resolve_stance(ctx, ex, st, budget=deep_budget, fence_ids=esc_fence_ids)
+                await self._fg_second_pass_deliberation(
+                    ctx,
+                    ex,
+                    st,
+                    budget=deep_budget,
+                    snippet_cap=8,
+                    extra_note=f"Deeper pass requested ({st.out.escalation_reason}). Finalize now.",
+                    trace_stage="executive_escalated_think",
+                )
                 is None
             ):
                 return None
@@ -2310,8 +2274,7 @@ class CognitiveEngine:
                     ]
                 )
             )
-            mem_fence_ids = list(st.broad_source_ids)
-            if self.privacy.any_parent_fenced(mem_fence_ids):
+            if self.privacy.any_parent_fenced(st.broad_source_ids):
                 return None
 
             st.has_untrusted_mem = (
@@ -2331,50 +2294,16 @@ class CognitiveEngine:
                 st.taint_sources = (*st.taint_sources, "labelled_context_taint")
 
             reentry_budget = select_thinking_budget(perc.public_parsed, ex.exec_role, is_reentry=True)
-            st.exec_res = await self._deliberate_with_optional_stream(
-                stream_target=ex.stream_target,
-                target_sit=ex.output_sit,
-                target_allowed_scopes=ex.output_allowed_scopes,
-                stream_label=st.broad_bundle.effective_label,
-                source_event_ids=st.broad_source_ids,
-                present_snapshot=ex.snapshot,
-                active_goals_block=ex.goals_block,
-                recent_history=ex.admitted_window_lines,
-                recalled_snippets=tuple(st.admitted_recalled_lines[:14]),
-                speaker_header=f"{ctx.ident.display_name} ({ctx.ident.permission_tier.value})",
-                utterance=ctx.percept.content,
-                thinking_budget=reentry_budget,
-                context_tainted=st.context_tainted,
-                taint_sources=st.taint_sources,
-                pending_confirmations_block=ex.pending_conf_block,
-                owner_person_id=ctx.ident.person_id,
-                turn_abort=ctx.turn_abort,
-                now=ctx.percept.timestamp,
-            )
             if (
-                st.exec_res.aborted
-                or ctx.turn_abort.is_set()
-                or self.privacy.any_parent_fenced(mem_fence_ids)
-            ):
-                return None
-            st.out = st.exec_res.output
-            await self.store.record_trace(
-                trace_id=ctx.percept.trace_id,
-                event_id=ctx.event_id,
-                context_event_ids=st.exec_ctx_ids,
-                stage="executive_reentry_memory",
-                payload={
-                    "output": st.out.model_dump(mode="json"),
-                    "context_tainted": st.context_tainted,
-                    "taint_sources": list(st.taint_sources),
-                    "ungrounded_claim": st.exec_res.ungrounded_claim_detected,
-                    "streamed_chars": st.exec_res.streamed_chars,
-                    "wall_ms": round(st.exec_res.wall_ms, 1),
-                },
-                capture_policy=st.broad_trace_capture,
-            )
-            if (
-                await self._fg_resolve_stance(ctx, ex, st, budget=reentry_budget, fence_ids=mem_fence_ids)
+                await self._fg_second_pass_deliberation(
+                    ctx,
+                    ex,
+                    st,
+                    budget=reentry_budget,
+                    snippet_cap=14,
+                    extra_note=None,
+                    trace_stage="executive_reentry_memory",
+                )
                 is None
             ):
                 return None
@@ -2402,6 +2331,71 @@ class CognitiveEngine:
             )
 
         return CONTINUE_TURN
+
+    async def _fg_second_pass_deliberation(
+        self,
+        ctx: TurnContext,
+        ex: ExecutiveContext,
+        st: TurnState,
+        *,
+        budget: int,
+        snippet_cap: int,
+        extra_note: str | None,
+        trace_stage: str,
+    ) -> _ContinueTurn | None:
+        """
+        C8 block B, shared by the thinking and recall escalations once each has prepared its
+        context: the second deliberation, its abort and fence check, its trace, then stance
+        resolution (`_fg_resolve_stance`) with the same budget and fence set. The thinking pass
+        reuses the first pass's bundles with the `complex` budget and a "deeper pass" note; the
+        recall pass has rebuilt the bundles, taint and exposure IDs and uses the re-entry
+        budget. `None` ends the turn.
+        """
+        fence_ids = list(st.broad_source_ids)
+        st.exec_res = await self._deliberate_with_optional_stream(
+            stream_target=ex.stream_target,
+            target_sit=ex.output_sit,
+            target_allowed_scopes=ex.output_allowed_scopes,
+            stream_label=st.broad_bundle.effective_label,
+            source_event_ids=st.broad_source_ids,
+            present_snapshot=ex.snapshot,
+            active_goals_block=ex.goals_block,
+            recent_history=ex.admitted_window_lines,
+            recalled_snippets=tuple(st.admitted_recalled_lines[:snippet_cap]),
+            speaker_header=f"{ctx.ident.display_name} ({ctx.ident.permission_tier.value})",
+            utterance=ctx.percept.content,
+            thinking_budget=budget,
+            context_tainted=st.context_tainted,
+            taint_sources=st.taint_sources,
+            pending_confirmations_block=ex.pending_conf_block,
+            extra_note=extra_note,
+            owner_person_id=ctx.ident.person_id,
+            turn_abort=ctx.turn_abort,
+            now=ctx.percept.timestamp,
+        )
+        if (
+            st.exec_res.aborted
+            or ctx.turn_abort.is_set()
+            or self.privacy.any_parent_fenced(fence_ids)
+        ):
+            return None
+        st.out = st.exec_res.output
+        await self.store.record_trace(
+            trace_id=ctx.percept.trace_id,
+            event_id=ctx.event_id,
+            context_event_ids=st.exec_ctx_ids,
+            stage=trace_stage,
+            payload={
+                "output": st.out.model_dump(mode="json"),
+                "context_tainted": st.context_tainted,
+                "taint_sources": list(st.taint_sources),
+                "ungrounded_claim": st.exec_res.ungrounded_claim_detected,
+                "streamed_chars": st.exec_res.streamed_chars,
+                "wall_ms": round(st.exec_res.wall_ms, 1),
+            },
+            capture_policy=st.broad_trace_capture,
+        )
+        return await self._fg_resolve_stance(ctx, ex, st, budget=budget, fence_ids=fence_ids)
 
     async def _fg_dispatch(
         self,

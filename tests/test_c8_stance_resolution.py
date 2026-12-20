@@ -218,3 +218,36 @@ async def test_purge_during_restricted_pass_ends_turn_before_any_commitment(
         assert not engine.personal_mcp._reminders and not engine.personal_mcp._due_reminders
         assert emitted == []
 
+
+# scenario -> expected shared-tail arguments per second pass (inventory §4.2, intentional)
+SECOND_PASS_ARGS: dict[str, tuple[list[dict[str, Any]], list[tuple[int, bool, str]]]] = {
+    "thinking": ([_ESC, _CREATE], [(8, True, "executive_escalated_think")]),
+    "recall": ([_RMM, _CREATE], [(14, False, "executive_reentry_memory")]),
+    "thinking_then_recall": (
+        [_ESC, _RMM, _CREATE],
+        [(8, True, "executive_escalated_think"), (14, False, "executive_reentry_memory")],
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", sorted(SECOND_PASS_ARGS))
+async def test_second_passes_keep_their_own_caps_notes_and_trace_stages(
+    tmp_path: Path, scenario: str
+) -> None:
+    script, expected = SECOND_PASS_ARGS[scenario]
+    seen: list[tuple[int, bool, str]] = []
+
+    def _spy(engine: CognitiveEngine) -> None:
+        original = engine._fg_second_pass_deliberation
+
+        async def _tail(*args: Any, **kwargs: Any) -> Any:
+            note = kwargs["extra_note"]
+            deeper = bool(note and "Deeper pass requested" in note)
+            seen.append((kwargs["snippet_cap"], deeper, kwargs["trace_stage"]))
+            return await original(*args, **kwargs)
+
+        engine._fg_second_pass_deliberation = _tail  # type: ignore[method-assign]
+
+    _, effects, _ = await _run_turn(tmp_path, script, _spy)
+    assert seen == expected
+    assert effects["goals"] == [(ROOM, "completed", "C0 topic", "alice")]

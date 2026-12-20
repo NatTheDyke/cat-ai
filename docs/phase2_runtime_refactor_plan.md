@@ -340,7 +340,7 @@ Do not change intentional branch differences just to reduce duplication. Any add
 - **Worker prerequisites closed.** `tests/test_c8_worker_reentry_gaps.py` (5 tests) covers research-worker untrusted wrapping and the per-call liveness check inside the re-entry tool batch. A mutation run catches never wrapping, no sanitizing, and both liveness checks removed. The research-name rule alone and each liveness check alone are redundant (inventory §8.4).
 - **Block A merged.** `_fg_resolve_stance` replaces the three post-deliberation copies; `engine.py` goes from 5,823 to 5,629 lines. Every remaining difference was classified U and reduces to identity, because `active_goal` is statically `None` on entry. An argument-substituted AST diff against each pre-merge copy shows only those differences. The two intentional differences (restricted-pass budget and fence set) are parameters.
 - **Tests.** `tests/test_c8_stance_resolution.py` (10 tests) checks three things: a second pass that ends the turn never reaches dispatch, the restricted pass reuses the active pass's budget, and a purge during the restricted pass ends the turn before any commitment on both the first and the deeper pass. These pass on the pre-merge engine. A mutation run catches 4 of 5 seeded faults. The survivor, ignoring the fence set after the restricted pass, is an equivalent mutant: a purge of those sources also aborts the in-flight stream, and no await separates the call's return from the check.
-- **Open.** Merging B1/B2 and sharing narrow helpers with worker re-entry wait for decisions 1–6 in inventory §8.5.
+- **Open at the time.** Merging B1/B2 and sharing narrow helpers with worker re-entry waited for decisions 1–6 in inventory §8.5. Both are done in parts 3 and 4.
 
 **C8 progress (part 2, semantic).** Decisions 1–6 were taken as recommended (inventory §8.6), each with tests in `tests/test_c8_decisions.py` and the updated C0 and C7 pins:
 
@@ -350,6 +350,13 @@ Do not change intentional branch differences just to reduce duplication. Any add
 - the goal-status asymmetry is intentional;
 - `R-RCP1` fixed (a stopped receipt reply still settles the goal), and `R-EXC1` recorded;
 - unreachable goal-bearing branches removed.
+
+**C8 progress (part 3, mechanical).** `_fg_second_pass_deliberation` now holds the shared tail of the thinking and recall escalations: deliberation, the abort and fence check, the trace, then `_fg_resolve_stance`. Each escalation keeps its own prefix:
+
+- the thinking pass keeps its audience check and `complex` budget;
+- the recall pass keeps its recall, rebuild, re-check and taint.
+
+What differs between them is passed in as parameters: budget, snippet cap (8 / 14), the "deeper pass" note, and trace stage. An argument-substituted AST diff against each pre-merge copy differs only in where the fence list is built and in returning the result directly. Nothing mutates the fence list. Two pins were added to `tests/test_c8_stance_resolution.py` (one per escalation, plus a thinking-then-recall case): they check that each pass keeps its cap, note and stage. A mutation run catches all 6 seeded faults, including the snippet cap, which no test covered before.
 
 ### C9–C11 — Move phases into runtime modules [mechanical series]
 

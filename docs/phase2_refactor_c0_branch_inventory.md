@@ -247,3 +247,9 @@ An argument-substituted AST diff of the helper against each pre-merge copy shows
    Observe-only never attaches to, completes or changes a goal.
 
 Tests: `tests/test_c8_decisions.py` (7). All fail on the pre-decision engine. A mutation run catches all 7 seeded reversals: no explicit check, no taint fields, observe-only dropping the block, observe-only with a block left `active`, no settle on a stopped receipt, no settle after a batch abort, settle after a purge.
+
+### 8.7 Mechanical merges (C8 part 3)
+
+| Shared code | Call sites | Parameters / kept apart | Equivalence evidence |
+|---|---|---|---|
+| `_fg_second_pass_deliberation` | Thinking escalation (B1), recall escalation (B2) | Budget, snippet cap 8/14, "deeper pass" note vs. none, trace stage. The prefixes stay at the call sites: thinking keeps its audience check; recall keeps its recall, rebuild, audience check, fence check and taint. | Argument-substituted AST diff against `engine_pre_c8c`. Pins on each pass's arguments. 6/6 mutants caught. |
