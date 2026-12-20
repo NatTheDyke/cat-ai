@@ -666,7 +666,24 @@ class PersonalMcpServer:
                         child_kind="reminder",
                         now=ts,
                     )
-                if self._store.is_fenced([rid, entry.goal_id, source_event_id]):
+                # P4B-1: link the label's own sources (worker output, recalled memory) too, so
+                # the retention sweep and purge reach a reminder derived from them.
+                label_parents = [
+                    sid
+                    for sid in dict.fromkeys(label.source_ids if label is not None else ())
+                    if sid and sid not in (rid, source_event_id, str(goal_id))
+                ]
+                if label_parents:
+                    kinds = await self._store.classify_node_kinds(label_parents)
+                    for pid in label_parents:
+                        await self._store.add_derivation_edge(
+                            parent_id=pid,
+                            parent_kind=kinds.get(pid, "short_term_event"),
+                            child_id=rid,
+                            child_kind="reminder",
+                            now=ts,
+                        )
+                if self._store.is_fenced([rid, entry.goal_id, source_event_id, *label_parents]):
                     return {"ok": False, "reason": "purged_by_privacy_fence"}
 
             self._reminders[rid] = entry

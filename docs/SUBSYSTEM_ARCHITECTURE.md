@@ -1,7 +1,7 @@
 # `cat-ai` — As-Built Subsystem Architecture, Layouts & Behavioral Reference
 
 > **Specification Baseline:** Normative v2.3 ([ARCHITECTURE.md](ARCHITECTURE.md))  
-> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 6` since Phase 2 C14 (P4-1, reminder labels), 58 Python source modules (excluding `__init__.py`) across 16 packages, 58 test files / `798` tests)  
+> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 7` since Phase 2 C14 (P4-1 reminder labels in v6, P4B-1 confirmation labels in v7), 58 Python source modules (excluding `__init__.py`) across 16 packages, 59 test files / `803` tests)  
 > **Hardware Target:** Profile A Default — Single NVIDIA RTX 4090 (`24.00 GiB`) running `Qwen3-30B-A3B-Q4_K_M` on `/usr/bin/llama-server` across 3 pinned unified-KV slots (`id_slot = 0, 1, 2`) + CPU-only `BAAI/bge-small-en-v1.5` ONNX embeddings (`0.00 GiB` VRAM)  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
@@ -91,7 +91,7 @@ flowchart TB
         WTOOL["mcp/builtin_servers/readability_fetch.py & dev_readonly.py"]
     end
 
-    subgraph MemSub["4-Tier 3-Time Memory & Privacy (SQLite v6 + FTS5 + sqlite-vec)"]
+    subgraph MemSub["4-Tier 3-Time Memory & Privacy (SQLite v7 + FTS5 + sqlite-vec)"]
         STORE["memory/sqlite_store.py (Single WAL Store + CAS + vec0 + FTS5)"]
         MERG["memory/merger.py (Adaptive RRF Recall + 1-Step Bounded Escalation)"]
         CONS["memory/consolidator.py (Slot 2 Priority 40 Trust-Partitioned Sleep)"]
@@ -438,7 +438,7 @@ flowchart TB
         STM2["short_term_events + stm_fts (FTS5, secure-delete=1)<br/>Raw retention: Owner=inf, Household=90d, Guest=7d, Untrusted=1d"]
     end
 
-    subgraph T3["Tier 3: Consolidated Semantic & Episodic LTM (SQLite v6)"]
+    subgraph T3["Tier 3: Consolidated Semantic & Episodic LTM (SQLite v7)"]
         BEL["belief_assertions + belief_assertions_vec (vec0 384-dim cosine)<br/>3-Time: source_event_time | valid_from..valid_until | recorded_at..invalidated_at<br/>Statuses: active | contested | superseded | retracted"]
         EP["ltm_episodes + ltm_episodes_fts (FTS5) + ltm_episodes_vec (vec0 384-dim)<br/>Approved LTM retention: Owner=inf, Household=365d, Guest<=7d, Untrusted<=1d"]
         ANC["source_anchors (Content-free post-STM-expiry roots for explicit forget)"]
@@ -456,7 +456,7 @@ flowchart TB
     STM2 & BEL & EP --> EXP2
 ```
 
-### 9.2 SQLite `SCHEMA_VERSION = 6` Physical Store (`memory/sqlite_store.py`, `5,141` lines)
+### 9.2 SQLite `SCHEMA_VERSION = 7` Physical Store (`memory/sqlite_store.py`, `5,141` lines)
 All durable state lives in **one** transactional SQLite WAL database (`16` relational tables + `2` `FTS5` virtual tables with `secure-delete=1` + `2` `sqlite-vec` `vec0` 384-dim cosine virtual tables):
 - **Core Relational Tables:** `persons`, `person_identities`, `person_relationships`, `short_term_events`, `belief_assertions`, `ltm_episodes`, `source_anchors`, `derivation_edges`, `goals`, `preapproved_grants`, `action_grant_claims`, `action_records`, `pending_confirmations`, `watch_items`, `observed_entities`, `stream_situations`, `reminders`, `cognitive_traces`, `trace_context_events`.
 - **`sqlite-vec` Transaction Discipline:** `vec0` tables with `TEXT PRIMARY KEY` use explicit `DELETE` + `INSERT` inside `BEGIN IMMEDIATE` transactions (avoiding `sqlite-vec 0.1.9` `INSERT OR REPLACE` constraint errors), progressive KNN oversampling (`max(limit*8, 64) -> 512 -> 4096`), and deterministic `None -> distance=1.0, score=0.0` sorting.

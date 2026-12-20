@@ -18,7 +18,11 @@ from uuid import UUID
 
 from cat_ai.bus.event_bus import EventBus
 from cat_ai.executive.actions import ActionLedger
-from cat_ai.executive.goals import ACTIVE_GOAL_STATUSES, GoalManager
+from cat_ai.executive.goals import (
+    ACTIVE_GOAL_STATUSES,
+    GoalManager,
+    confirmation_proposal_label,
+)
 from cat_ai.mcp.builtin_servers.personal import PersonalMcpServer
 from cat_ai.mcp.builtin_servers.virtual_home import VirtualHomeMcpServer
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
@@ -79,10 +83,28 @@ class ToolExecutionOutcome:
 WITHHELD_REMINDER_TEXT = "[text withheld: reminder has no recorded label]"
 
 
-def _content_label(*labels: InformationLabel | None) -> InformationLabel | None:
-    """The label a call's stored output inherits: its context's labels combined, or None."""
+def _content_label(
+    *labels: InformationLabel | None, extra_source_ids: Sequence[str] = ()
+) -> InformationLabel | None:
+    """
+    The label a call's stored output inherits: its context's labels combined, or None. A call's
+    extra sources (the worker output or recalled memory a proposal came from, which the action
+    record is linked to) join its `source_ids`, so stored output is linked to them as well
+    (P4B-1).
+    """
     present = [lbl for lbl in labels if lbl is not None]
-    return combine_labels(present, retention_class="derived") if present else None
+    if not present:
+        return None
+    combined = combine_labels(present, retention_class="derived")
+    if extra_source_ids:
+        combined = combined.model_copy(
+            update={
+                "source_ids": tuple(
+                    dict.fromkeys([*combined.source_ids, *(s for s in extra_source_ids if s)])
+                )
+            }
+        )
+    return combined
 
 
 class MCPRegistry:
@@ -588,6 +610,9 @@ class MCPRegistry:
                 ttl_sec=eval_res.confirmation_ttl_sec,
                 source_event_id=source_event_id,
                 ephemeral=False,
+                label=_content_label(
+                    effective_label, fresh_goal.label, extra_source_ids=norm_extra_source_ids
+                ),
                 now=ts,
             )
             if self._goals.get_confirmation(conf.confirmation_id) is None:
@@ -750,6 +775,11 @@ class MCPRegistry:
                         ttl_sec=re_eval_grant.confirmation_ttl_sec,
                         source_event_id=source_event_id,
                         ephemeral=False,
+                        label=_content_label(
+                            effective_label,
+                            refreshed.label,
+                            extra_source_ids=norm_extra_source_ids,
+                        ),
                         now=ts,
                     )
                     if self._goals.get_confirmation(conf.confirmation_id) is not None:
@@ -797,7 +827,9 @@ class MCPRegistry:
             fence_source_ids=fence_source_ids,
             is_read_only=(not is_write),
             ephemeral=is_eph,
-            content_label=_content_label(effective_label, fresh_goal.label),
+            content_label=_content_label(
+                effective_label, fresh_goal.label, extra_source_ids=norm_extra_source_ids
+            ),
             now=ts,
         )
 
@@ -885,8 +917,15 @@ class MCPRegistry:
                 orig_source_event_id = db_parents[0]
                 if not goal_src_ids:
                     goal_src_ids = tuple(db_parents)
+        # P4B-1: the proposal's own sources (worker output, recalled memory) count too, so a
+        # forgotten source fences the approval and lineage reaches the approved output.
+        proposal_src_ids = pending.label.source_ids if pending.label is not None else ()
         outcome_source_ids: tuple[str, ...] = tuple(
-            dict.fromkeys(pid for pid in (orig_source_event_id, *goal_src_ids) if pid is not None)
+            dict.fromkeys(
+                pid
+                for pid in (orig_source_event_id, *goal_src_ids, *proposal_src_ids)
+                if pid is not None
+            )
         )
 
         # Fence check before approval/dispatch
@@ -1066,7 +1105,10 @@ class MCPRegistry:
             fence_source_ids=outcome_source_ids,
             is_read_only=(not is_write),
             ephemeral=is_eph,
-            content_label=_content_label(effective_label, fresh_goal.label),
+            # P4B-1: the approver's "yes" does not relabel the proposal: its label is folded in.
+            content_label=_content_label(
+                effective_label, fresh_goal.label, confirmation_proposal_label(conf, fresh_goal)
+            ),
             now=ts,
         )
 

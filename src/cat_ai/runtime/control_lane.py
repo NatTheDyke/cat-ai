@@ -25,7 +25,11 @@ from uuid import UUID, uuid4
 from cat_ai.bus.event_bus import CancelGoalSignal, EventBus, SpeechStopSignal
 from cat_ai.config import AppConfig
 from cat_ai.executive.actions import ActionLedger
-from cat_ai.executive.goals import GoalManager, unclassified_goal_label
+from cat_ai.executive.goals import (
+    GoalManager,
+    confirmation_proposal_label,
+    unclassified_goal_label,
+)
 from cat_ai.mcp.registry import MCPRegistry
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.output.coordinator import OutputCoordinator
@@ -647,6 +651,9 @@ class ControlLane:
                         parent_goal, source_ids=tuple(outcome.source_event_ids)
                     )
                 )
+            if pending_conf is not None:
+                # P4B-1: the reply reports the proposal's output, so it carries its label.
+                label_inputs.append(confirmation_proposal_label(pending_conf, parent_goal))
         conf_label = combine_labels(label_inputs, retention_class="derived").model_copy(
             update={"source_ids": tuple(conf_sources)}
         )

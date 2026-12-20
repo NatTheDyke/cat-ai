@@ -111,6 +111,17 @@ def unclassified_goal_label(
     )
 
 
+
+def confirmation_proposal_label(
+    conf: PendingConfirmation, goal: GoalRecord
+) -> InformationLabel:
+    """
+    P4B-1: the label a pending confirmation's proposal ran under, which approval folds into the
+    approved action's stored output and reply. A confirmation stored before schema v7 has none;
+    it counts as the goal's unclassified floor (tainted, inferred), never as clean.
+    """
+    return conf.label if conf.label is not None else unclassified_goal_label(goal)
+
 def goal_label_or_floor(goal: GoalRecord) -> InformationLabel:
     """The goal's recorded label, or the fail-closed `unclassified_goal_label` floor."""
     return goal.label if goal.label is not None else unclassified_goal_label(goal)
@@ -1417,6 +1428,7 @@ class GoalManager:
         ttl_sec: int,
         source_event_id: str | None = None,
         ephemeral: bool = False,
+        label: InformationLabel | None = None,
         now: datetime | None = None,
     ) -> PendingConfirmation:
         ts = now or utc_now()
@@ -1435,6 +1447,7 @@ class GoalManager:
             reason=reason,
             created_at=ts,
             expires_at=ts + timedelta(seconds=ttl_sec),
+            label=label,
         )
         is_eph = ephemeral or (action.goal_id in self._ephemeral_goal_ids)
         src_ids = (source_event_id,) if source_event_id is not None else ()

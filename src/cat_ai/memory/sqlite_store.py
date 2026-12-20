@@ -47,7 +47,7 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.state import ObservedEntityState, SituationalState, WatchItem
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 EMBEDDING_DIMENSIONS = 384
 _SQL_CHUNK_SIZE = 500
 _TERMINAL_GOAL_STATUSES = frozenset({"cancelled", "superseded", "completed"})
@@ -559,7 +559,8 @@ CREATE TABLE IF NOT EXISTS pending_confirmations (
     required_approver_ids_json TEXT NOT NULL,
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    label_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pending_conf_stream ON pending_confirmations(stream_id);
 
@@ -702,6 +703,13 @@ _V4_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
 # is withheld from receipts and it is delivered as tainted), never given a guessed label.
 _V6_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "reminders": (("label_json", "TEXT"),),
+}
+
+# v7 (P4B-1): `pending_confirmations.label_json` stores the label the proposing call ran under,
+# so approving it cannot relabel the proposal by the approver's "yes". Nullable with no
+# backfill: approving a confirmation stored before v7 counts its proposal as tainted.
+_V7_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "pending_confirmations": (("label_json", "TEXT"),),
 }
 
 _V3_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -897,14 +905,15 @@ class ConsolidationEpisodeWrite:
 
 
 def _goal_label_to_json(label: InformationLabel | None) -> str | None:
-    """Serialize a goal's or reminder's InformationLabel for `label_json` (None stays NULL)."""
+    """Serialize a goal's, reminder's or confirmation's InformationLabel for `label_json`
+    (None stays NULL)."""
     return None if label is None else label.model_dump_json()
 
 
 def _goal_label_from_json(raw: str | None) -> InformationLabel | None:
     """
-    Parse `goals.label_json` or `reminders.label_json`. NULL (a legacy row: goals before v4,
-    reminders before v6) or an unparseable value yields None: the row is unclassifiable and
+    Parse `goals.label_json`, `reminders.label_json` or `pending_confirmations.label_json`. NULL
+    (a legacy row: goals before v4, reminders before v6, confirmations before v7) or an unparseable value yields None: the row is unclassifiable and
     callers fail closed, rather than receiving a guessed label.
     """
     if not raw:
@@ -1006,7 +1015,7 @@ class SqliteCognitiveStore:
         return False
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
-        """Idempotently migrate v0-v5 databases to SCHEMA_VERSION = 6."""
+        """Idempotently migrate v0-v6 databases to SCHEMA_VERSION = 7."""
         async with conn.execute("PRAGMA user_version;") as cur:
             row = await cur.fetchone()
         current_version = int(row[0]) if row is not None else 0
@@ -1018,6 +1027,7 @@ class SqliteCognitiveStore:
             _V3_COLUMN_MIGRATIONS,
             _V4_COLUMN_MIGRATIONS,
             _V6_COLUMN_MIGRATIONS,
+            _V7_COLUMN_MIGRATIONS,
         ):
             for table_name, columns in migration_map.items():
                 async with conn.execute(f"PRAGMA table_info({table_name});") as cur:
@@ -4385,8 +4395,8 @@ class SqliteCognitiveStore:
                 INSERT INTO pending_confirmations (
                     confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
                     tool_name, target_resource, arguments_json, action_summary,
-                    required_approver_ids_json, reason, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    required_approver_ids_json, reason, created_at, expires_at, label_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(confirmation_id) DO UPDATE SET
                     expires_at = excluded.expires_at
                 """,
@@ -4405,6 +4415,7 @@ class SqliteCognitiveStore:
                     conf.reason,
                     to_utc_iso(conf.created_at),
                     to_utc_iso(conf.expires_at),
+                    _goal_label_to_json(conf.label),
                 ),
             ) as cur:
                 return cur.rowcount > 0
@@ -4424,7 +4435,7 @@ class SqliteCognitiveStore:
                 """
                 SELECT confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
                        tool_name, target_resource, arguments_json, action_summary,
-                       required_approver_ids_json, reason, created_at, expires_at
+                       required_approver_ids_json, reason, created_at, expires_at, label_json
                 FROM pending_confirmations
                 WHERE stream_id = ?
                 ORDER BY created_at ASC
@@ -4437,7 +4448,7 @@ class SqliteCognitiveStore:
                 """
                 SELECT confirmation_id, action_id, goal_id, goal_version, stream_id, toolset,
                        tool_name, target_resource, arguments_json, action_summary,
-                       required_approver_ids_json, reason, created_at, expires_at
+                       required_approver_ids_json, reason, created_at, expires_at, label_json
                 FROM pending_confirmations
                 ORDER BY created_at ASC
                 """
@@ -4461,6 +4472,7 @@ class SqliteCognitiveStore:
                     reason=r[11],
                     created_at=datetime.fromisoformat(r[12]),
                     expires_at=datetime.fromisoformat(r[13]),
+                    label=_goal_label_from_json(r[14]),
                 )
             )
         return out

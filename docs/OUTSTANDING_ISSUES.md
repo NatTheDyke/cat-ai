@@ -1,10 +1,10 @@
 # `cat-ai` — Phase 2 Outstanding Issues & Audit Ledger
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
-> **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `798 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
-> **Audit Status:** **`HOLD`** at Pass 4 (December 19, 2026, fresh-eyes read-only, at `3268eb1`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 2 Low` (§7). Pass 4 confirmed every Pass 3 code finding and every refactor-found fix closed except a residual of `R-WK1`, and re-rated `R-TOP1` High.  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`) and `P4-4` (commit pending) are fixed. Every Pass 4 finding is fixed; a fresh Pass 4 re-run is next.  
+> **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes through `22def44`) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
+> **Automated Health:** `803 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Audit Status:** **`HOLD`** at the Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `22def44`): `0 Critical · 1 High · 0 Medium · 0 Low` (§7.1). It confirmed `P4-2`–`P4-4` and every earlier finding closed, and found `P4B-1`, a path the `P4-1` fix did not cover. The first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`) and the re-run's `P4B-1` (commit pending; schema v7) are fixed. A further fresh Pass 4 re-run is next.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -45,7 +45,8 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `R-TOP1` / `P4-1` | **High** (re-rated by Pass 4) | Open (Pass 4) | Fixed (schema v6 reminder labels) | `5f5dbdd` | `tests/test_p4_1_reminder_provenance.py` (8) |
 | `P4-2` | Medium (invariant-touching) | Open (Pass 4) | Fixed (dropped jobs release their goal) | `3cd0ff6` | `tests/test_p4_2_dropped_worker_release.py` (6) |
 | `P4-3` | Low | Open (Pass 4) | Fixed (stream sinks fail closed; turn-level settle; closes `R-EXC1`) | `196f53e` | `tests/test_p4_3_turn_failure_settles_goal.py` (6) |
-| `P4-4` | Low | Open (Pass 4) | Fixed (the walk counts against the deadline) | pending | `tests/test_p4_4_dev_walk_deadline.py` (5) |
+| `P4-4` | Low | Open (Pass 4) | Fixed (the walk counts against the deadline) | `22def44` | `tests/test_p4_4_dev_walk_deadline.py` (5) |
+| `P4B-1` | **High** | Open (Pass 4 re-run) | Fixed (schema v7 confirmation labels) | pending | `tests/test_p4b_1_confirmation_label.py` (5) |
 
 ---
 
@@ -253,7 +254,7 @@ Run by an independent agent with a clean context, against `refactor/phase2-runti
 | `P4-1` | High | `R-TOP1` re-rated (§3.7): guest-derived reminder text laundered through receipts into untainted prompts and outlived its retention. | Fixed (§3.7; `5f5dbdd`). |
 | `P4-2` | Medium (invariant-touching: I-07, D-I) | A source in a worker job's hand-off label is forgotten while the job runs. `WorkerRunner` then suppresses the completion, or the re-entry claim fails before the `finally` that releases the goal, and the goal stays `awaiting_worker`. This predates the R-WK1 fix. | Fixed (`3cd0ff6`), see below. |
 | `P4-3` | Low | A stream sink that raises (a disconnecting client) after the tools ran leaves the goal `active` with no reply: a real producer for `R-EXC1`. | Fixed (`196f53e`), see below; closes `R-EXC1`. |
-| `P4-4` | Low | `search_code` and `list_files` walk the whole dev root before the 2 s deadline starts (15 s on a 232k-file root). This predates C4. | Fixed (commit pending), see below. |
+| `P4-4` | Low | `search_code` and `list_files` walk the whole dev root before the 2 s deadline starts (15 s on a 232k-file root). This predates C4. | Fixed (`22def44`), see below. |
 
 **`P4-2` fix.** The fix covers three exits. The audit named two, and the third was found while reproducing them.
 
@@ -316,4 +317,42 @@ Run by an independent agent with a clean context, against `refactor/phase2-runti
 - `purge_events` keeps the evict-then-checkpoint shape.
 
 **Corrected:** the auditor read `dirty=0` in the live-gate metadata as conflicting with the untracked `tools/live_gate.sh`. At run time the script was outside the repository, so the tree was clean. Its baseline note was right, and §2 now cites `a410939`.
+
+### 7.1 Pass 4 Re-Run — December 20, 2026
+
+Run by a new independent agent with a clean context, against `22def44`; the audit copy was checked byte-identical to that commit. It compared the fixes against `git archive` extracts of each pre-fix commit.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 1 High · 0 Medium · 0 Low`.
+
+**Closed:**
+- The Pass 3 findings: `H1-P3` (D1–D4), `M1-P3` (the Pass 3 patterns re-run at about 2 ms) and `L1-P3`. `L2-P3` is consistent.
+- Every refactor-found fix, `R-EXC1` included.
+- From the first run: `P4-2`, `P4-3` and `P4-4`. The auditor checked the drop listener against cancellation, purge, restart and concurrent re-entry. On `/usr/share`, `search_code` takes 2.00 s and `list_files` 0.01 s, both truncated.
+- No schema, API or scope drift: v4, v5 and v6 are approved, and the only new dependency is `google-re2` (D-E).
+- `P4-1`: the reported scenario is closed, but not the class (`P4B-1`).
+
+| ID | Severity | Finding | Disposition |
+| :--- | :--- | :--- | :--- |
+| `P4B-1` | High (same class as `P4-1`; §6.1 Principle 3, §7.3 Decision 1, I-01, I-02) | A write proposed during worker re-entry that needs confirmation was stored, on approval, under the approver's "yes" combined with the goal's label. Re-entry never narrows the goal's label, and a confirmation stored no label. So a reminder made from untrusted research output was stored clean with no expiry, and so was the reply copy. After a restart, listing it put the text into an `UNTAINTED` prompt, and the day-8 sweep left it in `reminders`, short-term memory, its index and the list receipt. This predates the first run. | Fixed (commit pending), see below. |
+
+**`P4B-1` fix (architect decision: schema v7 `pending_confirmations.label_json`, chosen over narrowing the goal's label as the better long-term design).**
+- **The confirmation keeps its proposal's label:** each confirmation now stores the label its proposing call ran under. That is the call's context label combined with the goal's, with the call's extra sources added, the worker output anchor among them. Before the fix, those extra sources reached only the action record.
+- **Approval uses it:** approval folds this label (`confirmation_proposal_label`) into the approved action's stored output and into the confirmation reply. A confirmation stored before v7 counts as the goal's unclassified floor (tainted, inferred). The proposal's sources also fence the approval.
+- **Reminder lineage:** a reminder is now linked to its label's sources, so the sweep and a purge reach it. This also covers the foreground path from `P4-1`.
+- **Shared change:** every call's content label now carries its extra sources, so stored output is linked to them too.
+- **Regressions:** `tests/test_p4b_1_confirmation_label.py` (5 tests):
+  - the auditor's scenario, end to end;
+  - a clean confirmation keeps its untainted label across a restart, and its reply stays untainted;
+  - a confirmation stored before v7 is approved as tainted;
+  - the v6→v7 migration;
+  - approval is refused once the proposal's source is forgotten.
+  
+  On the pre-fix code all five fail. The schema-version checks in five test files move from 6 to 7.
+- **Mutations:** 9 of 9 caught.
+
+**Backlog** (does not affect the verdict):
+- `WorkerRunner._reported_drops` grows by one entry per dropped job for the life of the process.
+- The `P4-4` deadline is cooperative: `os.walk` lists a whole directory before yielding, and a hanging `stat` or `resolve` is not interrupted.
+- A legacy reminder keeps `due_at_label` while its text is withheld, and its stand-in label has no expiry.
+- The first run's backlog is still open.
 

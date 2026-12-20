@@ -250,6 +250,10 @@ class PendingConfirmation(FrozenModel):
     reason: str
     created_at: AwareDatetime
     expires_at: AwareDatetime
+    # P4B-1 (schema v7): the label the proposing call ran under (its context's label combined
+    # with the goal's). Approval folds it back in, so an approved action's stored output keeps
+    # the proposal's taint, expiry and lineage. None for a confirmation stored before v7.
+    label: InformationLabel | None = None
 
 
 class GoalRecord(FrozenModel):
