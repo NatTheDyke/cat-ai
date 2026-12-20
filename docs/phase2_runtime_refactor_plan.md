@@ -638,7 +638,7 @@ Proposed phases:
 Complete §8. Do not tag or push Phase 2 until the required evidence and user's explicit go-ahead, as stated in the existing close-out tracker.
 
 **C14 progress.**
-- **§8 item 1:** met. `814` tests pass with `-W error` (773 at the live gate, plus 8 P4-1, 6 P4-2, 6 P4-3, 5 P4-4, 5 P4B-1, 6 P4C and 5 P4D-1 regressions), and `ruff check src tests tools` is clean. There are no skips or xfails.
+- **§8 item 1:** met. `818` tests pass with `-W error` (773 at the live gate, plus 8 P4-1, 6 P4-2, 6 P4-3, 5 P4-4, 5 P4B-1, 6 P4C, 5 P4D-1 and 4 sweep regressions), and `ruff check src tests tools` is clean. There are no skips or xfails.
 - **§8 item 2:** met. The closure evidence is in [OUTSTANDING_ISSUES.md §1.1](OUTSTANDING_ISSUES.md#11-status-by-finding-audit-vs-implementation).
 - **§8 item 3 (L2-P3):** passed. At `3268eb1` (clean tree), December 19, 2026, `tools/live_gate.sh`, llama-server build 12977, `Qwen3-30B-A3B-Q4_K_M`, Profile A launch (`--ctx-size 24576 --parallel 3 --kv-unified --kv-unified-per-slot 16384`, flash-attn, q8_0 KV): peak `21.29 GiB` (probe; independent 1 Hz sampler `21,828 MiB`), `12,787` concurrent prompt tokens inside `24,576`, server-confirmed Slot 2 preemption `13.26 ms`, Slot 0 p50/p95 `36.20 / 38.13 ms`; `passes_23_gib_gate`, `concurrent_slots_ok`, `preemption_server_confirmed` and `passes_500ms_p95_gate` all true. Desktop VRAM `2,385 MiB` before, `2,384 MiB` after teardown, no `llama-server` left. Raw JSON and logs: `data/phase2_c14_live_gate/` (gitignored). The run used `tools/live_gate.sh`, which refuses to start when `llama-server` is already running or desktop VRAM is at or above 3,000 MiB, and tears down through an `EXIT` trap. The held-out eval was not re-run, because this gate measures hardware only and changes no thresholds.
 - **§8 item 4 (Pass 4):** first run `HOLD` (a fresh agent, read-only, at `3268eb1`; [OUTSTANDING_ISSUES.md §7](OUTSTANDING_ISSUES.md#7-pass-4-fresh-eyes-read-only--december-19-2026)). The refactor author does not issue a verdict.
@@ -682,6 +682,11 @@ Complete §8. Do not tag or push Phase 2 until the required evidence and user's 
     - A reminder's recorded scope is the strictest scope of its label; due delivery routes by every scope of the stored label, keeps them all where it was created, and reroutes to the owner's DM (or drops) otherwise.
     - Regressions: `tests/test_p4d_1_reminder_visibility.py`, 5 tests; all fail on the pre-fix code.
     - Mutations: 6 of 6 caught.
+    - Commit: `4ceae6d`.
+  - **Label-class sweep (author, before the next re-run)** ([OUTSTANDING_ISSUES.md §7.4](OUTSTANDING_ISSUES.md#74-label-class-sweep-author-before-the-next-re-run--december-20-2026)): every label construction, field overwrite, goal-derived scope and `emit` site reviewed.
+    - Fixed: a watch item's scope follows its label; a due reminder recovered on playback resume keeps its label; the re-entry worker anchor takes the turn's label scope; an unlabelled watch item counts as unclassified.
+    - Regressions: `tests/test_c14_label_class_sweep.py`, 4 tests; all fail on `4ceae6d`.
+    - Mutations: 4 of 4 caught.
   - **API additions (additive; the facade and its pinned contract are unchanged):**
     - P4-1: `StoredReminder.label`, `PersonalMcpServer.invoke(label=)`, `PersonalMcpServer.get_reminder_label`, `ToolExecutionOutcome.result_label`, `compute_efference(result_labels=)` and `executive/tool_outcomes.fold_result_labels`.
     - P4-2: `WorkerRunner.set_drop_listener` and `WorkerReentry.handle_dropped`.

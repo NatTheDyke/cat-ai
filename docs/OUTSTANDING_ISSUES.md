@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes through `22def44`) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `814 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Automated Health:** `818 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
 > **Audit Status:** **`HOLD`** at the third Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `97881e2`): `0 Critical · 1 High · 0 Medium · 0 Low` (§7.3). It confirmed `P4C-1`, `P4C-2` and every earlier finding closed, and found `P4D-1` (the same label class, on the reminder-delivery path). The second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (commit pending) are fixed. A further fresh Pass 4 re-run is next.  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, and a label-class sweep followed (§7.4, commit pending). A further fresh Pass 4 re-run is next.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -49,7 +49,7 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `P4B-1` | **High** | Open (Pass 4 re-run) | Fixed (schema v7 confirmation labels) | `7eb5c30` | `tests/test_p4b_1_confirmation_label.py` (5) |
 | `P4C-1` | **High** | Open (Pass 4 re-run 2) | Fixed (confirmation text rendered under its proposal's label) | `97881e2` | `tests/test_p4c_confirmation_fragment_label.py` (5 of 6) |
 | `P4C-2` | Medium (invariant-touching) | Open (Pass 4 re-run 2) | Fixed (cancel ack uses the legacy goal's floor) | `97881e2` | `tests/test_p4c_confirmation_fragment_label.py` (1 of 6) |
-| `P4D-1` | **High** | Open (Pass 4 re-run 3) | Fixed (reminder scope and delivery follow every scope of its label) | pending | `tests/test_p4d_1_reminder_visibility.py` (5) |
+| `P4D-1` | **High** | Open (Pass 4 re-run 3) | Fixed (reminder scope and delivery follow every scope of its label) | `4ceae6d` | `tests/test_p4d_1_reminder_visibility.py` (5) |
 
 ---
 
@@ -412,7 +412,7 @@ Run by another new independent agent with a clean context, against `97881e2`; th
 
 | ID | Severity | Finding | Disposition |
 | :--- | :--- | :--- | :--- |
-| `P4D-1` | High (same class as `P4-1`, `P4B-1` and `P4C-1`; §6.1 item 1, §6.4, I-02, I-06) | A reminder written during worker re-entry (or by approving a re-entry proposal) took the goal's scope, which re-entry never narrows, while its stored label held the private scope of the text it copied. Due delivery replaced the label's visibility with that broader scope. Scenario: Alice, alone in a channel, has a private belief recalled; an unrelated coding hand-off follows; re-entry copies the private text into a reminder; Bob (household) joins; the reminder is delivered into the channel and its copy stored as `stream:<channel>`. Predates C14: delivery built its visibility from the reminder's scope before `P4-1`, and `P4-1` kept that. | Fixed (commit pending), see below. |
+| `P4D-1` | High (same class as `P4-1`, `P4B-1` and `P4C-1`; §6.1 item 1, §6.4, I-02, I-06) | A reminder written during worker re-entry (or by approving a re-entry proposal) took the goal's scope, which re-entry never narrows, while its stored label held the private scope of the text it copied. Due delivery replaced the label's visibility with that broader scope. Scenario: Alice, alone in a channel, has a private belief recalled; an unrelated coding hand-off follows; re-entry copies the private text into a reminder; Bob (household) joins; the reminder is delivered into the channel and its copy stored as `stream:<channel>`. Predates C14: delivery built its visibility from the reminder's scope before `P4-1`, and `P4-1` kept that. | Fixed (`4ceae6d`), see below. |
 
 **`P4D-1` fix.**
 - **Creation:** a reminder's recorded scope is the strictest scope of its label, as `create_goal` does (`strictest_goal_visibility_scope`, now public).
@@ -435,4 +435,31 @@ Run by another new independent agent with a clean context, against `97881e2`; th
 - A research hand-off's `phrased_context` may carry private-labelled text to an external fetch. It is labelled, but the spec has no egress rule.
 - The `P4-4` walk's prune loop does not check the deadline per subdirectory.
 - The earlier runs' backlog is still open.
+
+### 7.4 Label-Class Sweep (Author, Before the Next Re-Run) — December 20, 2026
+
+Four Pass 4 runs each found one path in the same class: content stored, rendered or delivered under a label broader, cleaner or longer-lived than its source (`P4-1`, `P4B-1`, `P4C-1`, `P4D-1`). Each fix closed the reported path, not the class. Before the next fresh re-run, the author swept the class across the code. This is not an audit: the next re-run still decides.
+
+**Method.** Every place a label is:
+- built from scratch (each `InformationLabel(...)` constructor);
+- overwritten field by field rather than combined (`model_copy` on visibility, taint, provenance, expiry or sources);
+- paired with a scope taken from a goal or context rather than from the label.
+
+Also every `output.emit` site (text against label), and every store that keeps text with its own scope or label: reminders, confirmations, watch items, goals, source anchors, traces and consolidated memory. Suspect sites were reproduced before any change.
+
+**Fixed:**
+- **Watch proposals.** A watch item's recorded scope, which routes it, came from the turn while its label came from the commitment context. A watch proposed from Alice's private recall was stored `stream:<channel>` / `current_stream` with a `private:alice` label (reproduced). Prompts filter watches by label as well, so no private text reached another person's prompt in the reproduction. The scope now follows the label's strictest scope, so such a watch is private to its owner and nudges by DM.
+- **Recovered due reminders.** `resume_stream_playback` rebuilt a due reminder from SQLite without its stored label (a gap left by `P4-1` on that one path), so it was delivered as a legacy reminder: the untrusted provenance and the label's expiry were lost. It now keeps the label.
+- **Worker anchor scope.** The source anchor recorded during re-entry took the goal's scope; it now takes the strictest scope of the turn's labels. Consolidation rebuilds an anchor's label from its scope, so this keeps a later consolidation from widening it.
+- **Unlabelled watch items** (I-01). `label_from_watch_item` made up a clean `user_stated` label for a watch item with no label. It now counts as unclassified (tainted, inferred), as for a goal (C3). The `text_sim` dev console, the only runtime creator of unlabelled watches, now gives its watches an explicit owner label.
+
+**Checked, no change:**
+- Every other `emit` site: fixed text, a combined label, or metadata only. The forget receipt shows speaker and time, never content.
+- The confirmation reply replaces its lineage, but the goal tracks its label's sources as its source events, so nothing is lost (checked by experiment).
+- The watch-label expiry handoff on a retention sweep (`P6-MED-1`) is the approved retention design.
+- Traces carry no label of their own; none is marked trainable, and the export requires a label.
+- Consolidation, merger and worker label builders rebuild from stored fields with fail-closed defaults, or are floors that are always combined.
+- The private watch lane's DM goal takes its bundle's label; re-entry writes no goals or memory proposals.
+
+**Regressions:** `tests/test_c14_label_class_sweep.py` (4 tests). All four fail on `4ceae6d`; 4 of 4 mutations caught. The `text_sim` change is a dev console and is not covered.
 

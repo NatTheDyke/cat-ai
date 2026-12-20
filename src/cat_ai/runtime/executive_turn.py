@@ -25,7 +25,11 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from cat_ai.config import AppConfig
-from cat_ai.executive.goals import ACTIVE_GOAL_STATUSES, GoalManager
+from cat_ai.executive.goals import (
+    ACTIVE_GOAL_STATUSES,
+    GoalManager,
+    strictest_goal_visibility_scope,
+)
 from cat_ai.executive.planner import ExecutiveCallResult
 from cat_ai.memory.merger import MemoryMerger, MemoryQueryContext, merge_memory_packets
 from cat_ai.memory.privacy import PrivacyManager
@@ -971,6 +975,11 @@ class ExecutiveTurn:
             fence_ids.append(str(active_goal_id))
         if self.privacy.any_parent_fenced(fence_ids):
             return
+        # Sweep: the watch's recorded scope (which routes it) is never broader than its label;
+        # a watch proposed from a private recall is private to its owner (cf. P4D-1).
+        vis_scope = strictest_goal_visibility_scope(
+            vis_scope, (vis_scope, *commitment_label.visibility_constraints)
+        )
         for prop in getattr(out, "memory_proposals", ()):
             if prop.kind == "watch_item":
                 await self.agenda.add_watch_item(

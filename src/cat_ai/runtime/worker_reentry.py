@@ -31,6 +31,7 @@ from cat_ai.executive.goals import (
     ACTIVE_GOAL_STATUSES,
     GoalManager,
     goal_label_or_floor,
+    strictest_goal_visibility_scope,
 )
 from cat_ai.executive.tool_outcomes import classify_tool_batch, fold_result_labels
 from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
@@ -648,6 +649,16 @@ class WorkerReentry:
             adm.effective_label.visibility_constraints[0]
             if adm.effective_label.visibility_constraints
             else FAIL_CLOSED_SCOPE
+        )
+        # Sweep: re-entry never narrows the goal, so the scope recorded with what this turn
+        # stores (its worker anchor) follows the turn's own labels, as for a goal (cf. P4D-1).
+        vis_scope = strictest_goal_visibility_scope(
+            vis_scope,
+            (
+                vis_scope,
+                *adm.effective_label.visibility_constraints,
+                *resume_bundle.effective_label.visibility_constraints,
+            ),
         )
         worker_trace_anchor: SourceAnchor | None = None
         if (

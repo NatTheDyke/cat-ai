@@ -611,6 +611,8 @@ class CognitiveEngine:
                     created_at=row.created_at,
                     delivery_id=row.delivery_id or str(uuid4()),
                     status=ReminderDeliveryState.DUE.value,
+                    # Sweep: a recovered reminder keeps the label it was created under (P4-1).
+                    label=row.label,
                 )
                 self.personal_mcp._due_reminders[entry.reminder_id] = entry
                 candidates[entry.reminder_id] = entry

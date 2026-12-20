@@ -433,7 +433,12 @@ def label_from_stored_event(event: StoredEvent) -> InformationLabel:
 
 
 def label_from_watch_item(watch: WatchItem) -> InformationLabel:
-    """Extract or synthesize a conservative InformationLabel for a WatchItem (P2)."""
+    """
+    Extract or synthesize a conservative InformationLabel for a WatchItem (P2).
+
+    Every watch the runtime creates records its label. An unlabelled one (a legacy row) is
+    unclassifiable, so its stand-in counts as tainted and inferred (I-01; as for a goal, C3).
+    """
     if watch.label is not None:
         return watch.label
     src_ids = tuple(
@@ -452,8 +457,8 @@ def label_from_watch_item(watch: WatchItem) -> InformationLabel:
             if watch.visibility_scope.startswith("private:")
             else CapturePolicy.NORMAL
         ),
-        provenance="user_stated",
-        context_tainted=False,
+        provenance="inferred",
+        context_tainted=True,
         retention_class="derived",
         content_expires_at=watch.expires_at,
         source_ids=src_ids,

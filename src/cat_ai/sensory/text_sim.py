@@ -34,7 +34,7 @@ from rich.console import Console
 
 from cat_ai.runtime.engine import CognitiveEngine
 from cat_ai.runtime.llama_client import LlamaServerClient
-from cat_ai.schemas.common import CapturePolicy, Modality, utc_now
+from cat_ai.schemas.common import CapturePolicy, InformationLabel, Modality, utc_now
 from cat_ai.schemas.executive import OutgoingAction
 from cat_ai.schemas.perception import AttentionSignals, Percept, SourceHint
 from cat_ai.schemas.state import WatchItem
@@ -201,6 +201,17 @@ async def run_cli_simulator(
                     description=desc.strip()[:160],
                     match_hints=hints,
                     priority="high",
+                    # The console operator states this watch for its owner: an explicit label,
+                    # since an unlabelled watch counts as unclassified (tainted).
+                    label=InformationLabel(
+                        visibility_constraints=(f"private:{owner}",),
+                        capture_policy=CapturePolicy.PRIVATE_ONLY,
+                        provenance="user_stated",
+                        context_tainted=False,
+                        retention_class="derived",
+                        content_expires_at=None,
+                        source_ids=(),
+                    ),
                 )
                 await engine.agenda.add_watch_item(item)
                 console.print(f"Added private WatchItem for {owner}: {item.description}")
