@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cat_ai.bus.event_bus import EventBus
+from cat_ai.executive.goals import strictest_goal_visibility_scope
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore, StoredReminder
 from cat_ai.schemas.common import (
     InformationLabel,
@@ -583,6 +584,13 @@ class PersonalMcpServer:
         vis = visibility_scope or (
             f"private:{owner}" if stream_id.startswith("dm:") else "household"
         )
+        # P4D-1: the scope recorded with stored text is never broader than the label it was
+        # created under. The goal's scope can be (worker re-entry never narrows it), so the
+        # label's strictest scope wins, as it does for a goal.
+        if label is not None and label.visibility_constraints:
+            vis = strictest_goal_visibility_scope(
+                vis, (vis, *label.visibility_constraints)
+            )
 
         if tool_name == "personal.create_reminder":
             rid = f"rem_{uuid4().hex[:6]}"

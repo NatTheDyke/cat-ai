@@ -95,6 +95,7 @@ Use stable provisional IDs below until incorporated into the existing audit ledg
 | P4B-1 | Pass 4 re-run: a write proposed during worker re-entry that needs confirmation was stored, on approval, under the approver's "yes" combined with the goal's label, since re-entry never narrows the goal's label and a confirmation stored none. A reminder made from untrusted research output was stored clean, read back into an UNTAINTED prompt and survived the sweep. Predates the first Pass 4 run. | High (same class as P4-1). **Fixed in C14 (schema v7):** `pending_confirmations.label_json` stores the proposing call's label, extra sources included; approval folds it into the approved output and the reply; its sources fence the approval; a reminder is linked to its label's sources. Regressions: `tests/test_p4b_1_confirmation_label.py`. |
 | P4C-1 | Pass 4 re-run 2: a pending confirmation's summary was rendered into later prompts under its goal's label, not its own stored label, so after a restart untrusted research text reached a clean owner turn as UNTAINTED; pre-v7 confirmations and the ambiguous-approval prompt likewise. | High (same class as P4-1, P4B-1). **Fixed in C14:** the fragment and the ambiguous-approval prompt carry the proposal's label. Regressions: `tests/test_p4c_confirmation_fragment_label.py`. |
 | P4C-2 | Pass 4 re-run 2: the cancel acknowledgement skipped a legacy goal's label and showed its summary. | Medium (invariant-touching). **Fixed in C14:** the legacy goal's unclassified floor is combined and the summary withheld. Regressions: `tests/test_p4c_confirmation_fragment_label.py`. |
+| P4D-1 | Pass 4 re-run 3: a reminder written during worker re-entry took the goal's scope (never narrowed by re-entry) while its label held the private scope of the text it copied, and due delivery replaced the label's visibility with that scope, so Alice's private text was delivered into a channel after Bob joined. Predates C14. | High (same class as P4-1, P4B-1, P4C-1). **Fixed in C14:** the reminder's scope is its label's strictest; delivery routes by every scope of the label. Regressions: `tests/test_p4d_1_reminder_visibility.py`. |
 
 ## 5. Target module ownership
 
@@ -637,7 +638,7 @@ Proposed phases:
 Complete §8. Do not tag or push Phase 2 until the required evidence and user's explicit go-ahead, as stated in the existing close-out tracker.
 
 **C14 progress.**
-- **§8 item 1:** met. `809` tests pass with `-W error` (773 at the live gate, plus 8 P4-1, 6 P4-2, 6 P4-3, 5 P4-4, 5 P4B-1 and 6 P4C regressions), and `ruff check src tests tools` is clean. There are no skips or xfails.
+- **§8 item 1:** met. `814` tests pass with `-W error` (773 at the live gate, plus 8 P4-1, 6 P4-2, 6 P4-3, 5 P4-4, 5 P4B-1, 6 P4C and 5 P4D-1 regressions), and `ruff check src tests tools` is clean. There are no skips or xfails.
 - **§8 item 2:** met. The closure evidence is in [OUTSTANDING_ISSUES.md §1.1](OUTSTANDING_ISSUES.md#11-status-by-finding-audit-vs-implementation).
 - **§8 item 3 (L2-P3):** passed. At `3268eb1` (clean tree), December 19, 2026, `tools/live_gate.sh`, llama-server build 12977, `Qwen3-30B-A3B-Q4_K_M`, Profile A launch (`--ctx-size 24576 --parallel 3 --kv-unified --kv-unified-per-slot 16384`, flash-attn, q8_0 KV): peak `21.29 GiB` (probe; independent 1 Hz sampler `21,828 MiB`), `12,787` concurrent prompt tokens inside `24,576`, server-confirmed Slot 2 preemption `13.26 ms`, Slot 0 p50/p95 `36.20 / 38.13 ms`; `passes_23_gib_gate`, `concurrent_slots_ok`, `preemption_server_confirmed` and `passes_500ms_p95_gate` all true. Desktop VRAM `2,385 MiB` before, `2,384 MiB` after teardown, no `llama-server` left. Raw JSON and logs: `data/phase2_c14_live_gate/` (gitignored). The run used `tools/live_gate.sh`, which refuses to start when `llama-server` is already running or desktop VRAM is at or above 3,000 MiB, and tears down through an `EXIT` trap. The held-out eval was not re-run, because this gate measures hardware only and changes no thresholds.
 - **§8 item 4 (Pass 4):** first run `HOLD` (a fresh agent, read-only, at `3268eb1`; [OUTSTANDING_ISSUES.md §7](OUTSTANDING_ISSUES.md#7-pass-4-fresh-eyes-read-only--december-19-2026)). The refactor author does not issue a verdict.
@@ -675,12 +676,19 @@ Complete §8. Do not tag or push Phase 2 until the required evidence and user's 
     - P4C-2: the cancel acknowledgement uses a legacy goal's unclassified floor and withholds its summary.
     - Regressions: `tests/test_p4c_confirmation_fragment_label.py`, 6 tests; all fail on the pre-fix code.
     - Mutations: 6 of 6 caught.
+    - Commit: `97881e2`.
+  - **Re-run 3 (another fresh agent, read-only, at `97881e2`): `HOLD`** ([OUTSTANDING_ISSUES.md §7.3](OUTSTANDING_ISSUES.md#73-pass-4-re-run-3--december-20-2026)). P4C-1, P4C-2 and every earlier finding closed; one High, P4D-1.
+  - **P4D-1 (High): fixed.**
+    - A reminder's recorded scope is the strictest scope of its label; due delivery routes by every scope of the stored label, keeps them all where it was created, and reroutes to the owner's DM (or drops) otherwise.
+    - Regressions: `tests/test_p4d_1_reminder_visibility.py`, 5 tests; all fail on the pre-fix code.
+    - Mutations: 6 of 6 caught.
   - **API additions (additive; the facade and its pinned contract are unchanged):**
     - P4-1: `StoredReminder.label`, `PersonalMcpServer.invoke(label=)`, `PersonalMcpServer.get_reminder_label`, `ToolExecutionOutcome.result_label`, `compute_efference(result_labels=)` and `executive/tool_outcomes.fold_result_labels`.
     - P4-2: `WorkerRunner.set_drop_listener` and `WorkerReentry.handle_dropped`.
     - P4-3: `StanceHandlers.settle_goal_after_failed_turn` and `TurnState.tool_outcomes`.
     - P4B-1: `PendingConfirmation.label`, `GoalManager.register_confirmation(label=)` and `executive/goals.confirmation_proposal_label`.
     - P4C-2: `runtime/control_lane.UNCLASSIFIED_GOAL_SUMMARY`.
+    - P4D-1: `executive/goals.strictest_goal_visibility_scope` (was the private `_strictest_goal_visibility_scope`).
   - **Still to do:** a further fresh Pass 4 re-run.
 
 ## 7. Minimum acceptance matrix

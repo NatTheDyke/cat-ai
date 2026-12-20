@@ -1013,13 +1013,23 @@ class CognitiveEngine:
                     target_stream, limit=8, now=event.created_at
                 ),
             )
+            # P4D-1: delivery in the target stream must satisfy every scope the reminder's
+            # stored label carries, not only its recorded scope (visibility conjunction, §6.1).
+            required_scopes = tuple(
+                dict.fromkeys(
+                    [
+                        vis_scope,
+                        *(stored_rem_label.visibility_constraints if stored_rem_label else ()),
+                    ]
+                )
+            )
             # HIGH-7: Closed-channel reminder delivery guard — verify owner membership AND
-            # (unless vis_scope == "public") verify ALL members hold OWNER or HOUSEHOLD tier!
+            # (unless every scope is "public") verify ALL members hold OWNER or HOUSEHOLD tier!
             closed_channel_allowed = True
             if target_sit.audience_mode in ("complete_member_list", "private_dm"):
                 if not owner or owner not in target_sit.known_audience_ids:
                     closed_channel_allowed = False
-                elif vis_scope != "public":
+                elif any(s != "public" for s in required_scopes):
                     member_tiers = await self.store.get_person_tiers(target_sit.known_audience_ids)
                     all_trusted = bool(target_sit.known_audience_ids) and all(
                         member_tiers.get(pid) in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
@@ -1028,11 +1038,23 @@ class CognitiveEngine:
                     if not all_trusted:
                         closed_channel_allowed = False
 
-            if not closed_channel_allowed or vis_scope not in target_allowed_scopes:
+            rerouted = False
+            if not closed_channel_allowed or any(
+                s not in target_allowed_scopes for s in required_scopes
+            ):
                 if owner:
                     dm_stream = f"dm:{owner}"
                     if dm_stream == target_stream:
                         return
+                    # P4D-1: only the owner reads it there, so the label may not hold a scope
+                    # the owner cannot be presumed to see (another person's private scope or
+                    # the fail-closed scope).
+                    if any(
+                        s.startswith("private:") and s != f"private:{owner}"
+                        for s in required_scopes
+                    ):
+                        return
+                    rerouted = True
                     target_stream = dm_stream
                     target_sit = self._ensure_private_dm_situation(target_stream, owner)
                     vis_scope = f"private:{owner}"
@@ -1068,13 +1090,15 @@ class CognitiveEngine:
                 source_ids=tuple(src_ids),
             )
             # P4-1: the delivered text keeps the taint, provenance, expiry, capture floor and
-            # lineage it was created under. Routing above still decides the audience, so the
-            # visibility stays the delivery scope. A legacy reminder has no recorded label: it
-            # is delivered as tainted, expiring with its goal's label or its sources.
+            # lineage it was created under. P4D-1: delivered where it was created, it keeps
+            # every scope of its label; rerouted to the owner's DM, its visibility becomes the
+            # owner's private scope. A legacy reminder has no recorded label: it is delivered as
+            # tainted, expiring with its goal's label or its sources.
             if stored_rem_label is not None:
+                delivered_vis = (vis_scope,) if rerouted else required_scopes
                 rem_label = combine_labels(
                     [rem_label, stored_rem_label], retention_class="derived"
-                ).model_copy(update={"visibility_constraints": (vis_scope,)})
+                ).model_copy(update={"visibility_constraints": delivered_vis})
             elif rem_id:
                 rem_goal = self.goals.get_goal(gid) if gid is not None else None
                 legacy_expiries = [

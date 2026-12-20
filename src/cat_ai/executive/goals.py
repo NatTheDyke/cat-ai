@@ -54,7 +54,7 @@ ACTIVE_STATUSES: tuple[str, ...] = ACTIVE_GOAL_STATUSES
 TERMINAL_GOAL_STATUSES: frozenset[str] = frozenset({"completed", "cancelled", "superseded"})
 
 
-def _strictest_goal_visibility_scope(
+def strictest_goal_visibility_scope(
     fallback_scope: str,
     constraints: Sequence[str],
 ) -> str:
@@ -454,7 +454,7 @@ class GoalManager:
             else:
                 effective_constraints = label.visibility_constraints
         effective_vis_scope = (
-            _strictest_goal_visibility_scope(visibility_scope, effective_constraints)
+            strictest_goal_visibility_scope(visibility_scope, effective_constraints)
             if effective_constraints
             else visibility_scope
         )
@@ -612,7 +612,7 @@ class GoalManager:
         if becomes_ephemeral and combined.capture_policy != CapturePolicy.NO_STORE:
             combined = combined.model_copy(update={"capture_policy": CapturePolicy.NO_STORE})
 
-        strictest_vis = _strictest_goal_visibility_scope(
+        strictest_vis = strictest_goal_visibility_scope(
             existing.visibility_scope, combined.visibility_constraints
         )
         all_source_ids = tuple(
