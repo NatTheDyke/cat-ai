@@ -32,7 +32,7 @@ from cat_ai.schemas.common import (
     utc_now,
 )
 from cat_ai.schemas.executive import OutgoingAction
-from cat_ai.security.commitment_labels import reminder_storage_label
+from cat_ai.security.commitment_labels import commitment_storage_label
 from test_phase2_acceptance import _percept, _SlotRoutedMockHarness, _stage2
 
 pytestmark = pytest.mark.asyncio
@@ -162,20 +162,20 @@ def _label(**update: Any) -> InformationLabel:
     return base.model_copy(update=update)
 
 
-async def test_reminder_storage_label_drops_only_a_clean_expiry() -> None:
+async def test_commitment_storage_label_drops_only_a_clean_expiry() -> None:
     clean = _label()
-    stored = reminder_storage_label(clean)
+    stored = commitment_storage_label(clean)
     assert stored is not None
     assert stored.content_expires_at is None
     assert stored.model_copy(update={"content_expires_at": clean.content_expires_at}) == clean
-    assert reminder_storage_label(_label(provenance="system_internal")).content_expires_at is None
+    assert commitment_storage_label(_label(provenance="system_internal")).content_expires_at is None
     for binding in (
         _label(context_tainted=True),
         _label(provenance="external_untrusted"),
         _label(provenance="inferred"),
     ):
-        assert reminder_storage_label(binding) == binding
-    assert reminder_storage_label(None) is None
+        assert commitment_storage_label(binding) == binding
+    assert commitment_storage_label(None) is None
 
 
 async def _create(engine: CognitiveEngine, label: InformationLabel, **kw: Any) -> str:

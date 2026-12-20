@@ -28,7 +28,7 @@ from cat_ai.schemas.common import (
     utc_now,
 )
 from cat_ai.schemas.perception import InternalEvent
-from cat_ai.security.commitment_labels import reminder_storage_label
+from cat_ai.security.commitment_labels import commitment_storage_label
 
 MAX_REMINDER_TIME_LEN = 128
 _MAX_RELATIVE_SECONDS = 86400.0 * 365 * 100
@@ -388,7 +388,7 @@ class PersonalMcpServer:
                 created_at=r.created_at,
                 delivery_id=r.delivery_id or str(uuid4()),
                 status=ReminderDeliveryState.PENDING.value,
-                label=reminder_storage_label(r.label),
+                label=commitment_storage_label(r.label),
             )
             self._reminders[entry.reminder_id] = entry
             loaded_count += 1
@@ -416,7 +416,7 @@ class PersonalMcpServer:
                 created_at=r.created_at,
                 delivery_id=r.delivery_id or str(uuid4()),
                 status=ReminderDeliveryState.DUE.value,
-                label=reminder_storage_label(r.label),
+                label=commitment_storage_label(r.label),
             )
             self._due_reminders[entry.reminder_id] = entry
             loaded_count += 1
@@ -583,7 +583,7 @@ class PersonalMcpServer:
         owner = caller_person_id or "unknown"
         ts = now or utc_now()
         # P4E-2: a reminder from trusted content is not bound by its request's raw retention.
-        label = reminder_storage_label(label)
+        label = commitment_storage_label(label)
         vis = visibility_scope or (
             f"private:{owner}" if stream_id.startswith("dm:") else "household"
         )

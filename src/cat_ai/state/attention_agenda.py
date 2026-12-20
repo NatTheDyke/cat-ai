@@ -15,6 +15,7 @@ from uuid import UUID
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import utc_now
 from cat_ai.schemas.state import AttentionAgenda, SituationalState, WatchItem
+from cat_ai.security.commitment_labels import commitment_storage_label
 from cat_ai.security.context_assembler import label_permitted_for_audience
 
 _PRIORITY_RANK: dict[str, int] = {"low": 0, "normal": 1, "high": 2}
@@ -33,6 +34,11 @@ def _eviction_key(item: WatchItem) -> tuple[int, datetime, datetime, str]:
         str(item.watch_id),
     )
 
+
+def _with_storage_label(item: WatchItem) -> WatchItem:
+    """`item` with the label a durable commitment keeps (`commitment_storage_label`)."""
+    label = commitment_storage_label(item.label)
+    return item if label is item.label else item.model_copy(update={"label": label})
 
 class AttentionAgendaManager:
     """Manages active WatchItems persisted in WATCH_ITEMS."""
@@ -54,6 +60,8 @@ class AttentionAgendaManager:
                 for item in await self._store.list_watch_items():
                     if item.expires_at is not None and item.expires_at <= ts:
                         continue
+                    # A watch stored before this rule keeps a trusted source's expiry: drop it.
+                    item = _with_storage_label(item)
                     if (
                         str(item.watch_id) in self._pending_evictions
                         or (
@@ -91,6 +99,9 @@ class AttentionAgendaManager:
         - Among lowest-priority eviction candidates, tie-breaks deterministically by
           `(priority_rank, expires_at or max_dt, created_at or max_dt, str(watch_id))`.
         """
+        # A watch from trusted content outlives its sources' own expiry (P4E-2 rule); its
+        # lifetime is its own `expires_at`.
+        item = _with_storage_label(item)
         async with self._lock:
             try:
                 existing = self._items.get(item.watch_id)

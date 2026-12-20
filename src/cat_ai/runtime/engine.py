@@ -99,7 +99,7 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.perception import FullParseLLMOutput, InternalEvent, Percept
 from cat_ai.schemas.state import SituationalState, WatchItem
-from cat_ai.security.commitment_labels import reminder_storage_label
+from cat_ai.security.commitment_labels import commitment_storage_label
 from cat_ai.security.context_assembler import (
     combine_labels,
     label_not_expired,
@@ -615,7 +615,7 @@ class CognitiveEngine:
                     status=ReminderDeliveryState.DUE.value,
                     # Sweep: a recovered reminder keeps the label it was created under (P4-1).
                     # P4E-2: less a trusted request's raw-retention expiry.
-                    label=reminder_storage_label(row.label),
+                    label=commitment_storage_label(row.label),
                 )
                 self.personal_mcp._due_reminders[entry.reminder_id] = entry
                 candidates[entry.reminder_id] = entry

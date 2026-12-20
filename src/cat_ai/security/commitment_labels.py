@@ -291,14 +291,17 @@ def is_other_or_lower_trust_turn(turn: WindowTurn, speaker_person_id: str | None
 _UNTRUSTED_PROVENANCE: frozenset[str] = frozenset({"external_untrusted", "inferred"})
 
 
-def reminder_storage_label(label: InformationLabel | None) -> InformationLabel | None:
+def commitment_storage_label(label: InformationLabel | None) -> InformationLabel | None:
     """
-    P4E-2: the label a reminder keeps for as long as it exists. When the content is trusted
-    (untainted, from neither untrusted nor inferred provenance), it drops its expiry: that
-    expiry is the raw-retention window of the request it came from (90 days for a household
-    member), not a limit on the commitment, which lasts until it is delivered or cancelled.
-    Untrusted or tainted content keeps its binding expiry (Decision 1). Everything else is
-    unchanged: visibility, capture policy, provenance, taint and lineage.
+    P4E-2: the label a durable commitment (a reminder or, since P4G, a watch item) keeps for
+    as long as it exists. When the content is trusted (untainted, from neither untrusted nor
+    inferred provenance), it drops its expiry. That expiry is the raw-retention window of the
+    request (90 days for a household member) or the own bound of a trusted fact it was derived
+    from; neither limits the commitment, which lasts until it is delivered, cancelled or
+    reaches its own lifetime (architect decision, December 20, 2026). A purge of any source
+    still removes it through its lineage. Untrusted or tainted content keeps its binding expiry
+    (Decision 1). Everything else is unchanged: visibility, capture policy, provenance, taint
+    and lineage.
     """
     if (
         label is None
