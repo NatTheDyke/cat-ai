@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes through `22def44`) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `829 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
-> **Audit Status:** **`HOLD`** at the fourth Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `2121756`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 0 Low` (§7.5). It confirmed `P4D-1`, the label-class sweep and every earlier finding closed, and found `P4E-1` and `P4E-2`. The third re-run (at `97881e2`) was `HOLD` with `1 High` (`P4D-1`, §7.3); the second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, a label-class sweep followed (§7.4, `2121756`), and the fourth re-run's `P4E-1` and `P4E-2` are fixed (commit pending). A further fresh Pass 4 re-run is next.  
+> **Automated Health:** `840 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Audit Status:** **`HOLD`** at the fifth Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `6503122`): `0 Critical · 1 High · 2 Medium (invariant-touching) · 0 Low` (§7.6). It confirmed every earlier finding closed except that `P4E-1` and `P4E-2` were only partly closed, and found `P4F-1` to `P4F-3`. The fourth re-run (at `2121756`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4E-1`, `P4E-2`, §7.5); the third re-run (at `97881e2`) was `HOLD` with `1 High` (`P4D-1`, §7.3); the second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, a label-class sweep followed (§7.4, `2121756`), the fourth re-run's `P4E-1` and `P4E-2` are fixed (`6503122`), and the fifth re-run's `P4F-1` to `P4F-3` are fixed (commit pending). A further fresh Pass 4 re-run is next.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -50,8 +50,11 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `P4C-1` | **High** | Open (Pass 4 re-run 2) | Fixed (confirmation text rendered under its proposal's label) | `97881e2` | `tests/test_p4c_confirmation_fragment_label.py` (5 of 6) |
 | `P4C-2` | Medium (invariant-touching) | Open (Pass 4 re-run 2) | Fixed (cancel ack uses the legacy goal's floor) | `97881e2` | `tests/test_p4c_confirmation_fragment_label.py` (1 of 6) |
 | `P4D-1` | **High** | Open (Pass 4 re-run 3) | Fixed (reminder scope and delivery follow every scope of its label) | `4ceae6d` | `tests/test_p4d_1_reminder_visibility.py` (5) |
-| `P4E-1` | **High** | Open (Pass 4 re-run 4) | Fixed (an ungrounded commitment counts narrower content in view) | pending | `tests/test_p4e_1_ungrounded_private_paraphrase.py` (5) |
-| `P4E-2` | Medium (invariant-touching) | Open (Pass 4 re-run 4) | Fixed (a trusted reminder outlives its request's raw retention; I-10 outcome) | pending | `tests/test_p4e_2_reminder_retention.py` (6) |
+| `P4E-1` | **High** | Open (Pass 4 re-run 4) | Fixed (an ungrounded commitment counts narrower content in view; widened by `P4F-2`) | `6503122` | `tests/test_p4e_1_ungrounded_private_paraphrase.py` (4 since `P4F-2`) |
+| `P4E-2` | Medium (invariant-touching) | Open (Pass 4 re-run 4) | Fixed (a trusted reminder outlives its request's raw retention; I-10 outcome; no-restart path in `P4F-3`) | `6503122` | `tests/test_p4e_2_reminder_retention.py` (6) |
+| `P4F-1` | **High** | Open (Pass 4 re-run 5) | Fixed (a watch's predicate is grounded as well as its value) | pending | `tests/test_p4f_1_watch_predicate.py` (4) |
+| `P4F-2` | Medium (invariant-touching) | Open (Pass 4 re-run 5) | Fixed (an ungrounded commitment takes every source in view) | pending | `tests/test_p4f_2_paraphrase_lineage.py` (5) |
+| `P4F-3` | Medium (invariant-touching) | Open (Pass 4 re-run 5) | Fixed (a source past retention no longer binds a labelled reminder, swept or not) | pending | `tests/test_p4f_3_reminder_no_restart.py` (2) |
 
 ---
 
@@ -481,8 +484,8 @@ Run by another new independent agent with a clean context, against `2121756`, af
 
 | ID | Severity | Finding | Disposition |
 | :--- | :--- | :--- | :--- |
-| `P4E-1` | High (same class; §6.1 item 1, §7.3 Decision 1, I-02) | The `MEDIUM-2` ungrounded fallback widens an ungrounded commitment's label only by other-speaker, lower-trust or tainted turns. Content the same speaker said or saw, including a private recall quoted back to them and a private goal in view, was skipped. Scenario: Alice, alone in a channel, has a private belief recalled; next turn the model writes a reminder that paraphrases it, sharing no token with it. The reminder was stored under the channel label and delivered into the channel after Bob (household) joined. Goal summaries had the same gap. Predates C14. | Fixed (commit pending), see below. |
-| `P4E-2` | Medium (invariant-touching; I-10; a regression from `P4-1`) | Since `P4-1` a reminder stores the label it was created under, and a request's label expires with its raw text (90 days for a household member). A household reminder due after day 90 was refused at delivery, recorded as `outcome_unknown` although no sink was tried (I-10), and dropped from listings. The retention sweep keeps such a reminder (protected), so its text stayed stored but unusable. At `3268eb1` (before C14) the same reminder was delivered. | Fixed (commit pending; the architect chose the option), see below. |
+| `P4E-1` | High (same class; §6.1 item 1, §7.3 Decision 1, I-02) | The `MEDIUM-2` ungrounded fallback widens an ungrounded commitment's label only by other-speaker, lower-trust or tainted turns. Content the same speaker said or saw, including a private recall quoted back to them and a private goal in view, was skipped. Scenario: Alice, alone in a channel, has a private belief recalled; next turn the model writes a reminder that paraphrases it, sharing no token with it. The reminder was stored under the channel label and delivered into the channel after Bob (household) joined. Goal summaries had the same gap. Predates C14. | Fixed (`6503122`), see below. |
+| `P4E-2` | Medium (invariant-touching; I-10; a regression from `P4-1`) | Since `P4-1` a reminder stores the label it was created under, and a request's label expires with its raw text (90 days for a household member). A household reminder due after day 90 was refused at delivery, recorded as `outcome_unknown` although no sink was tried (I-10), and dropped from listings. The retention sweep keeps such a reminder (protected), so its text stayed stored but unusable. At `3268eb1` (before C14) the same reminder was delivered. | Fixed (`6503122`; the architect chose the option), see below. |
 
 **`P4E-1` fix.**
 - `label_narrows(base, other)` (new, `security/commitment_labels.py`): whether folding `other` into `base` adds a visibility constraint, a stricter capture policy or taint.
@@ -523,5 +526,66 @@ Run by another new independent agent with a clean context, against `2121756`, af
 - `label_narrows` could compare expiry once trusted percepts stop treating raw retention as content expiry.
 - The retention sweep runs only at engine start; there is no periodic sweep.
 - `WITHHELD_REMINDER_TEXT` was missing from the plan's API list (added now).
+- The earlier runs' backlog is still open.
+
+**Commit:** `6503122`.
+
+### 7.6 Pass 4 Re-Run 5 — December 20, 2026
+
+Run by another new independent agent with a clean context, against `6503122`; the audit copy was checked byte-identical to that commit.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 1 High · 2 Medium (invariant-touching) · 0 Low`.
+
+**Closed:**
+- The Pass 3 findings, every refactor-found fix, `P4-1` to `P4-4`, `P4B-1`, `P4C-1`, `P4C-2`, `P4D-1` and the four sweep fixes. Each was checked by running its scenario or its regressions against the pre-fix parent.
+- The reported paths of `P4E-1` and `P4E-2`. The classes were not closed: `P4F-1`, `P4F-2` and `P4F-3`.
+- Tainted and untrusted labels keep their expiry on every reminder path checked.
+- No schema, API or scope drift.
+
+| ID | Severity | Finding | Disposition |
+| :--- | :--- | :--- | :--- |
+| `P4F-1` | High (same class as `P4E-1`; §6.1 item 1, I-02, I-04) | A watch item's stored description is `predicate: value`, but the `MEDIUM-2` grounding check looked only at the value. A predicate paraphrasing Alice's private recall skipped the fallback, so the watch was stored as `stream:<channel>` with a clean channel label. Once Bob (household) joined, it appeared in his turn's Stage 1/2 prompt. Predates C14. | Fixed (commit pending), see below. |
+| `P4F-2` | Medium (invariant-touching; I-02, I-08; acceptance matrix "No-overlap paraphrase retains prior dependencies") | `P4E-1` counted only content in view that was narrower than the commitment context (visibility, capture or taint). A no-overlap paraphrase of a clean, same-scope recall that the assistant had quoted back kept neither the recall's lineage nor its expiry. After the fact was purged, the reminder and goal summary paraphrasing it survived. Predates C14. | Fixed (commit pending; the architect chose the option), see below. |
+| `P4F-3` | Medium (invariant-touching; I-07; `P4E-2` not closed without a restart) | The `P4E-2` fix ignored only *tombstoned* sources at delivery, but the retention sweep runs only at engine start. In a process that stayed up past day 90, the request's STM row was live with a past `retention_expires_at`. The delivered copy expired at birth and the household reminder was recorded `failed`. | Fixed (commit pending), see below. |
+
+**`P4F-1` fix.** A watch proposal's predicate and value are both grounded, each separately: one joined string makes cross-field word pairs that appear in neither field.
+- **Regressions:** `tests/test_p4f_1_watch_predicate.py` (4 tests):
+  - the auditor's scenario: the watch keeps `private:alice`;
+  - none of Bob's prompts carries the paraphrase;
+  - the grounding check covers the predicate;
+  - a control: a channel recall keeps the channel scope.
+
+  On the pre-fix code the three defect tests fail.
+- **Mutations:** 1 of 1 caught.
+
+**`P4F-2` fix.** Architect decision (December 20, 2026): everything in view is a possible source. The alternatives were inheriting only from turns that carry recalled memory, or accepting the residual and changing the acceptance matrix.
+- An ungrounded durable proposal (tool call, grant or watch) combines the label of every window turn and goal fragment in view, whoever said it: scope, taint, expiry and lineage. It is not shown to be independent of any of them. For a reminder, a clean expiry is then dropped at storage (`P4E-2`).
+- A goal summary that adds words beyond the restricted context is kept only when nothing else is in view. Otherwise the goal is summarized by the current request. Goals created later in a conversation get plainer summaries.
+- `label_narrows` (added for `P4E-1`) is removed; the rule no longer needs it. `is_other_or_lower_trust_turn` is no longer called but is kept: it predates C14 (C5).
+- **Changed tests:**
+  - `test_c0_goal_continue_unknown_handle_creates_goal`: the second goal's summary is now its request (`@cat the kitchen`).
+  - In `tests/test_p4e_1_ungrounded_private_paraphrase.py`, the goal-summary control now expects a paraphrase of channel content to be refused too, and the `label_narrows` unit test is removed (4 tests).
+- **Regressions:** `tests/test_p4f_2_paraphrase_lineage.py` (5 tests):
+  - after the fact is purged, a reminder paraphrasing it is gone (a channel room and a `partial_unknown` room);
+  - so is a goal summary paraphrasing it;
+  - unit tests for the fallback and the summary rule.
+
+  On the pre-fix code all five fail.
+- **Mutations:** 5 of 5 caught.
+
+**`P4F-3` fix.** For a reminder with a recorded label, a source already past its retention no longer binds at delivery, whether or not the sweep has tombstoned it. A legacy reminder still expires with its sources.
+- **Regressions:** `tests/test_p4f_3_reminder_no_restart.py` (2 tests):
+  - the household reminder is delivered at day 100 with no restart;
+  - a legacy reminder in the same position is still recorded `failed` with nothing sent.
+
+  On the pre-fix code the first fails.
+- **Mutations:** 2 of 2 caught.
+
+The auditor's three reproduction files (8 tests) pass on the fix.
+
+**Backlog** (does not affect the verdict):
+- `reminder_storage_label` drops every trusted expiry, not only the request's raw retention: for example a recalled household belief's 365-day bound. A purge still reaches the reminder through its lineage, but the fact simply expiring does not. Put to the architect to confirm the scope of the `P4E-2` decision.
+- Public watch fragments count toward the broad bundle's label but are never rendered in the Executive prompt. This over-labels; it leaks nothing.
+- The `§7.5` item on `label_narrows` comparing expiry no longer applies: `P4F-2` folds expiry in.
 - The earlier runs' backlog is still open.
 

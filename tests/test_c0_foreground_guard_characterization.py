@@ -390,7 +390,9 @@ async def test_c0_goal_continue_unknown_handle_creates_goal(tmp_path: Path) -> N
     assert await rig.run() == _expected(
         calls=2,
         traces=_TWO_TURN_TRACES,
-        goals=[("active", "First goal", "alice"), ("completed", "Second summary", "alice")],
+        # P4F-2: the first turn is in view, so a summary adding words beyond the request is
+        # not stored; the goal is summarized by the request.
+        goals=[("active", "First goal", "alice"), ("completed", "@cat the kitchen", "alice")],
         ram=["active"],
         emitted=["Which room?", "Done."],
     )

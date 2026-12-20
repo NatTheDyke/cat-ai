@@ -203,7 +203,7 @@ def has_ungrounded_durable_args(
 ) -> bool:
     """
     Return True iff ANY proposed durable commitment tool/grant argument value (string or number!)
-    or watch item value is NOT grounded in `commitment_bundle` (MEDIUM-2).
+    or watch item predicate or value is NOT grounded in `commitment_bundle` (MEDIUM-2).
     """
     bundle_low = bundle_text.lower()
     has_time_expr = bool(_TIME_EXPR_RE.search(bundle_low))
@@ -263,7 +263,10 @@ def has_ungrounded_durable_args(
 
     for prop in getattr(out, "memory_proposals", ()):
         if prop.kind == "watch_item":
-            val_tokens = extract_content_tokens(str(prop.value))
+            # P4F-1: the stored description is `predicate: value`, so both are grounded.
+            val_tokens = extract_content_tokens(str(prop.predicate)) | extract_content_tokens(
+                str(prop.value)
+            )
             if val_tokens and not (val_tokens <= bundle_tokens):
                 return True
     return False
@@ -282,27 +285,6 @@ def is_other_or_lower_trust_turn(turn: WindowTurn, speaker_person_id: str | None
         or turn.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
         or turn.identity_confidence < 0.80
         or turn.effective_label.context_tainted
-    )
-
-
-def label_narrows(base: InformationLabel, other: InformationLabel) -> bool:
-    """
-    P4E-1: whether combining `other` into `base` would make `base` more restrictive: a
-    visibility constraint it does not already carry, a stricter capture policy or taint.
-    Content the current speaker said or saw can still be narrower
-    than the commitment context (a private recall quoted back to them), so who spoke is not
-    enough to decide whether an ungrounded proposal may depend on it.
-
-    Expiry and trusted provenance are not compared: a trusted turn's expiry is its raw
-    retention window, and the assistant's own clean replies are `self_output`, so every
-    earlier turn would count. Untrusted content is tainted, so it (and its binding expiry,
-    Decision 1) is folded in already.
-    """
-    combined = combine_labels([base, other], retention_class=base.retention_class)
-    return (
-        set(combined.visibility_constraints) != set(base.visibility_constraints)
-        or combined.capture_policy != base.capture_policy
-        or combined.context_tainted != base.context_tainted
     )
 
 
@@ -338,26 +320,17 @@ def goal_summary_is_eligible(
 ) -> bool:
     """
     C2 commitment provenance: a goal summary is stored with the goal, so it may keep words
-    the restricted commitment context does not contain only when nothing in view is another
-    speaker's, lower-trust or tainted. Otherwise a paraphrase of that content could be
-    stored under the clean commitment label merely because its words differ.
+    the restricted commitment context does not contain only when nothing else is in view
+    (P4F-2): no window turn and no goal fragment. Otherwise those words may paraphrase any of
+    them (another speaker's turn, a private recall, or a fact the assistant quoted back), and
+    the summary would be stored without that content's label and lineage merely because its
+    words differ. The goal is then summarized by the current request.
     """
     bundle_text = " ".join(f.content for f in commitment_bundle.fragments)
     if not (extract_content_tokens(summary) - extract_content_tokens(bundle_text)):
         return True
-    base = commitment_bundle.effective_label
-    if any(
-        is_other_or_lower_trust_turn(t, speaker_person_id)
-        or label_narrows(base, t.effective_label)
-        for t in admitted_window_turns
-    ):
-        return False
-    return not any(
-        f.label.context_tainted
-        or f.label.provenance == "external_untrusted"
-        or label_narrows(base, f.label)
-        for f in goal_fragments
-    )
+    _ = speaker_person_id
+    return not admitted_window_turns and not goal_fragments
 
 
 def resolve_commitment_label(
@@ -382,11 +355,10 @@ def resolve_commitment_label(
     - If ANY broad window turn genuinely contributed novel tokens (including 1-2 digit
       numbers and physical target/domain words) into the commitment, conservatively
       combines that contributing turn's InformationLabel.
-    - Fail-closed guard (MEDIUM-2): if ANY proposed durable tool/grant/watch argument
-      value is NOT grounded in `commitment_bundle` while another speaker's or lower-trust
-      (`GUEST`/`UNTRUSTED`/low-confidence/tainted) turn is in the broad window,
-      conservatively combines those other-speaker / lower-trust window turn labels
-      (NEVER silently dropping guest/other-speaker dependencies, taint, or 7d expiry!).
+    - Fail-closed guard (MEDIUM-2, P4F-2): if ANY proposed durable tool/grant/watch argument
+      value is NOT grounded in `commitment_bundle`, conservatively combines the label of every
+      window turn and goal fragment in view, whoever said it (NEVER silently dropping
+      guest/other-speaker dependencies, taint, expiry or lineage!).
     """
     if not admitted_window_turns and not goal_fragments:
         return commitment_bundle.effective_label
@@ -418,26 +390,16 @@ def resolve_commitment_label(
         bundle_text=bundle_text,
         bundle_tokens=bundle_tokens,
     ):
-        # P4E-1: besides other-speaker and lower-trust turns, anything in view whose label is
-        # narrower than the commitment context (a private or expiring recall quoted back to
-        # the speaker) may be what an ungrounded paraphrase came from.
-        base = commitment_bundle.effective_label
+        # P4F-2: an ungrounded proposal is not shown to be independent of anything in view,
+        # so every window turn and goal fragment counts as a possible source: its scope,
+        # taint, expiry and lineage are all combined. A paraphrase with no shared words keeps
+        # its dependencies (acceptance matrix), whoever said the content (P4E-1).
         for turn in admitted_window_turns:
-            if turn.event_id in seen_turn_ids:
-                continue
-            if is_other_or_lower_trust_turn(turn, speaker_person_id) or label_narrows(
-                base, turn.effective_label
-            ):
+            if turn.event_id not in seen_turn_ids:
                 contributing_labels.append(turn.effective_label)
                 seen_turn_ids.add(turn.event_id)
         for frag in goal_fragments:
-            if frag.fragment_id in seen_turn_ids:
-                continue
-            if (
-                frag.label.context_tainted
-                or frag.label.provenance == "external_untrusted"
-                or label_narrows(base, frag.label)
-            ):
+            if frag.fragment_id not in seen_turn_ids:
                 contributing_labels.append(frag.label)
                 seen_turn_ids.add(frag.fragment_id)
 

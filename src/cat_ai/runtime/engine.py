@@ -1073,10 +1073,10 @@ class CognitiveEngine:
                     return
 
             # Compute earliest retention expiry across source events (if any) for derived efference (P5)
-            # P4E-2: for a reminder with a recorded label, a source the retention sweep has
-            # already tombstoned no longer binds: its raw content is gone, and the stored label
-            # carries any expiry that does bind (tainted content keeps it). A legacy reminder
-            # (no recorded label) still expires with its sources.
+            # P4E-2: for a reminder with a recorded label, a source already past its retention
+            # no longer binds, whether or not the sweep (run at engine start) has tombstoned it
+            # yet (P4F-3): the stored label carries any expiry that does bind (tainted content
+            # keeps it). A legacy reminder (no recorded label) still expires with its sources.
             earliest_exp: datetime | None = None
             if src_ids and self.store.is_open:
                 ph = ",".join("?" for _ in src_ids)
@@ -1087,6 +1087,8 @@ class CognitiveEngine:
                     src_ids,
                 ) as cur:
                     exps = [datetime.fromisoformat(str(r[0])) for r in await cur.fetchall()]
+                if stored_rem_label is not None:
+                    exps = [e for e in exps if e > event.created_at]
                 if exps:
                     earliest_exp = min(exps)
 

@@ -21,7 +21,6 @@ import pytest
 from cat_ai.runtime.engine import CognitiveEngine
 from cat_ai.schemas.common import CapturePolicy, InformationLabel, utc_now
 from cat_ai.schemas.executive import OutgoingAction
-from cat_ai.security.commitment_labels import label_narrows
 from test_phase2_acceptance import _percept, _SlotRoutedMockHarness, _stage2
 
 pytestmark = pytest.mark.asyncio
@@ -158,8 +157,9 @@ async def test_paraphrase_of_channel_content_keeps_the_channel_scope(tmp_path: P
 async def test_goal_summary_paraphrasing_a_private_recall_is_not_stored(tmp_path: Path) -> None:
     res = await _run(tmp_path, private=True, reminder=False)
     assert PARAPHRASE not in res["summaries"]
+    # P4F-2: a paraphrase of channel content is not stored either; the goal takes the request.
     control = await _run(tmp_path / "control", private=False, reminder=False)
-    assert PARAPHRASE in control["summaries"]
+    assert PARAPHRASE not in control["summaries"]
 
 
 def _lbl(*scopes: str, **kw: Any) -> InformationLabel:
@@ -173,16 +173,6 @@ def _lbl(*scopes: str, **kw: Any) -> InformationLabel:
         "source_ids": (),
     }
     return InformationLabel(**{**base, **kw})
-
-
-async def test_label_narrows_compares_visibility_capture_and_taint_only() -> None:
-    base = _lbl("stream:c")
-    assert label_narrows(base, _lbl("private:alice", "stream:c"))
-    assert label_narrows(base, _lbl("stream:c", capture_policy=CapturePolicy.PRIVATE_ONLY))
-    assert label_narrows(base, _lbl("stream:c", context_tainted=True))
-    assert not label_narrows(base, _lbl("stream:c"))
-    assert not label_narrows(base, _lbl("stream:c", provenance="self_output"))
-    assert not label_narrows(base, _lbl("stream:c", content_expires_at=utc_now()))
 
 
 async def test_paraphrase_of_a_private_goal_in_view_keeps_the_private_label(
