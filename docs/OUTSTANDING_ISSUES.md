@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `781 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Automated Health:** `787 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
 > **Audit Status:** **`HOLD`** at Pass 4 (December 19, 2026, fresh-eyes read-only, at `3268eb1`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 2 Low` (§7). Pass 4 confirmed every Pass 3 code finding and every refactor-found fix closed except a residual of `R-WK1`, and re-rated `R-TOP1` High.  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` is fixed (commit pending). Open: `P4-2` (R-WK1 residual), `P4-3` (R-EXC1 producer), `P4-4` (file walk before the search deadline).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`) and `P4-2` (commit pending) are fixed. Open: `P4-3` (R-EXC1 producer), `P4-4` (file walk before the search deadline).  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -37,13 +37,13 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `R-IF1` | Extension of `H1-P3` | Not yet audited | Fixed | `4e15886`, `886196c` (summary provenance) | `test_r_if1_*`; `tests/test_c2_goal_context_labels.py`; `tests/test_c2_commitment_provenance.py` |
 | `R-IF2` | Invariant-touching | Not yet audited | Fixed (D-G) | `675647d` (decision), `3fd82a9` | `test_r_if2_*`; `tests/test_c2_efference_horizon.py` |
 | `R-OUT1` | Invariant-touching | Not yet audited | Fixed | `f7e561e` | `test_r_out1_*`; `tests/test_c1_delivery_authorization.py` |
-| `R-WK1` | Invariant-touching | Pass 4: partially closed | Fixed (D-I) for the pinned exits; residual open as `P4-2` | `af39f4e` (decision), `9978bc7` | `..._releases_goal` (4); `tests/test_c3_worker_goal_release.py` |
+| `R-WK1` | Invariant-touching | Pass 4: partially closed | Fixed (D-I); the residual exits are fixed as `P4-2` | `af39f4e` (decision), `9978bc7` | `..._releases_goal` (4); `tests/test_c3_worker_goal_release.py` |
 | `R-RCP1` | Low | Not yet audited | Fixed | `e551e01` | `tests/test_c8_decisions.py` |
 | `R-EXC1` | Low | Pass 4: Low confirmed; a producer exists (`P4-3`) | **Recorded, not fixed** (§3.4) | `e551e01` (recorded) | baseline pin in `tests/test_c7_turn_phases.py` |
 | `R-FN1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_fence_ownership.py` |
 | `R-PC1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_sweep_post_commit.py` |
-| `R-TOP1` / `P4-1` | **High** (re-rated by Pass 4) | Open (Pass 4) | Fixed (schema v6 reminder labels) | pending | `tests/test_p4_1_reminder_provenance.py` (8) |
-| `P4-2` | Medium (invariant-touching) | Open (Pass 4) | **Open** (§7) | — | — |
+| `R-TOP1` / `P4-1` | **High** (re-rated by Pass 4) | Open (Pass 4) | Fixed (schema v6 reminder labels) | `5f5dbdd` | `tests/test_p4_1_reminder_provenance.py` (8) |
+| `P4-2` | Medium (invariant-touching) | Open (Pass 4) | Fixed (dropped jobs release their goal) | pending | `tests/test_p4_2_dropped_worker_release.py` (6) |
 | `P4-3` | Low | Open (Pass 4) | **Open** (§7; closes `R-EXC1`) | — | — |
 | `P4-4` | Low | Open (Pass 4) | **Open** (§7) | — | — |
 
@@ -155,7 +155,7 @@ File and line locations in §§2–3 are the audit evidence at the Pass 3 baseli
 
 ### 3.7 `[HIGH]` `R-TOP1` / `P4-1` — Receipt Prompts Label Tool Results by the Call, Not Their Stored Source
 
-- **Status:** **Fixed in C14 as `P4-1`** (commit pending). Recorded during C2 under R-IF1 as a Low residual; Pass 4 reproduced a laundering path and the architect re-rated it **High** (invariant-touching: §6.1 Principle 3, §7.3 Decision 1, I-01, I-02).
+- **Status:** **Fixed in C14 as `P4-1`** (`5f5dbdd`). Recorded during C2 under R-IF1 as a Low residual; Pass 4 reproduced a laundering path and the architect re-rated it **High** (invariant-touching: §6.1 Principle 3, §7.3 Decision 1, I-01, I-02).
 - **Location:** the receipt pass in `StanceHandlers` (`runtime/stance_handlers.py`) and the worker receipt in `WorkerReentry`, with the receipt helper shared since C8.
 - **Detail:** receipt prompts render each tool's full result payload under the call's commitment label. Web content cannot reach this path: `web_research` is limited to the research worker. But personal read tools return stored reminder text without the labels those reminders were created under. So a reminder created under a guest's restriction could be read back into an owner's receipt prompt under the owner's cleaner commitment label.
 - **Pass 4 reproduction:**
@@ -250,10 +250,30 @@ Run by an independent agent with a clean context, against `refactor/phase2-runti
 
 | ID | Severity | Finding | Disposition |
 | :--- | :--- | :--- | :--- |
-| `P4-1` | High | `R-TOP1` re-rated (§3.7): guest-derived reminder text laundered through receipts into untainted prompts and outlived its retention. | Fixed (§3.7; commit pending). |
-| `P4-2` | Medium (invariant-touching: I-07, D-I) | A source in a worker job's hand-off label is forgotten while the job runs. `WorkerRunner` then suppresses the completion, or the re-entry claim fails before the `finally` that releases the goal, and the goal stays `awaiting_worker`. This predates the R-WK1 fix. | Open. Fix: release through the R-WK1 path on suppression and on claim failure. |
+| `P4-1` | High | `R-TOP1` re-rated (§3.7): guest-derived reminder text laundered through receipts into untainted prompts and outlived its retention. | Fixed (§3.7; `5f5dbdd`). |
+| `P4-2` | Medium (invariant-touching: I-07, D-I) | A source in a worker job's hand-off label is forgotten while the job runs. `WorkerRunner` then suppresses the completion, or the re-entry claim fails before the `finally` that releases the goal, and the goal stays `awaiting_worker`. This predates the R-WK1 fix. | Fixed (commit pending), see below. |
 | `P4-3` | Low | A stream sink that raises (a disconnecting client) after the tools ran leaves the goal `active` with no reply: a real producer for `R-EXC1`. | Open. Fix: stream sinks fail closed like text sinks, and the goal is settled from a turn-level `finally`. |
 | `P4-4` | Low | `search_code` and `list_files` walk the whole dev root before the 2 s deadline starts (15 s on a 232k-file root). This predates C4. | Open. Fix: check the deadline during the walk. |
+
+**`P4-2` fix.** The fix covers three exits. The audit named two, and the third was found while reproducing them.
+
+| Exit | Cause |
+| :--- | :--- |
+| The runner suppresses a completion | A hand-off source was fenced while the job ran. |
+| The re-entry claim fails | The purge evicted a published completion before its claim, or only the claim saw the fence. |
+| The pre-submit re-check submits nothing | It skipped the release when a hand-off source was fenced. |
+
+- `WorkerRunner` reports each submitted job whose completion it drops instead of delivering, once per job and never after `close()`, through `set_drop_listener`.
+- The engine handles each report on a tracked task. `WorkerReentry.handle_dropped` takes the stream lock, removes the job from its goal and runs the R-WK1 compare-and-swap at the job's version.
+- The pre-submit exit now releases whether or not a hand-off source is fenced.
+- The compare-and-swap still refuses a goal that has ended, moved on, has another active job, or whose own sources are fenced, so forgetting a goal's own source still ends it.
+- **Regressions:** `tests/test_p4_2_dropped_worker_release.py` (6 tests):
+  - the three exits, plus a fence that only the claim sees;
+  - forgetting the goal's own source still ends it;
+  - a delivered job is never reported as dropped.
+  
+  On the pre-fix code the three exit tests fail with the goal in `awaiting_worker`, and the auditor's reproduction passes on the fix.
+- **Mutations:** 6 of 8 caught. The two survivors are unreachable: a consumed-job guard, now removed as redundant, and the job-version pin. A goal in `awaiting_worker` with no job exists only inside a turn that holds the stream lock the release waits for, so the pin cannot be reached; it stays as the documented contract.
 
 **Backlog** (does not affect the verdict):
 - The API-change list in §6 omits several additive keyword arguments: `emit(abort_event, efference_restrictions)`, `update_status(from_statuses)` and others.

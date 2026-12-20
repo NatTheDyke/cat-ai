@@ -1080,6 +1080,37 @@ class WorkerRunner:
         self._completed_records: dict[UUID, WorkerExecutionRecord] = {}
         self._consumed_job_ids: set[UUID] = set()
         self._closed: bool = False
+        self._drop_listener: Callable[[SubmittedWorkerJob], None] | None = None
+        self._reported_drops: set[UUID] = set()
+
+    def set_drop_listener(self, listener: Callable[[SubmittedWorkerJob], None] | None) -> None:
+        """
+        P4-2 / R-WK1: register the callback told about every submitted job whose completion the
+        runner drops instead of delivering (suppressed, cancelled, fenced, or evicted before its
+        claim), so the owner of the job's goal can release it. Called at most once per job, and
+        never after `close()`: the next start releases every reloaded `awaiting_worker` goal.
+        """
+        self._drop_listener = listener
+
+    def _report_dropped(self, job: SubmittedWorkerJob | None) -> None:
+        if job is None or self._closed or self._drop_listener is None:
+            return
+        if job.job_id in self._reported_drops:
+            return
+        self._reported_drops.add(job.job_id)
+        try:
+            self._drop_listener(job)
+        except Exception:
+            logger.exception("WorkerRunner drop listener failed for job %s", job.job_id)
+
+    def _evict_unclaimed(self, job_id: UUID) -> None:
+        """Evict a job's registrations; report it dropped unless it is still running (the
+        running job reports itself when its suppressed completion is not published)."""
+        submitted = self._submitted_jobs.pop(job_id, None)
+        self._completed_records.pop(job_id, None)
+        handle = self._active_handles.get(job_id)
+        if handle is None or handle.task.done():
+            self._report_dropped(submitted)
 
     def _check_fenced(self, ids: Sequence[str]) -> bool:
         if self._is_fenced is None:
@@ -1262,6 +1293,7 @@ class WorkerRunner:
                 else:
                     self._submitted_jobs.pop(job_id, None)
                     self._completed_records.pop(job_id, None)
+                    self._report_dropped(submitted)
 
                 return record
             finally:
@@ -1367,8 +1399,7 @@ class WorkerRunner:
             *record.label.source_ids,
         ]
         if self._check_fenced(fence_ids):
-            self._submitted_jobs.pop(job_id, None)
-            self._completed_records.pop(job_id, None)
+            self._evict_unclaimed(job_id)
             return None
 
         claimed_submitted = self._submitted_jobs.pop(job_id, None)
@@ -1411,8 +1442,7 @@ class WorkerRunner:
         Suppresses `worker_completed` emission and evicts the job from `_submitted_jobs`
         and `_completed_records`.
         """
-        self._submitted_jobs.pop(job_id, None)
-        self._completed_records.pop(job_id, None)
+        self._evict_unclaimed(job_id)
         handle = self._active_handles.get(job_id)
         if handle is None or handle.task.done():
             return False
@@ -1433,8 +1463,7 @@ class WorkerRunner:
         """
         for jid, sub in list(self._submitted_jobs.items()):
             if sub.goal_id == goal_id:
-                self._submitted_jobs.pop(jid, None)
-                self._completed_records.pop(jid, None)
+                self._evict_unclaimed(jid)
         for jid, rec in list(self._completed_records.items()):
             if rec.result.goal_id == goal_id:
                 self._completed_records.pop(jid, None)
@@ -1476,8 +1505,7 @@ class WorkerRunner:
             if rec is not None:
                 sub_candidates.update(rec.label.source_ids)
             if sub_candidates & fenced_set:
-                self._submitted_jobs.pop(jid, None)
-                self._completed_records.pop(jid, None)
+                self._evict_unclaimed(jid)
         for jid, rec in list(self._completed_records.items()):
             rec_candidates = {
                 str(rec.result.job_id),
@@ -1485,8 +1513,7 @@ class WorkerRunner:
                 *rec.label.source_ids,
             }
             if rec_candidates & fenced_set:
-                self._completed_records.pop(jid, None)
-                self._submitted_jobs.pop(jid, None)
+                self._evict_unclaimed(jid)
         signalled = 0
         for handle in list(self._active_handles.values()):
             if handle.task.done():

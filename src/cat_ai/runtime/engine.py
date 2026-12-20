@@ -118,6 +118,7 @@ from cat_ai.workers import (
     WorkerRunner,
     WorkerToolset,
 )
+from cat_ai.workers.base import SubmittedWorkerJob
 
 logger = logging.getLogger(__name__)
 
@@ -352,7 +353,15 @@ class CognitiveEngine:
         )
         self.bus.subscribe_percepts(self._on_percept)
         self.bus.subscribe_internal(self._on_internal_event)
+        self.workers.set_drop_listener(self._on_worker_job_dropped)
         self.bus.subscribe_control(self._control.on_control_signal)
+
+    def _on_worker_job_dropped(self, job: SubmittedWorkerJob) -> None:
+        """P4-2: release the goal of a job the runner dropped, on a tracked task (the runner
+        reports from inside a job task or a purge, which must not wait on the stream lock)."""
+        if self._turns.closing:
+            return
+        self._turns.track_task(asyncio.create_task(self._worker_reentry.handle_dropped(job)))
 
     async def wait_idle(self) -> None:
         """Await completion of all pending turn tasks and active Slot 2 worker jobs."""

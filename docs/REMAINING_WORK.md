@@ -1,7 +1,7 @@
 # `cat-ai` — Remaining Work & Phase Advancement Tracker
 
 > **Last Updated:** December 19, 2026  
-> **Current Position:** **Phase 2 Close-Out Gate.** The Pass 3 code fixes and the runtime refactor (C0–C12) are done on branch `refactor/phase2-runtime` (`f4e37b4`): `773` tests green (`-W error`), `ruff` clean. The C13 architect diff sign-off and the idle-GPU probe refresh (`L2-P3`) are done. Pass 4 returned `HOLD` (1 High, 1 invariant-touching Medium, 2 Low). The High (`P4-1`) is fixed; remaining are `P4-2`–`P4-4` and a fresh Pass 4 re-run, before Phase 2 is merged to `main` and Phase 3 begins.  
+> **Current Position:** **Phase 2 Close-Out Gate.** The Pass 3 code fixes and the runtime refactor (C0–C12) are done on branch `refactor/phase2-runtime` (`f4e37b4`): `773` tests green (`-W error`), `ruff` clean. The C13 architect diff sign-off and the idle-GPU probe refresh (`L2-P3`) are done. Pass 4 returned `HOLD` (1 High, 1 invariant-touching Medium, 2 Low). The High (`P4-1`) and the invariant-touching Medium (`P4-2`) are fixed; remaining are `P4-3`, `P4-4` and a fresh Pass 4 re-run, before Phase 2 is merged to `main` and Phase 3 begins.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md)
 
 ---
@@ -24,7 +24,7 @@ flowchart LR
     S1["1. Fix H1-P3 (High)<br/>Untrusted Goal Sweep &<br/>Restart Taint Rehydration"] --> S4
     S2["2. Fix M1-P3 (Medium)<br/>Linear-Time RE2 (or AST Cap)<br/>in dev_readonly.py"] --> S4
     S3["3. Fix L1-P3 (Low)<br/>Post-Trace turn_abort Check<br/>in engine.py"] --> S4
-    S4["4. Regression Gate<br/>pytest -W error (781 green)<br/>+ ruff check clean<br/>+ C13 architect diff sign-off"] --> S5
+    S4["4. Regression Gate<br/>pytest -W error (787 green)<br/>+ ruff check clean<br/>+ C13 architect diff sign-off"] --> S5
     S5["5. Idle-GPU P2-10 Refresh (L2-P3)<br/>cat-ai-probes vram slot2_contention<br/>(when desktop VRAM < 3 GiB)"] --> S6
     S6["6. Pass 4 Fresh-Eyes Sign-Off<br/>Verdict: EXIT RECOMMENDED<br/>(0 Critical / 0 High / 0 Inv. Medium)"] --> S7
     S7["7. Commit & Push Phase 2<br/>Unlock Phase 3"]
@@ -57,7 +57,7 @@ Steps 1–3 were carried out by the Phase 2 runtime refactor ([phase2_runtime_re
   - **Required change:** Re-check `turn_abort.is_set()` and `privacy.any_parent_fenced(...)` immediately after `record_trace(stage="executive_receipt_reply")` and before `self.output.emit(...)`.
 
 - [x] **Step 4 — Automated Regression & Lint Gate**
-  - Run `.venv/bin/pytest -W error -q` -> **100% pass, 0 warnings**. *Current: `781 passed`.*
+  - Run `.venv/bin/pytest -W error -q` -> **100% pass, 0 warnings**. *Current: `787 passed`.*
   - Run `.venv/bin/ruff check src tests tools` -> **`All checks passed!`**. *Current: clean.*
   - Architect diff sign-off (`0` spec drift, `0` §14 scope creep). *Done: C13 (`3268eb1`).*
 
@@ -67,7 +67,7 @@ Steps 1–3 were carried out by the Phase 2 runtime refactor ([phase2_runtime_re
   - **Action:** Launch `llama-server` under a `trap` teardown harness, run `.venv/bin/cat-ai-probes --probe vram slot2_contention`, confirm `passes_23_gib_gate == true`, `concurrent_slots_ok == true`, `preemption_server_confirmed == true`, `passes_500ms_p95_gate == true`, and verify post-teardown VRAM returns to desktop baseline.
 
 - [ ] **Step 6 — Pass 4 Fresh-Eyes Independent Sign-Off Audit**
-  - **First run (December 19, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7](OUTSTANDING_ISSUES.md#7-pass-4-fresh-eyes-read-only--december-19-2026)). `P4-1` (High) is fixed. Still to do: `P4-2` (invariant-touching Medium), `P4-3` and `P4-4` (Low), then a fresh re-run.
+  - **First run (December 19, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7](OUTSTANDING_ISSUES.md#7-pass-4-fresh-eyes-read-only--december-19-2026)). `P4-1` (High) and `P4-2` (invariant-touching Medium) are fixed. Still to do: `P4-3` and `P4-4` (Low), then a fresh re-run.
   - Run a read-only fresh-eyes Auditor pass verifying `H1-P3`, `M1-P3`, `L1-P3`, `L2-P3`, the refactor-found fixes (`R-ISO1`, `R-IF1`, `R-IF2`, `R-OUT1`, `R-WK1`, `R-RCP1`, `R-FN1`, `R-PC1`), the open residuals (`R-EXC1`, `R-TOP1`), and full repository non-regression.
   - **Required verdict:** **`EXIT RECOMMENDED`** (`0 Critical · 0 High`, `0` invariant-touching `Medium`s).
 

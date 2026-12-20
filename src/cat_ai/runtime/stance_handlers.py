@@ -461,8 +461,10 @@ class StanceHandlers:
                 or post_goal.goal_version != st.active_goal.goal_version
             ):
                 self._goal_handoff_confidence.pop(st.active_goal.goal_id, None)
-            elif not self.privacy.any_parent_fenced(handoff_sources):
-                # R-WK1: no job was submitted, so the goal would be stranded.
+            else:
+                # R-WK1 / P4-2: no job was submitted, so the goal would be stranded. This holds
+                # when a hand-off source was forgotten too: the CAS refuses a goal whose own
+                # sources are fenced, so only a goal that survived the purge is released.
                 await self._release_stranded_worker_goal(
                     st.active_goal.goal_id,
                     expected_version=st.active_goal.goal_version,

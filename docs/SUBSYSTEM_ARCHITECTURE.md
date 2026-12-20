@@ -1,7 +1,7 @@
 # `cat-ai` — As-Built Subsystem Architecture, Layouts & Behavioral Reference
 
 > **Specification Baseline:** Normative v2.3 ([ARCHITECTURE.md](ARCHITECTURE.md))  
-> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 6` since Phase 2 C14 (P4-1, reminder labels), 58 Python source modules (excluding `__init__.py`) across 16 packages, 55 test files / `781` tests)  
+> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 6` since Phase 2 C14 (P4-1, reminder labels), 58 Python source modules (excluding `__init__.py`) across 16 packages, 56 test files / `787` tests)  
 > **Hardware Target:** Profile A Default — Single NVIDIA RTX 4090 (`24.00 GiB`) running `Qwen3-30B-A3B-Q4_K_M` on `/usr/bin/llama-server` across 3 pinned unified-KV slots (`id_slot = 0, 1, 2`) + CPU-only `BAAI/bge-small-en-v1.5` ONNX embeddings (`0.00 GiB` VRAM)  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
@@ -167,7 +167,7 @@ The value types are in `runtime/turn_types.py`. Phase results are frozen; the sl
 - `GoalOps` (`runtime/goal_ops.py`) bridges model-proposed goal operations to `GoalManager`. It handles speaker-authorized cancel handles, `apply_goal_ops`, `update_goal_status` and the R-WK1 `release_stranded_worker_goal`. Status authority stays with `GoalManager`'s CAS. The bridge adds the runtime bookkeeping: it aborts a cancelled goal's turns, cancels its worker jobs and prunes the hand-off confidence.
 - The foreground and worker re-entry share only narrow helpers: `executive/tool_outcomes.classify_tool_batch`, `security/policy.add_label_taint`, and the reply-text helpers in `stance_handlers.py`. Identity, admission and job lifecycle stay separate.
 
-**Worker re-entry.** `WorkerReentry` (`runtime/worker_reentry.py`) handles `worker_completed`. It takes the one-shot registry claim, then runs four phases: validation, re-entry context, deliberation and dispatch. Every exit releases the job, and an `awaiting_worker` goal the job no longer serves returns to `active` (R-WK1).
+**Worker re-entry.** `WorkerReentry` (`runtime/worker_reentry.py`) handles `worker_completed`. It takes the one-shot registry claim, then runs four phases: validation, re-entry context, deliberation and dispatch. Every exit releases the job, and an `awaiting_worker` goal the job no longer serves returns to `active` (R-WK1). A job the runner drops without delivering (suppressed, cancelled, fenced, or evicted before its claim) has no re-entry. `WorkerRunner` reports it through its drop listener, and `handle_dropped` releases the goal the same way (P4-2).
 
 **Forgetting.** `ForgetFlow` (`runtime/forget_flow.py`) runs the always-ephemeral forget command and the adapter-facing `forget_last_in_stream`. It orchestrates `PrivacyManager` and is given the engine's RAM eviction.
 

@@ -56,6 +56,7 @@ from cat_ai.schemas.common import (
     InformationLabel,
     PermissionTier,
     to_utc_iso,
+    utc_now,
 )
 from cat_ai.schemas.executive import (
     AskConfirmOutput,
@@ -135,6 +136,26 @@ class WorkerReentry:
         self._allowed_scopes_for_stream = allowed_scopes_for_stream
         self._update_goal_status = update_goal_status
         self._release_stranded_worker_goal = release_stranded_worker_goal
+
+    async def handle_dropped(self, job: SubmittedWorkerJob) -> None:
+        """
+        P4-2 / R-WK1 / D-I: the runner dropped `job` without delivering its completion (it was
+        suppressed, cancelled, fenced, or evicted before its claim), so no re-entry will run to
+        release the goal. Remove the job from the goal and CAS the goal from `awaiting_worker` at
+        the job's version back to `active`. The CAS fails if the goal has moved on, still has
+        another active job, has ended, or is fenced, so a forgotten goal is never revived.
+        """
+        if self._turns.closing:
+            return
+        async with self._turns.stream_lock(job.stream_id):
+            if self._turns.closing:
+                return
+            await self.goals.remove_active_worker_job(job.goal_id, job.job_id)
+            await self._release_stranded_worker_goal(
+                job.goal_id, expected_version=job.goal_version, now=utc_now()
+            )
+            if self.goals.get_goal(job.goal_id) is None:
+                self._goal_handoff_confidence.pop(job.goal_id, None)
 
     async def handle_completed(self, event: InternalEvent) -> None:
         """
