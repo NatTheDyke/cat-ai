@@ -607,6 +607,24 @@ Proposed phases:
 
 **Exit:** signed architectural diff with no unapproved normative drift or §14 scope creep; all pointers and documented responsibilities match code. Full tests, linter and reproducible regression evidence clean.
 
+**C13 close-out.** The architect signed off on the documentation diff (December 19, 2026). No code changed: `773` tests pass with `-W error`, and `ruff check src tests tools` is clean.
+- `ARCHITECTURE.md`. No retention duration, threshold or schema changed.
+  - §6.1 adds D-G to item 5, plus two new items: exact context admission (§5.2) and per-adapter release (§5.3).
+  - §7.3 adds fence ownership (R-FN1), untrusted-derived commitments, and the committed sweep contract (plan/apply, rollback, post-commit R-PC1).
+  - §9 adds the receipt re-check (L1-P3), RE2 (D-E) and dropped worker jobs (D-I).
+  - §12 lists the new modules.
+- `SUBSYSTEM_ARCHITECTURE.md`:
+  - §1.2 now describes the composition, phase boundaries and transaction ownership as built.
+  - The topology diagram shows the runtime lanes, the shared services and the security label modules.
+  - The R-WK1 release is in §8.1 and §10.1; exact admission and D-G are in §4.1; per-sink `DeliveryAuthorization` and the receipt window are in §11.
+  - Line, module and test counts are corrected.
+- `OUTSTANDING_ISSUES.md`:
+  - A status table keeps audit status (Pass 3 `HOLD` until Pass 4) separate from implementation status, with commit IDs and evidence.
+  - The receipt-labelling residual is filed as `R-TOP1` (open, Low).
+  - New sections cover the reproduced scenarios and the approved deviations.
+- `REMAINING_WORK.md` and `docs/README.md`: status, baseline and test count are updated, and Phase 2 stays in close-out.
+- All 14 Mermaid diagrams in `docs/` render with `@mermaid-js/mermaid-cli` 12.2.0. Five sequence-diagram lines from before C13 used `;`, which Mermaid reads as a statement separator. They are now `,`.
+
 ### C14 — Live gate, Pass 4 and milestone [verification; not a refactor commit]
 
 Complete §8. Do not tag or push Phase 2 until the required evidence and user's explicit go-ahead, as stated in the existing close-out tracker.

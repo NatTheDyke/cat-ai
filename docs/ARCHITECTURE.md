@@ -102,7 +102,7 @@ sequenceDiagram
 
     Room->>Pre: Alice -> Bob: "Did you grab oat milk?"
     Pre->>Micro: Verified stream label + isolated lane + utterance (id_slot=0, max_tokens=1)
-    Micro-->>Pre: Token="S" -> SILENT (stored per CapturePolicy; zero private fields on room row)
+    Micro-->>Pre: Token="S" -> SILENT (stored per CapturePolicy, zero private fields on room row)
 
     Room->>Pre: Alice -> Bob: "Let's go out for drinks Wednesday evening!"
     Pre->>Micro: Isolated private matching lane (id_slot=0)
@@ -156,11 +156,11 @@ sequenceDiagram
 
     Note over Arb: goal_14 (Alice, thermostat claimed EXECUTING -> timeout -> OutcomeUnknown) & goal_15 (Bob, active)
     Alice->>Pre: "@cat hold on, quiet" (accepted immediately during active decode!)
-    Pre->>Out: SpeechStopSignal (verified member -> halts playback only; goals & due reminders preserved)
+    Pre->>Out: SpeechStopSignal (verified member -> halts playback only, goals & due reminders preserved)
 
     Alice->>Pre: "@cat never mind, cancel that"
     Pre->>Arb: CancelGoalSignal(stream_id, speaker=alice, scope="most_recent_owned")
-    Note over Arb: Serialized with dispatch claims: pre-claim actions blocked (0 invocations); Bob's goal_15 untouched!
+    Note over Arb: Serialized with dispatch claims: pre-claim actions blocked (0 invocations), Bob's goal_15 untouched!
     Arb->>Arb: CAS goal_14 v1 -> v2 (cancelled), abort SSE + confirm server slot release
     Arb->>Home: Reconcile post-claim OutcomeUnknown via read-only home.get_thermostat -> updates ObservedEntityState
     Arb->>Out: Report truthful state: "Cancelled. The living room thermostat did update to 70 before the timeout—want me to set it back to 66?"
@@ -703,8 +703,10 @@ Every content-bearing fragment entering a prompt, RAM window, storage sink, outp
 2. **Persistence monotonicity ($P(y) \implies \forall x \in D,\ P(x)$):** `NO_STORE` dominates `PRIVATE_ONLY` dominates `NORMAL`. Any contributing RAM-only fragment makes derived output RAM-only (no durable efference, trace, goal, reminder, watch, or write-ahead accounting).
 3. **Taint monotonicity ($T(y) = \bigvee_{x \in D} T(x)$):** Taint and confidentiality are orthogonal; provenance inherits the least-trusted source and can never be laundered through summary, recall, or handoff.
 4. **Expiry monotonicity ($E(y) \le \min_{x \in D} E(x)$):** Derived content cannot silently extend an earlier contributing deadline unless an explicit policy-authorized retention transition (§7.3) applies.
-5. **Conservative LLM attribution:** Because LLM output cannot prove token-level independence, unrestricted generation conservatively treats **all admitted content fragments** as dependencies; independence requires a clean restricted context (§7.3).
+5. **Conservative LLM attribution:** Because LLM output cannot prove token-level independence, unrestricted generation conservatively treats **all admitted content fragments** as dependencies; independence requires a clean restricted context (§7.3). *Bounded efference inheritance (approved decision D-G):* a reply inherits the full label (taint, expiry, source IDs) of every admitted prior AI efference copy, unconditionally, while the turn that introduced a restriction is among the stream's last 8 turns. After that, the restriction is inherited only if it is reintroduced (by recall, a human turn, or a reply that still shares content tokens with the carrying copy). Lexical overlap may add restrictions but never proves independence, and stored labels are never relaxed.
 6. **Audience-revision & chunk-level output revalidation:** Every active output stream is bound to its `ContextBundle.audience_revision` snapshot; any roster, `audience_mode`, or `CapturePolicy` change bumps `audience_revision`, evicts incompatible RAM fragments, and aborts in-flight generation before further chunks or adapter delivery.
+7. **Exact context admission:** The exact dynamic content rendered into a model invocation is assembled together with its aggregate label, expiry, dependency and exposure IDs, and audience revision as one result. This covers window turns, recalled memory, goal summaries and handles, pending-confirmation text, watch metadata, worker hand-offs and receipt text. Unauthorized, expired, fenced or unclassifiable content is excluded before invocation; including it under a restrictive label is not a substitute for read authorization. No content-bearing block is appended after assembly without recomputing the result and recording its exposure. Static trusted prefixes are classified separately.
+8. **Per-adapter release:** Output authorization is a claim to validate, not a capability. It is re-validated against current policy, purge fences, expiry, audience revision and the applicable abort state before **each** adapter or stream sink receives data, not only when an output operation begins. Data an adapter has already accepted may be irreversible and is never claimed to be recalled. Reminders and cancellation acknowledgements use their own lifecycle tokens rather than an aborted turn's, and delivery status changes only on adapter acknowledgement.
 
 ### 6.2 Three-Question Authorization Gate & Atomic Dispatch Linearization
 Before any MCP tool executes, `MCPRegistry` evaluates **three separate questions in code**—and **re-evaluates them atomically at the dispatch linearization point** (`BEGIN IMMEDIATE` SQLite transaction before MCP invocation):
@@ -1044,12 +1046,14 @@ erDiagram
 3. **Explicit Forgetting & Post-Deletion Safety Stubs (Locked Policy Decision 2):**
    - Authenticate explicit forget roots against authorship/ownership (`author_person_id` / `owner_person_id`, or owner privilege), never transitive ancestry.
    - Compute a **fixed-point closure** over `DERIVATION_EDGES` and FK ownership relations (including `short_term_events WHERE goal_id IN (...)`), removing/redacting genuinely content-dependent descendants across containers regardless of container owner.
-   - Install **Purge Fences** before async writers can repopulate deleted IDs; evict RAM (`WorldState`, `AttentionAgenda`, `GoalManager`, `ActionLedger`), invalidate active `audience_revision`/context snapshots, delete purged IDs from `DERIVATION_EDGES` after traversal, chunk SQL `IN (...)` batches (`<= 500`), commit under `PRAGMA secure_delete = ON;` + FTS5 `secure-delete`, and verify **`PRAGMA wal_checkpoint(TRUNCATE);`** (`busy == 0`; retry or report incomplete if readers block truncation).
+   - Install **Purge Fences** before async writers can repopulate deleted IDs (writers check the fence inside the store's write lock, atomically with the write). Each purge or sweep owns only the provisional fence entries it claims. Rollback removes an entry only when no other in-flight flow still claims it, so a prior fence or a concurrent purge's authority is never lifted. Commit makes the flow's entries permanent; evict RAM (`WorldState`, `AttentionAgenda`, `GoalManager`, `ActionLedger`), invalidate active `audience_revision`/context snapshots, delete purged IDs from `DERIVATION_EDGES` after traversal, chunk SQL `IN (...)` batches (`<= 500`), commit under `PRAGMA secure_delete = ON;` + FTS5 `secure-delete`, and verify **`PRAGMA wal_checkpoint(TRUNCATE);`** (`busy == 0`; retry or report incomplete if readers block truncation).
    - **Post-Deletion Action Safety Stubs:** Pending/unclaimed actions (`PROPOSED`, `AUTHORIZED`) are cancelled and purged. Already-executed external actions (`SUCCEEDED`, `FAILED`, `OUTCOME_UNKNOWN`)—when permitted by policy and `CapturePolicy != NO_STORE`—are redacted into minimal privacy-checked safety stubs (`action_id`, allowlisted static `toolset`/`tool_name`, `state`, timestamps, `redacted_reason = "erased_source"`, optional verified non-sensitive allowlisted `target_resource` only when required for reconciliation; zero arguments, receipt secrets, prompt/goal text, or content-bearing identifiers). Purge during `EXECUTING` halts further work and transitions to `OUTCOME_UNKNOWN`; late receipts may update minimal status only and never resurrect erased data. `NO_STORE` never leaves a stub.
 4. **Retention Expiration vs. Explicit Forgetting (Locked Policy Decision 1):**
    - Raw STM retention: `OWNER` indefinite, `HOUSEHOLD` 90d, `GUEST` 7d, `UNTRUSTED` 1d. AI efference copies and derived representations inherit `min(E(x))` across contributing sources and originating actor policy—never gaining an indefinite TTL merely because the AI spoke or an owner followed up.
    - **Approved LTM Retention Transition:** `OWNER` approved LTM is indefinite; `HOUSEHOLD` approved LTM is **bounded & configurable** (default `365` days, explicit opt-in config for indefinite); `GUEST` (`<= 7d`) and `UNTRUSTED` (`<= 1d`) are never promoted to indefinite. Retention clocks compute from the **original source event time** (or a separately recorded explicit policy-permitted renewal)—never reset by consolidation, recall, summarization, or a later speaker; mixed sources use the earliest applicable authorized deadline.
    - **Content-Free Source Anchors (`SOURCE_ANCHORS`):** When raw STM expires while authorized LTM survives, retain a scoped content-free anchor (`source_id`, `author_person_id`, `visibility_scope`, `retention_class`, `created_at`, `content_expires_at` — zero raw text or reversible encoding) so explicit forgetting still authorizes and cascades to surviving LTM. Garbage-collect orphaned anchors and obsolete edges once no retained descendants remain.
+   - **Untrusted-derived commitments:** An owner's tier alone never exempts content that depends on an expiring untrusted, tainted or guest source. A goal descending from such a root is wiped, or, while an independent clean commitment (an executed unredacted action, a reminder or a watch item outside that lineage) still refers to it, redacted in place: summary, preapproved actions and grants cleared, the untrusted lineage severed, and the version bumped. Either way it loses its pending confirmations, unexecuted actions and non-LTM efference rows. Reminders and watch items derived from such a root are wiped whoever owns them. An `awaiting_confirmation` goal whose confirmations the sweep deleted is cancelled. No anchor is minted for the untrusted lineage.
+   - **Committed sweep contract:** A retention sweep runs in one `BEGIN IMMEDIATE` transaction on the store's write connection, with no model or network call inside it. It plans first: the expired roots, their dependency closure, and a typed plan of IDs and dispositions (never copies of row content), bound to that transaction. Planning only reads. The sweep then fences the plan's wiped IDs (other than surviving anchors) and applies every write in a fixed order before committing. A failure before commit rolls back storage and the sweep's own fence claims, with no counters reported and no RAM eviction. After commit, RAM eviction, the reload of redacted or reconciled goals, and the WAL checkpoint each run even if an earlier one failed; the first failure is reported to the caller. A busy checkpoint is reported as incomplete rather than claimed as forensic deletion. A repeated sweep with the same clock changes nothing.
 5. **Opt-In Export:** `trainable` defaults to `0`; JSONL dataset export queries strictly `WHERE trainable = 1 AND tombstoned_at IS NULL` and enforces `InformationLabel` guards.
 
 ---
@@ -1136,9 +1140,11 @@ stateDiagram-v2
   - `ExecutiveLLMOutput` validator forbids `streamable_reply` when `stance == "execute_tools"`.
   - Both tool-free and tool-using turns pass receipt-grounded validation catching active, passive, and sentence-start ungrounded action claims (e.g., *"The front door is now unlocked."*, *"Unlocked the front door!"*), buffering/replacing unverified claims with deterministic receipt-grounded responses.
   - When a claimed `ActionRecord` hits a timeout (`OUTCOME_UNKNOWN`), the runtime executes its `reconciliation_hint` (when permitted by current policy/retention) before reporting back; non-reconcilable timeouts are reported truthfully as uncertain without blind retries.
+  - Abort and purge-fence checks run again after the receipt trace is recorded and before the receipt reply. The goal's outcome transition is a compare-and-set from an active status, so a cancel or purge in that window is never undone.
 - **Isolated Async Workers (`id_slot=2` via `InferenceQueue`):**
   - `research`: Readability-stripped fetch (`<=2k` tokens/page, `<=12k` token **ingestion budget** trimmed to the active profile's admitted slot budget, e.g., `<=10k` prompt tokens in Profile A), output forced to `provenance = "external_untrusted"` and `context_tainted = True`.
-  - `coding`: Isolated `dev_tools` MCPs, returns `verbatim_block` preserved untouched.
+  - `coding`: Isolated `dev_tools` MCPs, returns `verbatim_block` preserved untouched. Non-literal code search runs on a linear-time regex engine (RE2, decision D-E). Constructs it cannot run are rejected, with no fallback to a backtracking engine.
+  - **Dropped worker jobs (decision D-I):** when a job is dropped after hand-off without the goal being cancelled (an audience change, a re-entry abort, or a restart), its `awaiting_worker` goal returns to `active` with a version bump. A late completion therefore cannot match, and grants bound to the old version are unusable. A cancelled or purged goal stays terminal. No notification is sent in Phase 2.
   - `InternalEvent(cause="worker_completed", goal_id, goal_version)` payload carries `job_id`, `worker`, `status`, `provenance`, `context_tainted`, `summary`, `structured_data`, `verbatim_block`, `latency_ms`, `error`, serialized `InformationLabel` (`label`), `audience_revision`, `owner_person_id`, and `trace_id`.
 - **Deterministic `OutputCoordinator` & Reminder Delivery Lifecycle (Zero LLM Calls):**
   - Binds active streams to `ContextBundle.audience_revision` and rechecks audience/policy/fences at output admission and chunk boundaries; aborts immediately on invalidation.
@@ -1198,7 +1204,20 @@ cat-ai/
 │   │   ├── llama_client.py       # llama-server client (id_slot, SSE, raw logprobs, pre-header/inter-pass abort)
 │   │   ├── inference_queue.py    # Slot-pinned admission scheduler (0/1/2), endpoint KV budget & server-confirmed release
 │   │   ├── json_streamer.py      # Incremental SSE extractor for tool-free streamable_reply
-│   │   ├── engine.py             # Non-blocking control lane, isolated watch lane, restricted commitment path
+│   │   ├── engine.py             # CognitiveEngine facade: composition, start/stop, event routing, RAM eviction
+│   │   ├── wiring.py             # EngineComponents: every service constructed once
+│   │   ├── turn_control.py       # Stream/arbiter locks, turn & goal abort registries, task tracking, shutdown
+│   │   ├── turn_types.py         # Frozen turn context & phase results, slotted TurnState
+│   │   ├── control_lane.py       # Non-blocking Stage 0 control lane (stop, cancel, confirmation replies)
+│   │   ├── perception_turn.py    # Admission, capture & perception phase
+│   │   ├── private_watch_lane.py # Isolated owner-authorized private watch lane & DM nudges
+│   │   ├── executive_turn.py     # First pass, restricted commitment path, bounded second pass
+│   │   ├── stance_handlers.py    # Stance dispatch: tool batch + receipt, worker hand-off, tool-free reply
+│   │   ├── deliberation.py       # The one Slot 1 Executive call (reservation, checks, streaming, abort)
+│   │   ├── goal_context.py       # Labelled goal & confirmation blocks from admitted fragments
+│   │   ├── goal_ops.py           # Goal-operation bridge over GoalManager CAS
+│   │   ├── worker_reentry.py     # Authoritative worker re-entry & stranded-goal release
+│   │   ├── forget_flow.py        # Ephemeral forget-command orchestration
 │   │   └── embeddings.py         # CPU ONNX / FastEmbed wrapper (Phase 2)
 │   ├── sensory/
 │   │   ├── base.py               # SensoryAdapter protocol
@@ -1211,16 +1230,20 @@ cat-ai/
 │   │   └── identity.py           # Person_lookup, static RBAC & identity_confidence computation
 │   ├── security/
 │   │   ├── policy.py             # Verified stream admission, 3-question policy, taint & canonical resources
-│   │   └── context_assembler.py  # InformationLabel algebra, ContextBundle assembly & sink/output guards
+│   │   ├── context_assembler.py  # InformationLabel algebra, ContextBundle assembly & sink/output guards
+│   │   ├── commitment_labels.py  # Restricted-commitment provenance & argument grounding
+│   │   └── efference_labels.py   # Reply labels & bounded efference inheritance (D-G)
 │   ├── memory/
 │   │   ├── repositories.py       # Storage protocols (SQLite now, Postgres-ready)
 │   │   ├── sqlite_store.py       # Single SQLite WAL (CAS goals, atomic action/grant claim, anchors, delivery state)
-│   │   ├── privacy.py            # Ephemeral forget, fixed-point purge, safety stubs, retention sweep & anchor GC
+│   │   ├── privacy.py            # Ephemeral forget, fixed-point purge, purge fence, safety stubs, sweep entry
+│   │   ├── retention_sweep.py    # Transaction-bound retention sweep planning & application, anchors
 │   │   ├── merger.py             # AudienceMode-filtered adaptive recall + bounded 1-step escalation (Phase 2)
 │   │   └── consolidator.py       # Slot 2 small-batch (5-10 events) SSE-abortable sleep daemon (Phase 2)
 │   ├── executive/
 │   │   ├── goals.py              # Versioned CAS GoalManager + bounded PreApprovedAction grants + handle mapping
 │   │   ├── actions.py            # Write-ahead ActionLedger + atomic claim & OutcomeUnknown reconciliation
+│   │   ├── tool_outcomes.py      # Pure tool-batch outcome classification
 │   │   └── planner.py            # ExecutiveFunction (Slot 1, fixed prefix, passive/sentence-start receipt guard)
 │   ├── mcp/
 │   │   ├── registry.py           # MCP client manager wired through policy.py, durable gate & atomic claim

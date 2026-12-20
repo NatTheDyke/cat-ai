@@ -1,9 +1,10 @@
 # `cat-ai` — Phase 2 Outstanding Issues & Audit Ledger
 
-> **Snapshot Date:** December 18, 2026  
-> **Git Baseline:** `HEAD = 7ec294b` (Phase 1 v2.3 Close-Out) + Phase 2 working tree (`T0`–`T8` + `R1`–`R13`)  
-> **Automated Health:** `462 passed in 13.17s` (`pytest -W error -q`, 0 warnings) · `ruff check src tests` clean  
-> **Current Audit Verdict:** **`HOLD`** at Pass 3 circuit breaker — **`0 Critical · 1 High · 1 Medium (invariant-touching) · 2 Low`**  
+> **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
+> **Git Baseline:** branch `refactor/phase2-runtime` at `f4e37b4` (refactor C0–C12 on top of the Pass 3 baseline `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
+> **Automated Health:** `773 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Audit Status:** **`HOLD`** at the Pass 3 circuit breaker (`0 Critical · 1 High · 1 Medium (invariant-touching) · 2 Low`), unchanged until a fresh-eyes Pass 4 runs. No audit pass has re-run since the fixes below.  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1). Open: `L2-P3` (live GPU probe, C14), `R-EXC1` (recorded, not fixed), `R-TOP1` (open residual).  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -20,11 +21,34 @@ Across three independent, read-only fresh-eyes adversarial audit passes (plus fo
 | **Pass 2** | `0` | `1` (`H1-P2`) | `2` (`M1-P2`, `M2-P2`) | `3` (`L1-P2`–`L3-P2`) | Remediated via atomic tickets `R9`–`R13` |
 | **Pass 3 (Current)** | **`0`** | **`1` (`H1-P3`)** | **`1` (`M1-P3`)** | **`2` (`L1-P3`, `L2-P3`)** | **Paused at 3-pass circuit breaker for targeted final close-out** |
 
-Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-touching `Medium`s, `<= 3` minor hygiene `Medium`s), **only two code issues (`H1-P3` and `M1-P3`) block Phase 2 sign-off**, alongside one 1-line race polish (`L1-P3`) and one idle-GPU live probe JSON refresh (`L2-P3`).
+Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-touching `Medium`s, `<= 3` minor hygiene `Medium`s), Pass 3 left **two code issues (`H1-P3` and `M1-P3`) blocking Phase 2 sign-off**, alongside one 1-line race polish (`L1-P3`) and one idle-GPU live probe JSON refresh (`L2-P3`). The Phase 2 runtime refactor ([phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)) fixed all three code issues and the further defects it reproduced. The audit verdict stays `HOLD` until Pass 4 verifies them.
+
+### 1.1 Status by Finding (Audit vs. Implementation)
+
+*Audit* is the last audit pass's verdict on a finding. *Implementation* is what the code does now, with the commit that changed it and the regression evidence. A finding leaves the audit ledger only when Pass 4 confirms it closed.
+
+| ID | Severity | Audit | Implementation | Commit(s) | Regression evidence |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `H1-P3` | High | Open (Pass 3) | Fixed | `75fda30` (owner guard), `d3847be` (labels, schema v4), `0d24f17` (sweep), `f8e23d1` (reminders/watches, schema v5); C12a `ab9b7c0` | `test_h1_p3_*` (D1–D4) in `tests/test_c0_known_defects.py`; `tests/test_c3_untrusted_goal_retention.py`; `tests/test_c3_goal_label_persistence.py`; `tests/test_c3_untrusted_commitment_retention.py` |
+| `M1-P3` | Medium (invariant) | Open (Pass 3) | Fixed (RE2, D-E) | `dec5d0e` | `test_m1_p3_*`; `tests/test_c4_regex_search_bounds.py` |
+| `L1-P3` | Low | Open (Pass 3) | Fixed | `f7e561e` | `test_l1_p3_*`; `test_c1_roster_change_during_receipt_trace_*` |
+| `L2-P3` | Low (operational) | Open (Pass 3) | **Open**: live probe on an idle RTX 4090 (C14) | — | — |
+| `R-ISO1` | Invariant-touching | Not yet audited | Fixed | `1b03b3a` | `test_r_iso1_*` (3) |
+| `R-IF1` | Extension of `H1-P3` | Not yet audited | Fixed | `4e15886`, `886196c` (summary provenance) | `test_r_if1_*`; `tests/test_c2_goal_context_labels.py`; `tests/test_c2_commitment_provenance.py` |
+| `R-IF2` | Invariant-touching | Not yet audited | Fixed (D-G) | `675647d` (decision), `3fd82a9` | `test_r_if2_*`; `tests/test_c2_efference_horizon.py` |
+| `R-OUT1` | Invariant-touching | Not yet audited | Fixed | `f7e561e` | `test_r_out1_*`; `tests/test_c1_delivery_authorization.py` |
+| `R-WK1` | Invariant-touching | Not yet audited | Fixed (D-I) | `af39f4e` (decision), `9978bc7` | `..._releases_goal` (4); `tests/test_c3_worker_goal_release.py` |
+| `R-RCP1` | Low | Not yet audited | Fixed | `e551e01` | `tests/test_c8_decisions.py` |
+| `R-EXC1` | Low | Not yet audited | **Recorded, not fixed** (§3.4) | `e551e01` (recorded) | baseline pin in `tests/test_c7_turn_phases.py` |
+| `R-FN1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_fence_ownership.py` |
+| `R-PC1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_sweep_post_commit.py` |
+| `R-TOP1` | Low (residual) | Not yet audited | **Open** (§3.7) | — | — |
 
 ---
 
-## 2. Open Blocking Issues (Must Fix Before Phase 2 Exit)
+## 2. Pass 3 Blocking Findings (Audit: Open until Pass 4 · Implementation: Fixed)
+
+File and line locations in §§2–3 are the audit evidence at the Pass 3 baseline (`7ec294b`). The refactor has since moved most of this code (see [SUBSYSTEM_ARCHITECTURE.md §1.2](SUBSYSTEM_ARCHITECTURE.md#12-startup-recovery--graceful-shutdown-mainpy-enginepy)).
 
 ### 2.1 `[HIGH]` `H1-P3` — Untrusted `goals.summary` Survival, Permanent `source_anchors`, & Post-Restart Taint Laundering
 
@@ -48,7 +72,7 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
   3. **Post-restart taint laundering into a clean `OWNER` prompt:**
      - In scenario (1) at `confidence = 0.78`, `ExecuteToolsOutput` leaves the goal in `status='awaiting_confirmation'`. Day +2 wipes its `pending_confirmation` and STM row, leaving the `goals` row in `awaiting_confirmation`.
      - After an engine restart (`GoalManager.load_from_store()`), the surviving goal reloads with `label = None` and is rendered inside `active_goals_block` on Alice's next clean (`confidence = 1.0`) turn with **`context_tainted = False`**, laundering expired untrusted text into an untainted Executive context.
-- **Status:** **Fixed in Phase 2 refactor** ([phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)): remediation 1 in C2, remediations 2 and 3 in C3. D1–D4 pass as regressions in `tests/test_c0_known_defects.py`; C3's sweep and restart evidence is in `tests/test_c3_untrusted_goal_retention.py` and `tests/test_c3_goal_label_persistence.py`. A follow-up extends the sweep to untrusted-derived reminders and watch items, and cleans up pre-fix databases once (schema v5; `tests/test_c3_untrusted_commitment_retention.py`). The audit table above records Pass 3 as run, before the fix.
+- **Status:** **Fixed in Phase 2 refactor** ([phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)): remediation 1 in C2 (`75fda30`), remediations 2 and 3 in C3 (`d3847be`, `0d24f17`; follow-up `f8e23d1`). D1–D4 pass as regressions in `tests/test_c0_known_defects.py`; C3's sweep and restart evidence is in `tests/test_c3_untrusted_goal_retention.py` and `tests/test_c3_goal_label_persistence.py`. A follow-up extends the sweep to untrusted-derived reminders and watch items, and cleans up pre-fix databases once (schema v5; `tests/test_c3_untrusted_commitment_retention.py`). The audit table above records Pass 3 as run, before the fix.
 - **Concrete Remediation Design:**
   1. **Unverified speaker ownership guard (`src/cat_ai/runtime/engine.py`):** When `ident.identity_confidence < 0.80`, pass `owner_person_id = None` (not `ident.person_id`) when creating goals in `_apply_goal_ops`, matching §6.3/§6.4's `>= 0.80` verified-identity floor. **Status: fixed in Phase 2 refactor C2.** Regressions: `test_h1_p3_d1_d2_*` and `test_h1_p3_d4_*` in `tests/test_c0_known_defects.py`; D3 (a verified owner's goal echoing an expiring untrusted belief) and remediations 2–3 remain for C3.
   2. **Untrusted goal retention sweep (`src/cat_ai/memory/privacy.py`):** Include `untrusted_cand_goals = set(untrusted_desc.get("goal", set()))` in `sweep_expired_retention`:
@@ -60,7 +84,7 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 
 ### 2.2 `[MEDIUM — Invariant-Touching]` `M1-P3` — Multi-Atom Fixed-Repeat ReDoS Bypass in `DevReadonlyToolset.search_code`
 
-- **Status:** **Fixed in Phase 2 refactor C4** ([phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)) with Option A: `search_code(literal=False)` compiles with `google-re2`, the AST validator is removed, and there is no CPython fallback. Regressions: `tests/test_c0_known_defects.py::test_m1_p3_*` and `tests/test_c4_regex_search_bounds.py`; platform and latency are recorded in the plan's C4 close-out.
+- **Status:** **Fixed in Phase 2 refactor C4** (`dec5d0e`; [phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)) with Option A: `search_code(literal=False)` compiles with `google-re2`, the AST validator is removed, and there is no CPython fallback. Regressions: `tests/test_c0_known_defects.py::test_m1_p3_*` and `tests/test_c4_regex_search_bounds.py`; platform and latency are recorded in the plan's C4 close-out.
 - **Severity:** **Medium (Invariant-Touching — Worker Sandbox & Slot 2 Preemption Responsiveness)**
 - **Violated Invariants:**
   - Bounded non-blocking parsing & tool execution (`ARCHITECTURE.md` §8.1, §9, `P9`, `P2-6`, `P2-7`): `CodingWorker` runs on preemptible Slot 2; tool calls inside `asyncio.to_thread` must remain bounded by `MAX_SEARCH_DURATION_SEC = 2.0s` so worker cancellation and Slot 2 preemption cannot pin OS worker threads in uninterruptible C-level backtracking loops.
@@ -79,11 +103,11 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 
 ---
 
-## 3. Open Low-Severity / Hygiene Items
+## 3. Low-Severity, Hygiene & Refactor-Found Items
 
 ### 3.1 `[LOW]` `L1-P3` — Narrow Post-Receipt Cancellation Window on Main-Turn `ExecuteToolsOutput`
 
-- **Status:** **Fixed in Phase 2 refactor C1** ([phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)). An abort/fence re-check follows the receipt trace write and the outcome-based goal transition (a CAS from an active status, so a cancelled or purged goal is never resurrected), before the reply, and the reply's `emit()` carries the turn abort handle, re-checked before every sink. Regression: `tests/test_c0_known_defects.py::test_l1_p3_cancel_during_receipt_trace_emits_no_late_reply`.
+- **Status:** **Fixed in Phase 2 refactor C1** (`f7e561e`; [phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)). An abort/fence re-check follows the receipt trace write and the outcome-based goal transition (a CAS from an active status, so a cancelled or purged goal is never resurrected), before the reply, and the reply's `emit()` carries the turn abort handle, re-checked before every sink. Regression: `tests/test_c0_known_defects.py::test_l1_p3_cancel_during_receipt_trace_emits_no_late_reply`.
 
 - **Location:** `src/cat_ai/runtime/engine.py:3174-3252`
 - **Detail:** If a `CancelGoalSignal` arrives during the narrow `await self.store.record_trace(stage="executive_receipt_reply", ...)` window *after* tool execution and receipt deliberation have already finished, `_update_goal_status` at line `3210` preserves `goals.status = 'cancelled'` in SQLite without resurrection, **but** line `3238` invokes `self.output.emit(...)` without re-checking `turn_abort.is_set()`, emitting one late receipt summary string. (Both `RespondOutput` at line `3383` and worker re-entry at line `5468` already re-check `turn_abort.is_set()`.)
@@ -91,26 +115,28 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 
 ### 3.2 `[LOW]` `L2-P3` — Refresh Live RTX 4090 `P2-10` Probe Artifact When Desktop GPU Is Idle
 
+- **Status:** **Open** (operational). Scheduled as the C14 live gate.
 - **Location:** `src/cat_ai/probes/runner.py:755-1162` (`probe_slot2_contention`) vs. recorded Wave 4A JSON artifact.
 - **Detail:** In Wave 4A, the live RTX 4090 `vram` + `slot2_contention` probe and held-out `test` eval passed cleanly (`21.51 GiB / 23.99 GiB` peak VRAM `< 23.0 GiB` with CPU `BAAI/bge-small-en-v1.5` ONNX loaded at `0.00 GiB` VRAM; `12,795` concurrent prompt tokens inside `24,576`; `15.38 ms` server-confirmed Slot 2 preemption; `35.90 / 36.83 ms` Slot 0 p50/p95). Ticket `R6` subsequently enhanced `probe_slot2_contention` to reserve explicit Profile A `thinking_tokens` (`768` / `512` / `384`), pass `enable_thinking=True` on Slots 1 & 2, and estimate Slot 0 prompt tokens dynamically (`~1,150+` vs. `512`). Because desktop apps were using `~8.7 GiB` VRAM after `R6`, live `llama-server` re-capture was deferred to avoid disturbing the desktop.
 - **Fix (Operational):** Once desktop GPU usage is below `~3.0 GiB` (`> 21.0 GiB` free in `nvidia-smi`), run `cat-ai-probes --probe vram slot2_contention` against a `trap`-guarded local `llama-server` to refresh the recorded artifact prior to tagging Phase 2 complete.
 
 ### 3.3 `[LOW]` `R-RCP1` — Stopped Receipt Reply Left a Goal `active` After Its Tools Ran
 
-- **Status:** **Fixed in Phase 2 refactor C8** (decision 5a; [phase2_refactor_c0_branch_inventory.md](phase2_refactor_c0_branch_inventory.md) §8.5). Found by the C7 stop-signal pins.
+- **Status:** **Fixed in Phase 2 refactor C8** (`e551e01`, decision 5a; [phase2_refactor_c0_branch_inventory.md](phase2_refactor_c0_branch_inventory.md) §8.5). Found by the C7 stop-signal pins.
 - **Detail:** When a foreground tool batch had run and a stop signal ended the turn before the receipt reply (during the receipt call, or between the last call and the receipt), the turn returned before the outcome-based goal transition. A goal whose tool succeeded stayed `active` with no reply and kept appearing in `active_goals_block`.
-- **Fix:** `_fg_settle_goal_after_tools` now also runs on those abort exits, unless a purge fence ended the turn. Each transition is a CAS from an active status, so an explicit cancel is kept. Regressions: `tests/test_c8_decisions.py` (success completes, all-failed cancels, stop after the batch, cancel kept, purge does not settle) and the updated C7 pin.
+- **Fix:** the post-tool goal settlement (`StanceHandlers.settle_goal_after_tools` since C10) now also runs on those abort exits, unless a purge fence ended the turn. Each transition is a CAS from an active status, so an explicit cancel is kept. Regressions: `tests/test_c8_decisions.py` (success completes, all-failed cancels, stop after the batch, cancel kept, purge does not settle) and the updated C7 pin.
 
 ### 3.4 `[LOW]` `R-EXC1` — Exception in Foreground Dispatch Leaves the Goal `active`
 
+- **Status:** **Recorded, not fixed** (`e551e01`).
 - **Location:** `StanceHandlers.dispatch` and its three handlers in `runtime/stance_handlers.py` (since C10; `CognitiveEngine._fg_dispatch` in C7–C9), called from `CognitiveEngine._handle_perception_and_executive`.
 - **Detail:** An unexpected exception raised after goal binding (for example while building or emitting the reply) propagates out of `handle_percept`. Turn and goal abort registrations are released in its `finally`, but the goal created or continued this turn stays `active` with no reply, and keeps appearing in `active_goals_block`. Worker re-entry is not affected: its outer `finally` releases the goal (R-WK1). Pinned as baseline by `tests/test_c7_turn_phases.py::test_exception_in_each_foreground_phase_propagates_and_releases_the_turn[dispatch]`.
 - **Disposition:** Recorded in C8 (decision 5) and not fixed in the refactor; it is a crash path with no known producer. A fix would settle or release the goal from a turn-level `finally`: cancel a goal created this turn that has no outcomes, and leave a continued goal as it was.
 
 ### 3.5 `[LOW]` `R-FN1` — A Rolled-Back Purge or Sweep Could Unfence an ID Another Flow Relied On
 
-- **Status:** **Fixed in Phase 2 refactor C12** (semantic commit before the mechanical sweep split). Found while mapping the C12 transaction contract.
-- **Location:** `memory/privacy.py`: `PrivacyManager.purge_events` and `sweep_expired_retention`.
+- **Status:** **Fixed in Phase 2 refactor C12** (`b4d429d`, the semantic commit before the mechanical sweep split `f4e37b4`). Found while mapping the C12 transaction contract.
+- **Location:** `memory/privacy.py`: `PrivacyManager.purge_events` and `sweep_expired_retention` (whose planning and application moved to `memory/retention_sweep.py` in `f4e37b4`; the fence claims stayed in `privacy.py`).
 - **Detail:** `purge_events` fences its roots before it waits for the write lock, so concurrent turns see the fence at once (HIGH-1). On rollback, each flow removed every ID it had newly added to the fence (H3). An ID that another in-flight flow had already fenced was not "newly added", so it was not owned:
   1. A sweep fenced X, then rolled back while a purge of X waited for the lock. The sweep unfenced X, and a writer queued ahead of the purge passed the fence check inside the write lock.
   2. A purge fenced X and waited for the lock while a sweep committed X's wipe. The sweep relied on the purge's entry. When the purge then rolled back, it unfenced X for good.
@@ -118,11 +144,18 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 
 ### 3.6 `[LOW]` `R-PC1` — A Failed Post-Commit Step Skipped the Retention Sweep's Remaining Cleanup
 
-- **Status:** **Fixed in Phase 2 refactor C12** (semantic commit; architect decision: finish, then re-raise).
+- **Status:** **Fixed in Phase 2 refactor C12** (`b4d429d`; architect decision: finish, then re-raise).
 - **Location:** `memory/privacy.py`: the end of `PrivacyManager.sweep_expired_retention`.
 - **Detail:** After the sweep's transaction commits, three steps run in turn: RAM eviction, the goal resync (redacted or reconciled goals are reloaded) and the WAL checkpoint. An exception in one skipped the rest. A failing evictor therefore left redacted goals' old summaries in RAM and skipped the checkpoint. The wipe and its fences were committed either way, and no producer of such a failure is known.
 - **Fix:** each post-commit step runs even if an earlier one failed. The first failure is re-raised at the end, so the caller still sees it, and later failures are logged. Cancellation still propagates at once. Regressions: `tests/test_c12_sweep_post_commit.py`.
 - **Not changed:** `purge_events` has the same evict-then-checkpoint shape; it is a candidate for the same treatment.
+
+### 3.7 `[LOW]` `R-TOP1` — Receipt Prompts Label Tool Results by the Call, Not Their Stored Source
+
+- **Status:** **Open** (residual recorded during C2 under R-IF1; not yet scheduled).
+- **Location:** the receipt pass in `StanceHandlers` (`runtime/stance_handlers.py`) and the worker receipt in `WorkerReentry`, with the receipt helper shared since C8.
+- **Detail:** receipt prompts render each tool's full result payload under the call's commitment label. Web content cannot reach this path: `web_research` is limited to the research worker. But personal read tools return stored reminder text without the labels those reminders were created under. So a reminder created under a guest's restriction could be read back into an owner's receipt prompt under the owner's cleaner commitment label.
+- **Proposed fix:** label tool output by its stored source (tool-output provenance). A read tool returns each item's stored label, and the receipt combines it into the prompt and reply labels like any other admitted fragment.
 
 ---
 
@@ -149,3 +182,36 @@ For architectural traceability, the table below records every spec-drift and adv
 | **`M3` + `H1-P2`** | Pass 1 & Pass 2 | `runtime/engine.py` | **Cancel races & cancelled-goal resurrection on `continue`:** `_active_goal_aborts` cancels in-flight turns; `AckAndWorkOutput` re-verifies active DB goal post-ack before `submit_job`; `_apply_goal_ops` fails closed (`(None, False)`) when `goal_op=="continue"` targets a cancelled/purged/completed handle. |
 | **`M2-P2`** | Pass 2 | `mcp/registry.py`, `privacy.py`, `engine.py` | **Untrusted `action_records` & `pending_confirmations` survival:** Non-grant worker proposals link `extra_source_ids=(worker_trace_anchor.source_id,)`; `sweep_expired_retention` wipes unexecuted untrusted proposals/confirmations and redacts executed non-grant untrusted args even on protected `OWNER` goals. |
 | **`L1` / `L2a` / `L3-P2`** | Pass 1 & Pass 2 | `probes/runner.py`, `sqlite_store.py`, `engine.py` | **Probe fidelity, LTM trace tombstones & `active_goals_block` exposure:** `probe_slot2_contention` reserves real `thinking_tokens` & dynamic Slot 0 tokens; `record_trace` checks tombstones across STM/beliefs/episodes/goals; `handle_map` goal IDs log to `trace_context_events` across all 6 Executive trace sites. |
+
+---
+
+## 5. Findings Reproduced During the Phase 2 Refactor
+
+Each was reproduced deterministically before its fix. The plan's findings table ([phase2_runtime_refactor_plan.md §4](phase2_runtime_refactor_plan.md#4-findings-to-remediate-and-characterize)) holds the full evidence and measurements.
+
+| ID | Scenario reproduced | Disposition |
+| :--- | :--- | :--- |
+| `R-ISO1` | A restricted commitment pass's `observe_only` (or escalation) output was not re-dispatched by stance, so it still reached the goal-operation bridge and left an orphaned `active` goal whose summary appeared in later prompts. | Fixed `1b03b3a`: each of the three isolation sites dispatches by stance. |
+| `R-IF1` | A tainted, expiring goal's summary appeared in a clean executive prompt while the trace reported `context_tainted=False`: goal text was appended after the bundle's label was computed. | Fixed `4e15886`: goals and pending confirmations are labelled fragments at every prompt site; expired goals are not rendered. `886196c` closes three goal-summary provenance bypasses. |
+| `R-IF2` | A reply that paraphrased a tainted earlier reply with no shared tokens dropped its taint, expiry and lineage. | Fixed `3fd82a9` under D-G (8-turn horizon with lexical carry-over). |
+| `R-OUT1` | With two sinks, the first changed the audience roster mid-emission and the second still received the old private content. | Fixed `f7e561e`: `DeliveryAuthorization` re-validated before every sink. |
+| `R-WK1` | A roster change before submit, during a worker job or during re-entry left the goal in `awaiting_worker` with no job, permanently. | Fixed `9978bc7` under D-I: released to `active` with a version bump on every such exit and on restart. |
+| `R-RCP1` | A stop after the tool batch but before the receipt reply left a succeeded goal `active` with no reply. | Fixed `e551e01`. |
+| `R-EXC1` | An exception in foreground dispatch after goal binding leaves the goal `active`. | Recorded `e551e01`; not fixed (no known producer). |
+| `R-FN1` | A rolled-back sweep or purge unfenced an ID another in-flight flow relied on (two interleavings). | Fixed `b4d429d`. |
+| `R-PC1` | A failed post-commit step skipped the sweep's remaining RAM sync and checkpoint. | Fixed `b4d429d`. |
+| `R-TOP1` | Receipt prompts label stored reminder text by the call, not its source. | Open (§3.7). |
+
+## 6. Approved Deviations, Decisions & API/Schema Changes
+
+| Item | What was approved | Where |
+| :--- | :--- | :--- |
+| D-E | Runtime dependency `google-re2` for code search; unsupported regex constructs are rejected with no fallback. | `dec5d0e`; plan C4 |
+| D-G | Approved exception to "no data-retention-policy changes": replies within 8 turns of an untrusted or guest input inherit its taint and earliest expiry. | `675647d`, `3fd82a9`; `ARCHITECTURE.md` §6.1 item 5 |
+| D-I | A stranded `awaiting_worker` goal returns to `active` (not cancelled), with no notification in Phase 2; a private owner notice is a TODO. | `af39f4e`, `9978bc7`; [REMAINING_WORK.md §4](REMAINING_WORK.md#4-deferred-todos) |
+| D-B / schema v4 | `goals.label_json` persists each goal's complete label; legacy unlabelled goals stay unclassified (summary withheld, treated as tainted). | `d3847be`; `ARCHITECTURE.md` §7.2 |
+| Schema v5 | One-time data-only cleanup of pre-fix untrusted anchors. | `f8e23d1`; `ARCHITECTURE.md` §7.2 |
+| C2 trade-off | When another speaker spoke within the last 8 turns, a model-written goal summary that paraphrases the request falls back to the request's own wording. | `886196c`; plan C2 close-out |
+| R-PC1 | After a sweep commits, finish every post-commit step, then re-raise the first failure. | `b4d429d` |
+| API | `SqliteCognitiveStore.is_open` (read-only property). | `766fc75` |
+

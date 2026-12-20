@@ -1,7 +1,7 @@
 # `cat-ai` — As-Built Subsystem Architecture, Layouts & Behavioral Reference
 
 > **Specification Baseline:** Normative v2.3 ([ARCHITECTURE.md](ARCHITECTURE.md))  
-> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 5` since the Phase 2 refactor C3 follow-up, 38 Python source modules across 13 packages, 19 test suites / `462` tests)  
+> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 5` since the Phase 2 refactor C3 follow-up, 58 Python source modules (excluding `__init__.py`) across 16 packages, 54 test files / `773` tests)  
 > **Hardware Target:** Profile A Default — Single NVIDIA RTX 4090 (`24.00 GiB`) running `Qwen3-30B-A3B-Q4_K_M` on `/usr/bin/llama-server` across 3 pinned unified-KV slots (`id_slot = 0, 1, 2`) + CPU-only `BAAI/bge-small-en-v1.5` ONNX embeddings (`0.00 GiB` VRAM)  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
@@ -40,14 +40,32 @@ flowchart TB
         BUS["bus/event_bus.py (Percepts + InternalEvents + Control Signals)"]
     end
 
-    subgraph Core["Central Cognitive Arbiter"]
-        ENG["runtime/engine.py (CognitiveEngine)"]
+    subgraph Core["Facade, Composition & Turn Control"]
+        ENG["runtime/engine.py (CognitiveEngine Facade + Start/Stop + Event Routing + RAM Eviction)"]
+        WIRE["runtime/wiring.py (EngineComponents: Every Service Built Once)"]
+        TC["runtime/turn_control.py (TurnControl: Locks + Abort Registries + Tasks + Shutdown)"]
+    end
+
+    subgraph Lanes["Turn Lanes & Phases (runtime/, Never Import the Engine)"]
+        CTRL["control_lane.py (Stage 0 Shortcuts + Control Signals)"]
+        PERC["perception_turn.py (Admission + Capture + Perception Phase)"]
+        PWL["private_watch_lane.py (Owner-Authorized DM Nudges)"]
+        EXT["executive_turn.py (First Pass + Commitment + Bounded Second Pass)"]
+        STH["stance_handlers.py (Dispatch: Tools + Receipt / Worker Hand-Off / Reply)"]
+        WRE["worker_reentry.py (1-Shot Claim + 4 Re-Entry Phases + R-WK1 Release)"]
+        FGT["forget_flow.py (Ephemeral Forget Orchestration)"]
+    end
+
+    subgraph Services["Shared Executive Services (runtime/)"]
+        DELIB["deliberation.py & goal_context.py (The Slot 1 Call + Labelled Goal Blocks)"]
+        GOPS["goal_ops.py (Goal-Op Bridge over GoalManager CAS)"]
     end
 
     subgraph SecState["Security, Identity & Present State"]
         ID["perception/identity.py (IdentityResolver + Static RBAC)"]
         POL["security/policy.py (Admission + 3-Question Policy + Taint)"]
         CTX["security/context_assembler.py (InformationLabel Lattice + ContextBundle)"]
+        LABS["security/commitment_labels.py & efference_labels.py (Commitment Provenance + D-G Reply Labels)"]
         WS["state/world_state.py (SituationalState + audience_revision + RAM Window)"]
         AG["state/attention_agenda.py (Priority-Preserving <=12 WatchItems)"]
     end
@@ -73,7 +91,7 @@ flowchart TB
         WTOOL["mcp/builtin_servers/readability_fetch.py & dev_readonly.py"]
     end
 
-    subgraph MemSub["4-Tier 3-Time Memory & Privacy (SQLite v3 + FTS5 + sqlite-vec)"]
+    subgraph MemSub["4-Tier 3-Time Memory & Privacy (SQLite v5 + FTS5 + sqlite-vec)"]
         STORE["memory/sqlite_store.py (Single WAL Store + CAS + vec0 + FTS5)"]
         MERG["memory/merger.py (Adaptive RRF Recall + 1-Step Bounded Escalation)"]
         CONS["memory/consolidator.py (Slot 2 Priority 40 Trust-Partitioned Sleep)"]
@@ -93,65 +111,69 @@ flowchart TB
     MAIN --> ENG
     SIM --> BUS
     BUS --> ENG
-    ENG --> ID --> POL --> CTX
-    ENG --> WS
-    ENG --> AG
-    ENG --> PRE --> MIC --> FULL
-    ENG --> MERG --> STORE
+    ENG --> WIRE
+    ENG --> TC
+    ENG --> Lanes
+    Lanes --> Services
+    Lanes -->|"state + audience_revision"| WS
+    Lanes -->|"emit + DeliveryAuthorization"| OUT
+    PERC --> ID --> POL --> CTX
+    PERC --> PRE --> MIC --> FULL
+    EXT & STH --> LABS --> CTX
+    EXT --> MERG --> STORE
     MERG --> EMB
-    ENG --> PLAN
-    ENG --> GOALS --> STORE
-    ENG --> REG --> ACT --> STORE
+    DELIB --> PLAN
+    DELIB --> OUT
+    GOPS --> GOALS --> STORE
+    STH & WRE & CTRL --> REG --> ACT --> STORE
     REG --> FAST
-    ENG --> WRUN --> WRES & WCOD --> WTOOL
+    STH & WRE & CTRL & GOPS --> WRUN --> WRES & WCOD --> WTOOL
     WRUN -->|"InternalEvent(worker_completed)"| BUS
     ENG --> CONS --> STORE
     CONS --> EMB
-    ENG --> PRIV --> STORE
+    FGT & GOPS --> PRIV --> STORE
     PRIV --> SWEEP --> STORE
-    ENG --> OUT --> STORE
+    OUT --> STORE
     ENG --> TR --> STORE
     MIC & FULL & PLAN & WRUN & CONS --> QUEUE --> LLAMA
 ```
 
+Edges from a group apply to the lanes in it. Not drawn: every lane and both shared services also read `PrivacyManager`'s purge fence before writes and releases.
+
 ### 1.2 Startup Recovery & Graceful Shutdown (`main.py`, `engine.py`)
 
-Since refactor C6:
-- `runtime/wiring.py` constructs every service once, in a fixed order, as `EngineComponents`. It starts nothing and holds no engine reference.
-- `runtime/turn_control.py` owns the stream and arbiter locks, the turn and goal abort registries, task tracking, the closing flag and idle/shutdown coordination: one `TurnControl` per engine.
+**Composition and ownership (as built after the Phase 2 refactor).** The engine is a facade. It holds the public components (`engine.store`, `engine.goals`, `engine.output` and the rest), start/stop, event routing (`handle_percept`, `_on_internal_event`) and RAM eviction. It also keeps the compatibility delegates the facade contract pins (`tests/test_c0_facade_contract.py`).
+- `runtime/wiring.py` builds every service once, in a fixed order, as `EngineComponents`. It starts nothing and holds no engine reference.
+- `runtime/turn_control.py` holds one `TurnControl` per engine. It owns the stream and arbiter locks, the turn and goal abort registries, task tracking, the closing flag and idle/shutdown coordination.
+- The engine builds each lane below. A lane receives the components it uses, plus the operations it calls back as bound methods of their owners. No lane imports the engine or reads another module's private state.
 
-Since refactor C7, the foreground turn runs as five phase methods on the engine: perception, first executive pass, commitment resolution, optional second pass and dispatch (`_fg_*`). Worker re-entry runs as four: validation, re-entry context, deliberation and dispatch (`_wk_*`). The turn-state types in `runtime/turn_types.py` carry values across phase boundaries. Phase results are frozen; the slotted `TurnState` holds only what later phases replace.
+**Turn lanes.** `handle_percept` is a front door over three lanes:
+- `ControlLane` (`runtime/control_lane.py`): Stage 0 evaluation, fast-path classification, the verified shortcuts (stop, cancel, confirmation reply) and the control-signal callback. It never runs an LLM.
+- `PerceptionTurn` (`runtime/perception_turn.py`): admission, capture and the perception phase. It routes forget commands to `ForgetFlow` and private watch matches to `PrivateWatchLane` (`runtime/private_watch_lane.py`), which sends owner-authorized DM nudges.
+- The foreground executive turn, below.
 
-Since C8, the three post-deliberation copies share `_fg_resolve_stance`, and the thinking and recall escalations share `_fg_second_pass_deliberation` after each prepares its context. The foreground and worker re-entry share these narrow helpers:
+**Foreground phase boundaries.** `_handle_perception_and_executive` only sequences five phases. Each returns either a frozen phase result or the turn's final outcome:
+1. `PerceptionTurn.run` produces a `PerceptionResult`.
+2. `ExecutiveTurn.first_pass` (`runtime/executive_turn.py`) produces an `ExecutiveContext`.
+3. `ExecutiveTurn.resolve_commitment`: restricted-commitment isolation, dispatched by stance (R-ISO1), and the commitment label.
+4. `ExecutiveTurn.second_pass`: the bounded thinking or recall escalation.
+5. `StanceHandlers.dispatch` (`runtime/stance_handlers.py`) sends each stance to one handler: the direct tool batch with its receipt re-entry, the worker hand-off, or the tool-free reply.
 
-- `executive/tool_outcomes.classify_tool_batch`, the pure outcome classification. Each path keeps its own goal policy.
-- `security/policy.add_label_taint`.
-- The grounded reply-text helpers.
+The value types are in `runtime/turn_types.py`. Phase results are frozen; the slotted `TurnState` holds only what later phases replace.
 
-Identity, admission and job lifecycle stay separate.
-
-Since C9, `handle_percept` is a front door over three lanes:
-
-- `PerceptionTurn` (`runtime/perception_turn.py`): admission, capture, and the perception phase.
-- `ControlLane` (`runtime/control_lane.py`): Stage 0 evaluation, fast-path classification, the shortcuts, and the control-signal callback.
-- `PrivateWatchLane` (`runtime/private_watch_lane.py`): owner-authorized DM nudges.
-
-Each lane is constructed by the engine. It receives its components and the engine operations it uses explicitly, and it never imports the engine.
-
-Since C10, the engine's `_handle_perception_and_executive` only sequences the foreground phases, which live in their own modules:
-
-- `ExecutiveTurn` (`runtime/executive_turn.py`) runs the first pass, commitment resolution and the bounded second pass. It also holds the shared stance resolution (`resolve_stance`), restricted-commitment isolation and the commitment label (A2 / P2 / P3).
-- `StanceHandlers` (`runtime/stance_handlers.py`) runs dispatch. `dispatch` sends each stance to one narrow handler: the direct tool batch with its receipt re-entry, the worker hand-off, or the tool-free reply. The module also holds the reply-text helpers (`grounded_reply_text`, `receipt_reply_text`) that worker re-entry and the private watch lane use.
+**Shared executive services.**
 - `ExecutiveDeliberation` (`runtime/deliberation.py`) is the one Slot 1 Executive call. The foreground passes, the receipt pass, the private watch lane and worker re-entry all use it. It takes the inference-queue reservation, applies the turn-token, audience-revision and label checks, and owns streaming and abort handling.
-- `GoalContextRenderer` (`runtime/goal_context.py`) renders goal and confirmation blocks from admitted fragments only (R-IF1).
+- `GoalContextRenderer` (`runtime/goal_context.py`) renders goal and confirmation blocks from admitted, labelled fragments only (R-IF1).
+- `GoalOps` (`runtime/goal_ops.py`) bridges model-proposed goal operations to `GoalManager`. It handles speaker-authorized cancel handles, `apply_goal_ops`, `update_goal_status` and the R-WK1 `release_stranded_worker_goal`. Status authority stays with `GoalManager`'s CAS. The bridge adds the runtime bookkeeping: it aborts a cancelled goal's turns, cancels its worker jobs and prunes the hand-off confidence.
+- The foreground and worker re-entry share only narrow helpers: `executive/tool_outcomes.classify_tool_batch`, `security/policy.add_label_taint`, and the reply-text helpers in `stance_handlers.py`. Identity, admission and job lifecycle stay separate.
 
-Since C11, the engine keeps composition, start/stop, the public facade, event routing and RAM eviction. The remaining turn-adjacent flows are modules too:
+**Worker re-entry.** `WorkerReentry` (`runtime/worker_reentry.py`) handles `worker_completed`. It takes the one-shot registry claim, then runs four phases: validation, re-entry context, deliberation and dispatch. Every exit releases the job, and an `awaiting_worker` goal the job no longer serves returns to `active` (R-WK1).
 
-- `GoalOps` (`runtime/goal_ops.py`) is the goal-operation bridge: speaker-authorized cancel handles, the create / continue / complete operations (`apply_goal_ops`), `update_goal_status` and the R-WK1 `release_stranded_worker_goal`. Status authority stays with `GoalManager`'s CAS. The bridge adds the runtime bookkeeping: it aborts a cancelled goal's turns, cancels its worker jobs and prunes the hand-off confidence.
-- `WorkerReentry` (`runtime/worker_reentry.py`) handles `worker_completed`. It takes the one-shot registry claim, then runs the four re-entry phases (validation, context, deliberation, dispatch). Every exit releases the job and a stranded goal.
-- `ForgetFlow` (`runtime/forget_flow.py`) runs the always-ephemeral forget command and the adapter-facing `forget_last_in_stream`. It orchestrates `PrivacyManager`, and the engine's RAM eviction is passed in.
+**Forgetting.** `ForgetFlow` (`runtime/forget_flow.py`) runs the always-ephemeral forget command and the adapter-facing `forget_last_in_stream`. It orchestrates `PrivacyManager` and is given the engine's RAM eviction.
 
-Each class receives its components and the operations it calls back explicitly, as bound methods of their owners. None of them imports the engine.
+**Output and privacy transaction ownership.**
+- `OutputCoordinator` is the release boundary for every chat, stream, reminder and nudge delivery. An emission carries a `DeliveryAuthorization`, which the coordinator re-validates before each adapter send (§11). No lane's earlier check counts as still valid.
+- `PrivacyManager` owns the purge and retention-sweep transactions: one `BEGIN IMMEDIATE` each, the purge fence and its claims, RAM eviction after commit, and the WAL checkpoint. `memory/retention_sweep.py` plans and applies a sweep inside that transaction (§9.5). No model or network call runs while either transaction is open.
 
 - **Startup (`CognitiveEngine.start()`):**
   1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 5`.
@@ -201,7 +223,7 @@ All contracts inherit `FrozenModel` (`ConfigDict(frozen=True)`) and enforce time
 
 Security and privacy guarantees are enforced deterministically in Python (`src/cat_ai/security/policy.py` and `src/cat_ai/security/context_assembler.py`). Prompt delimiters (`<untrusted_external_data>`) are defense-in-depth only.
 
-Since refactor C5 the label policy is pure and lives outside the engine:
+The label policy is pure and lives outside the runtime:
 - `security/commitment_labels.py`: commitment provenance and argument grounding;
 - `security/efference_labels.py`: reply labels and D-G restrictions;
 - label reconstructors and audience checks in `context_assembler.py`;
@@ -232,6 +254,8 @@ flowchart LR
 ```
 
 - **Fail-Closed Rule:** Empty `visibility_constraints`, unknown scopes, or sentinel `private:__none__` (`FAIL_CLOSED_SCOPE`) are rejected by `label_permitted_for_audience(...)` for every audience.
+- **Exact Context Admission (R-IF1):** Goal summaries and handles and pending-confirmation text reach a prompt only as admitted fragments. At entry they are filtered for visibility, verified identity, purge fences, expiry and unclassifiable labels. They then count toward the same bundle label, dependency IDs and trace exposure as the rest of the prompt. Nothing content-bearing is appended after the label is computed. A goal with no recorded label (pre-v4) keeps its handle, but its summary is withheld. Worker results re-enter under their hand-off label. *Open residual (R-TOP1):* receipt prompts render each tool's result under the call's commitment label, so stored reminder text that a personal read tool returns is not labelled by the reminder's own source.
+- **Bounded Efference Inheritance (D-G, `efference_labels.py`):** A reply inherits the full label (taint, expiry, source IDs) of every admitted prior efference copy while the turn that introduced the restriction is among the stream's last `EFFERENCE_HORIZON_TURNS = 8` turns. After that, lexical overlap with the carrying copy can re-add a restriction but never removes one. Stored labels are never relaxed.
 - **Broad Dialogue vs. Restricted Commitment Context (`build_restricted_commitment_bundle`):**
   - Unrestricted conversational prompts conservatively treat all admitted window fragments as exposure (`TRACE_CONTEXT_EVENTS`).
   - Durable commitments (`GoalRecord`, `PreApprovedAction` grants, reminders, `WatchItem`s, write-ahead tool arguments) are isolated or deterministically grounded (`_isolate_durable_commitment_if_needed`, `commitment_labels.resolve_commitment_label`) against only the authorized current request + explicitly referenced permitted goals/memories—preventing a guest's earlier greeting in the 8-turn window from becoming a false `DERIVATION_EDGES` parent of an owner's unrelated reminder (`P3`), while preserving genuine cross-speaker quotes (`P4`).
@@ -297,7 +321,7 @@ flowchart TD
 
 ## 6. Present-Tense State (`state/world_state.py`)
 
-`WorldStateManager` (`625` lines) maintains deterministic "right now" state in RAM (checkpointed to `stream_situations` and `observed_entities` in SQLite) rather than asking an LLM to infer present state from episodic transcripts:
+`WorldStateManager` (`656` lines) maintains deterministic "right now" state in RAM (checkpointed to `stream_situations` and `observed_entities` in SQLite) rather than asking an LLM to infer present state from episodic transcripts:
 - **Labelled Rolling Window (`WindowTurn`):** Retains up to 8 recent turns per stream, each carrying an immutable `InformationLabel`. `get_recent_turns(...)` filters dynamically by target audience scopes and `label_not_expired(..., now)` on every read.
 - **`audience_revision` & Policy Transitions:** Every change to `known_audience_ids`, `audience_mode`, or `capture_policy` atomically increments `SituationalState.audience_revision` and evicts incompatible `NO_STORE` / restricted RAM turns—immediately invalidating any in-flight Executive generation or streaming output bound to an older revision.
 - **Cascading RAM Eviction (`evict_ids`):** Runs a fixed-point closure over `WindowTurn.label.source_ids` so purging a parent event also evicts any RAM-only derived efference copy (`Pass 5 HIGH-5`) and recomputes `recent_speaker_ids`, `floor_holder_person_id`, and latch timestamps.
@@ -358,6 +382,7 @@ stateDiagram-v2
         [*] --> active : create_goal (Restricted Context)
         active --> awaiting_worker : AckAndWorkOutput (Freeze 1-Shot Grants)
         awaiting_worker --> active : WorkerCompleted (Clarify / Follow-up)
+        awaiting_worker --> active : Dropped Job / Restart (R-WK1, Version Bump)
         awaiting_worker --> awaiting_confirmation : Out-of-Grant / HIGH_RISK Proposal
         active --> awaiting_confirmation : CONFIRM_REQUIRED
         awaiting_confirmation --> active : Approved / Denied
@@ -413,7 +438,7 @@ flowchart TB
         STM2["short_term_events + stm_fts (FTS5, secure-delete=1)<br/>Raw retention: Owner=inf, Household=90d, Guest=7d, Untrusted=1d"]
     end
 
-    subgraph T3["Tier 3: Consolidated Semantic & Episodic LTM (SQLite v3)"]
+    subgraph T3["Tier 3: Consolidated Semantic & Episodic LTM (SQLite v5)"]
         BEL["belief_assertions + belief_assertions_vec (vec0 384-dim cosine)<br/>3-Time: source_event_time | valid_from..valid_until | recorded_at..invalidated_at<br/>Statuses: active | contested | superseded | retracted"]
         EP["ltm_episodes + ltm_episodes_fts (FTS5) + ltm_episodes_vec (vec0 384-dim)<br/>Approved LTM retention: Owner=inf, Household=365d, Guest<=7d, Untrusted<=1d"]
         ANC["source_anchors (Content-free post-STM-expiry roots for explicit forget)"]
@@ -431,7 +456,7 @@ flowchart TB
     STM2 & BEL & EP --> EXP2
 ```
 
-### 9.2 SQLite `SCHEMA_VERSION = 5` Physical Store (`memory/sqlite_store.py`, `5,069` lines)
+### 9.2 SQLite `SCHEMA_VERSION = 5` Physical Store (`memory/sqlite_store.py`, `5,141` lines)
 All durable state lives in **one** transactional SQLite WAL database (`16` relational tables + `2` `FTS5` virtual tables with `secure-delete=1` + `2` `sqlite-vec` `vec0` 384-dim cosine virtual tables):
 - **Core Relational Tables:** `persons`, `person_identities`, `person_relationships`, `short_term_events`, `belief_assertions`, `ltm_episodes`, `source_anchors`, `derivation_edges`, `goals`, `preapproved_grants`, `action_grant_claims`, `action_records`, `pending_confirmations`, `watch_items`, `observed_entities`, `stream_situations`, `reminders`, `cognitive_traces`, `trace_context_events`.
 - **`sqlite-vec` Transaction Discipline:** `vec0` tables with `TEXT PRIMARY KEY` use explicit `DELETE` + `INSERT` inside `BEGIN IMMEDIATE` transactions (avoiding `sqlite-vec 0.1.9` `INSERT OR REPLACE` constraint errors), progressive KNN oversampling (`max(limit*8, 64) -> 512 -> 4096`), and deterministic `None -> distance=1.0, score=0.0` sorting.
@@ -463,7 +488,7 @@ All durable state lives in **one** transactional SQLite WAL database (`16` relat
 ```mermaid
 sequenceDiagram
     participant User as Alice (Stream Lock Held)
-    participant Eng as CognitiveEngine (Slot 1)
+    participant Eng as Engine Lanes - StanceHandlers / WorkerReentry (Slot 1)
     participant WRun as WorkerRunner (Slot 2, Priority 30)
     participant Sandbox as Isolated WorkerToolset
     participant Reg as MCPRegistry (Atomic Claim)
@@ -474,7 +499,7 @@ sequenceDiagram
     Eng->>WRun: submit_job(job_spec, handoff_label, audience_revision)
     Note over Eng: Concurrent goals (e.g. Bob's goal_15) run freely on Slot 1!
 
-    WRun->>Sandbox: Quarantined tool loop (web_research OR dev_tools; zero home/personal!)
+    WRun->>Sandbox: Quarantined tool loop (web_research OR dev_tools, zero home/personal!)
     WRun->>WRun: Pop _active_handles -> Store authoritative WorkerExecutionRecord
     WRun->>Eng: Publish InternalEvent(worker_completed, job_id, goal_id, goal_version)
 
@@ -482,8 +507,9 @@ sequenceDiagram
     Eng->>Eng: Verify goal==awaiting_worker, exact goal_version, unchanged audience_revision, label_not_expired
     Eng->>Eng: Re-enter Slot 1 (Research -> external_untrusted + <=1d TTL + context_tainted=True)
     Eng->>Reg: ExecuteToolsOutput (is_internal_goal_resume=True)
-    Reg->>Reg: BEGIN IMMEDIATE: consume exact grant 1->0; block injected/replay/HIGH_RISK -> PendingConfirmation
+    Reg->>Reg: BEGIN IMMEDIATE: consume exact grant 1->0, block injected/replay/HIGH_RISK -> PendingConfirmation
     Eng-->>User: Receipt-grounded reply (or untouched CodingWorker verbatim_block)
+    Note over Eng: Every exit that drops the job returns an awaiting_worker goal to active<br/>with a version bump, so a late completion cannot match (R-WK1)
 ```
 
 ### 10.2 Worker & Sandbox Hardening Inventory
@@ -492,7 +518,7 @@ sequenceDiagram
   - Offline fixture-backed by default (`allow_live_network = False`); pure-stdlib `html.parser` strips scripts/styles/SVG/iframes/comments.
   - Live-mode SSRF defense: blocks non-`http(s)`, credentials, localhost/single-label/homoglyph hosts, all private/loopback/link-local/CGNAT/ULA/NAT64/6to4/Teredo/non-canonical IPv4/IPv6 ranges, pins validated DNS IPs directly inside `_PinnedIPNetworkBackend` (`httpcore.AsyncConnectionPool` with TLS SNI preserved and zero second DNS lookup) across every manual redirect hop (`<= 5` hops, `<= 2 MiB`), and forces `trust_env=False` (ignoring `HTTP_PROXY`/`.netrc`).
   - Bills `<title>` + body tokens (`Decimal` `2.8 chars/token`) against `<= 2,000` tokens/page and `<= 12,000` cumulative tokens/job, and **unconditionally** stamps `provenance = "external_untrusted"`, `context_tainted = True`, and `content_expires_at <= now + 1d`.
-- **`CodingWorker` (`workers/coding.py`) & `DevReadonlyToolset` (`dev_readonly.py`, `1,149` lines):**
+- **`CodingWorker` (`workers/coding.py`) & `DevReadonlyToolset` (`dev_readonly.py`, `747` lines):**
   - Fails closed (`dev_root_dir_not_configured`) until an explicit workspace root is configured; step-by-step `resolve_jailed_path` resolves symlinks strictly (catching `ELOOP`), blocks `..`/absolute/symlink escapes, and blocks `.git`, `.venv`, `node_modules`, `__pycache__`, `.env*`, `*.db*`, `*.sqlite*`, `*.pem`, and `*.key` across `list_files`, `read_file`, and `search_code` (`400`-line / `64 KiB` caps, zero write or shell tools). `search_code(literal=False)` runs on RE2 (`google-re2`, linear-time, no backtracking) since Phase 2 refactor C4 (`M1-P3`); constructs RE2 lacks are rejected as `unsupported_regex_pattern`, with no fallback to CPython `re`.
   - Preserves `WorkerResult.verbatim_block` character-for-character untouched through `CognitiveEngine` -> `OutputCoordinator` -> CLI/adapter without Executive paraphrasing.
 
@@ -500,8 +526,10 @@ sequenceDiagram
 
 ## 11. Output Coordinator, Observability, Probes & Evaluation (`output/`, `observability/`, `probes/`, `eval/`)
 
-- **`OutputCoordinator` (`output/coordinator.py`, `655` lines):**
+- **`OutputCoordinator` (`output/coordinator.py`, `742` lines):**
   - Zero LLM calls. Binds every emission and streaming delta to `(target_stream_id, audience_revision)` and revalidates `validate_output_admission`, `label_not_expired`, and `PrivacyManager` purge fences at admission and **at every chunk boundary** (aborting mid-stream immediately if roster or capture policy changes).
+  - **Per-sink release (R-OUT1).** Each `emit()` carries a `DeliveryAuthorization`: target stream, purpose (`chat`, `reminder` or `nudge`), audience revision, label, allowed scopes, source IDs and the caller's abort handle. This is a claim to validate, not a capability. The coordinator re-checks it against current fences, audience revision, expiry and the abort handle before **every** adapter sink and stream sink, so a roster or capture change between two sinks blocks the second. Content an adapter has already accepted is not recalled. Reminders and cancellation acknowledgements use their own lifecycle tokens, not an aborted turn's.
+  - **Receipt cancellation (L1-P3).** After the receipt trace is recorded, the abort and fence checks run again before the receipt reply. The goal's outcome transition is a CAS from an active status, so a cancel or purge in that window is never undone.
   - Decouples `SpeechStop` (playback halt) from reminder delivery (`pending -> due -> delivered` only after sink acknowledgement, falling back to registered text/DM sinks when audio/speech playback is stopped).
   - Persists labelled efference copies (`is_efference_copy = 1`, `retention_expires_at = min(E(x))`) with classified multi-kind `DERIVATION_EDGES` (`short_term_event`, `belief_assertion`, `ltm_episode`, `source_anchor`) only when `label_permits_persistence(eff_label)` holds.
 - **`CognitiveTraceStore` (`observability/trace_store.py`, `288` lines):** Records per-stage diagnostics (`stage0_pre_gate`, `stage1_micro_gate`, `stage2_full_parse`, `executive_plan`, `executive_reentry_memory`, `executive_receipt_reply`, `executive_worker_reentry`, `executive_worker_receipt_reply`) + `trace_context_events` exposure links and ephemeral worker trace anchors; opt-in dataset export (`trainable = 1 AND tombstoned_at IS NULL`) blocks `NO_STORE`, `PRIVATE_ONLY`, and unlabelled rows.
