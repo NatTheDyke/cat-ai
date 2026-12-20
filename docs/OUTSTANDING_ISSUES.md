@@ -107,6 +107,23 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 - **Detail:** An unexpected exception raised after goal binding (for example while building or emitting the reply) propagates out of `handle_percept`. Turn and goal abort registrations are released in its `finally`, but the goal created or continued this turn stays `active` with no reply, and keeps appearing in `active_goals_block`. Worker re-entry is not affected: its outer `finally` releases the goal (R-WK1). Pinned as baseline by `tests/test_c7_turn_phases.py::test_exception_in_each_foreground_phase_propagates_and_releases_the_turn[dispatch]`.
 - **Disposition:** Recorded in C8 (decision 5) and not fixed in the refactor; it is a crash path with no known producer. A fix would settle or release the goal from a turn-level `finally`: cancel a goal created this turn that has no outcomes, and leave a continued goal as it was.
 
+### 3.5 `[LOW]` `R-FN1` — A Rolled-Back Purge or Sweep Could Unfence an ID Another Flow Relied On
+
+- **Status:** **Fixed in Phase 2 refactor C12** (semantic commit before the mechanical sweep split). Found while mapping the C12 transaction contract.
+- **Location:** `memory/privacy.py`: `PrivacyManager.purge_events` and `sweep_expired_retention`.
+- **Detail:** `purge_events` fences its roots before it waits for the write lock, so concurrent turns see the fence at once (HIGH-1). On rollback, each flow removed every ID it had newly added to the fence (H3). An ID that another in-flight flow had already fenced was not "newly added", so it was not owned:
+  1. A sweep fenced X, then rolled back while a purge of X waited for the lock. The sweep unfenced X, and a writer queued ahead of the purge passed the fence check inside the write lock.
+  2. A purge fenced X and waited for the lock while a sweep committed X's wipe. The sweep relied on the purge's entry. When the purge then rolled back, it unfenced X for good.
+- **Fix:** each flow claims the IDs it needs fenced through a `_FenceClaim`, and `PrivacyManager._fence_claims` counts the in-flight claims on each provisional entry. Rollback releases only the flow's own claims, and an ID leaves the fence only when no in-flight flow still claims it. Commit makes the flow's entries permanent, as do RAM-only `add_to_purge_fence` entries. `_purge_fence` is still the one set of fenced IDs. Regressions: `tests/test_c12_fence_ownership.py`, which covers both interleavings, a rollback that still clears an unclaimed entry, a RAM-only fence added mid-flow, and no leaked claims.
+
+### 3.6 `[LOW]` `R-PC1` — A Failed Post-Commit Step Skipped the Retention Sweep's Remaining Cleanup
+
+- **Status:** **Fixed in Phase 2 refactor C12** (semantic commit; architect decision: finish, then re-raise).
+- **Location:** `memory/privacy.py`: the end of `PrivacyManager.sweep_expired_retention`.
+- **Detail:** After the sweep's transaction commits, three steps run in turn: RAM eviction, the goal resync (redacted or reconciled goals are reloaded) and the WAL checkpoint. An exception in one skipped the rest. A failing evictor therefore left redacted goals' old summaries in RAM and skipped the checkpoint. The wipe and its fences were committed either way, and no producer of such a failure is known.
+- **Fix:** each post-commit step runs even if an earlier one failed. The first failure is re-raised at the end, so the caller still sees it, and later failures are logged. Cancellation still propagates at once. Regressions: `tests/test_c12_sweep_post_commit.py`.
+- **Not changed:** `purge_events` has the same evict-then-checkpoint shape; it is a candidate for the same treatment.
+
 ---
 
 ## 4. Ledger of Resolved Phase 2 Findings (Verified Closed in Pass 3)

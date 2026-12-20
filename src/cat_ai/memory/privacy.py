@@ -8,6 +8,7 @@ and verified WAL truncation (ARCHITECTURE.md v2.3 §7.3).
 from __future__ import annotations
 
 import json
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -25,6 +26,8 @@ from cat_ai.schemas.common import (
     to_utc_iso,
     utc_now,
 )
+
+logger = logging.getLogger(__name__)
 
 _SQL_CHUNK_SIZE = 500
 _PROTECTED_RETENTION_TIERS = frozenset(
@@ -630,6 +633,55 @@ class _CommitmentRetentionPhase:
         )
 
 
+class _FenceClaim:
+    """
+    One purge or sweep flow's provisional purge-fence entries (R-FN1).
+
+    The fence itself stays one set of fenced IDs. Alongside it, `claims` counts how many
+    in-flight flows rely on each provisional entry. A flow claims every ID it needs fenced:
+    an unfenced ID, or one another in-flight flow fenced provisionally. An ID fenced
+    permanently (by a committed flow, or as RAM-only eviction) needs no claim.
+
+    On rollback a flow releases only its own claims, and an ID leaves the fence when no
+    in-flight flow claims it any more. On commit a flow's entries become permanent: a later
+    rollback of another flow that also claimed them leaves them fenced.
+    """
+
+    def __init__(self, fence: set[str], claims: dict[str, int]) -> None:
+        self._fence = fence
+        self._claims = claims
+        self._mine: set[str] = set()
+
+    def claim(self, record_ids: set[str] | Sequence[str]) -> None:
+        for rid in record_ids:
+            if rid in self._mine:
+                continue
+            if rid in self._fence and rid not in self._claims:
+                continue
+            self._claims[rid] = self._claims.get(rid, 0) + 1
+            self._fence.add(rid)
+            self._mine.add(rid)
+
+    def release(self) -> None:
+        """Roll back: drop this flow's claims, unfencing IDs no other in-flight flow claims."""
+        for rid in self._mine:
+            count = self._claims.get(rid)
+            if count is None:
+                continue  # made permanent by a committed flow
+            if count <= 1:
+                del self._claims[rid]
+                self._fence.discard(rid)
+            else:
+                self._claims[rid] = count - 1
+        self._mine.clear()
+
+    def commit(self) -> None:
+        """The flow committed: its entries become permanent."""
+        for rid in self._mine:
+            self._claims.pop(rid, None)
+        self._mine.clear()
+
+
 class PrivacyManager:
     """Enforces cascading 'forget that' purges, bounded LTM retention, and in-flight fences."""
 
@@ -663,6 +715,8 @@ class PrivacyManager:
         self._on_retention_ram_evict = on_retention_ram_evict
         self._on_retention_goals_changed = on_retention_goals_changed
         self._purge_fence: set[str] = set()
+        # In-flight flows' provisional fence entries (R-FN1); see `_FenceClaim`.
+        self._fence_claims: dict[str, int] = {}
         self._retention_anchor_fence_suppress: set[str] = set()
         self._store.set_purge_fence_checker(self.any_parent_fenced)
 
@@ -674,13 +728,20 @@ class PrivacyManager:
         return any(pid in self._purge_fence for pid in parent_ids)
 
     def add_to_purge_fence(self, record_ids: set[str] | list[str]) -> None:
-        """Record RAM-only / ephemeral evicted IDs in the Purge Fence as well (CRITICAL-3)."""
+        """Record RAM-only / ephemeral evicted IDs in the Purge Fence as well (CRITICAL-3).
+        These entries are permanent: no flow's rollback removes them (R-FN1)."""
         if self._retention_anchor_fence_suppress:
-            self._purge_fence.update(
+            added = [
                 rid for rid in record_ids if rid not in self._retention_anchor_fence_suppress
-            )
+            ]
         else:
-            self._purge_fence.update(record_ids)
+            added = list(record_ids)
+        self._purge_fence.update(added)
+        for rid in added:
+            self._fence_claims.pop(rid, None)
+
+    def _new_fence_claim(self) -> _FenceClaim:
+        return _FenceClaim(self._purge_fence, self._fence_claims)
 
     def compute_ltm_retention_expiry(
         self, source_event_time: datetime, tier: PermissionTier
@@ -1066,11 +1127,10 @@ class PrivacyManager:
             return PurgeReport((), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, True)
 
         # Populate Purge Fence immediately with root_ids BEFORE awaiting write_lock
-        # so concurrent tasks see the root fence immediately (HIGH-1), while tracking
-        # newly added IDs so any rolled-back failure cleanly restores _purge_fence (H3).
-        pre_added = {eid for eid in root_ids if eid not in self._purge_fence}
-        self._purge_fence.update(pre_added)
-        added_to_fence = set(pre_added)
+        # so concurrent tasks see the root fence immediately (HIGH-1). The claim tracks this
+        # purge's provisional entries so a rollback restores only those (H3, R-FN1).
+        fence_claim = self._new_fence_claim()
+        fence_claim.claim(root_ids)
         all_purged: set[str] = set()
         gc_removed_anchors: set[str] = set()
         actions_redacted_stubs = 0
@@ -1258,9 +1318,7 @@ class PrivacyManager:
                     | episode_ids
                     | trace_row_ids
                 )
-                newly_fenced = all_purged - self._purge_fence
-                self._purge_fence.update(newly_fenced)
-                added_to_fence |= newly_fenced
+                fence_claim.claim(all_purged)
 
                 # 1-3: STM, FTS5, Goals (preserve call ordering for H3 rollback test)
                 stm_purged = await self._wipe(
@@ -1529,12 +1587,11 @@ class PrivacyManager:
                 anchors_removed += gc_anchors
                 edges_deleted += gc_edges
                 if gc_removed_anchors:
-                    newly_gc_fenced = gc_removed_anchors - self._purge_fence
-                    self._purge_fence.update(newly_gc_fenced)
-                    added_to_fence |= newly_gc_fenced
+                    fence_claim.claim(gc_removed_anchors)
         except BaseException:
-            self._purge_fence.difference_update(added_to_fence)
+            fence_claim.release()
             raise
+        fence_claim.commit()
 
         # Evict RAM ONLY after the SQLite transaction has committed cleanly (H3).
         if self._on_ram_evict is not None:
@@ -1777,7 +1834,8 @@ class PrivacyManager:
         now_dt = now or utc_now()
         now_iso = to_utc_iso(now_dt)
 
-        added_to_fence: set[str] = set()
+        fence_claim = self._new_fence_claim()
+        noop_report: PurgeReport | None = None
         expired_ids: list[str] = []
         all_wiped: set[str] = set()
         gc_removed_anchors: set[str] = set()
@@ -1965,12 +2023,10 @@ class PrivacyManager:
                             )
                         )
                         if gc_removed_anchors:
-                            newly_gc_fenced = gc_removed_anchors - self._purge_fence
-                            self._purge_fence.update(newly_gc_fenced)
-                            added_to_fence |= newly_gc_fenced
+                            fence_claim.claim(gc_removed_anchors)
                         mutated = (anchors_removed > 0) or (edges_deleted > 0)
                     if not mutated:
-                        return PurgeReport((), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, True)
+                        noop_report = PurgeReport((), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, True)
                 else:
                     mutated = True
                     expired_stm_meta: dict[str, tuple[str | None, str, str]] = {}
@@ -2957,9 +3013,7 @@ class PrivacyManager:
                     # explicit forgetting; their raw STM rows are tombstoned in SQLite and evicted
                     # from RAM, while _purge_fence blocks truly erased IDs and GC'd orphan anchors.
                     surviving_anchor_ids = set(anchors_needed.keys())
-                    newly_fenced = (all_wiped - surviving_anchor_ids) - self._purge_fence
-                    self._purge_fence.update(newly_fenced)
-                    added_to_fence |= newly_fenced
+                    fence_claim.claim(all_wiped - surviving_anchor_ids)
 
                     stm_purged = await self._wipe(
                         conn,
@@ -3212,12 +3266,28 @@ class PrivacyManager:
                     edges_deleted += gc_edges
                     if gc_removed_anchors:
                         surviving_anchor_ids -= gc_removed_anchors
-                        newly_gc_fenced = gc_removed_anchors - self._purge_fence
-                        self._purge_fence.update(newly_gc_fenced)
-                        added_to_fence |= newly_gc_fenced
+                        fence_claim.claim(gc_removed_anchors)
         except BaseException:
-            self._purge_fence.difference_update(added_to_fence)
+            fence_claim.release()
             raise
+        fence_claim.commit()
+        if noop_report is not None:
+            return noop_report
+
+        # After the commit (R-PC1): RAM eviction, the goal resync and the WAL checkpoint each
+        # run even if an earlier one failed, since the wipe is already durable and RAM must
+        # still catch up. The first failure is re-raised at the end; later ones are logged.
+        # Cancellation still propagates at once.
+        post_commit_error: Exception | None = None
+
+        def _post_commit_failed(step: str, exc: Exception) -> None:
+            nonlocal post_commit_error
+            if post_commit_error is None:
+                post_commit_error = exc
+            else:
+                logger.error(
+                    "Retention sweep post-commit step %s also failed: %r", step, exc
+                )
 
         # Evict ONLY the actually-wiped IDs from RAM after commit succeeds.
         evictor = self._on_retention_ram_evict or self._on_ram_evict
@@ -3227,14 +3297,25 @@ class PrivacyManager:
             self._retention_anchor_fence_suppress = surviving_anchor_ids - self._purge_fence
             try:
                 evictor(evict_ids)
+            except Exception as exc:  # noqa: BLE001 - re-raised after the remaining steps
+                _post_commit_failed("ram_evict", exc)
             finally:
                 self._retention_anchor_fence_suppress = prev_suppress
         # H1-P3 (C3): goals redacted or reconciled in place are reloaded, not evicted.
         changed_goal_ids -= evict_ids
         if self._on_retention_goals_changed is not None and changed_goal_ids:
-            await self._on_retention_goals_changed(changed_goal_ids)
+            try:
+                await self._on_retention_goals_changed(changed_goal_ids)
+            except Exception as exc:  # noqa: BLE001 - re-raised after the remaining steps
+                _post_commit_failed("goal_resync", exc)
 
-        wal_truncated = await self._store.checkpoint_wal_truncate()
+        try:
+            wal_truncated = await self._store.checkpoint_wal_truncate()
+        except Exception as exc:  # noqa: BLE001 - re-raised after the remaining steps
+            wal_truncated = False
+            _post_commit_failed("wal_checkpoint", exc)
+        if post_commit_error is not None:
+            raise post_commit_error
 
         return PurgeReport(
             root_event_ids=tuple(expired_ids),
