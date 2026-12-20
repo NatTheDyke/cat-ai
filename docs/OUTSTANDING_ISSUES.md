@@ -95,6 +95,18 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 - **Detail:** In Wave 4A, the live RTX 4090 `vram` + `slot2_contention` probe and held-out `test` eval passed cleanly (`21.51 GiB / 23.99 GiB` peak VRAM `< 23.0 GiB` with CPU `BAAI/bge-small-en-v1.5` ONNX loaded at `0.00 GiB` VRAM; `12,795` concurrent prompt tokens inside `24,576`; `15.38 ms` server-confirmed Slot 2 preemption; `35.90 / 36.83 ms` Slot 0 p50/p95). Ticket `R6` subsequently enhanced `probe_slot2_contention` to reserve explicit Profile A `thinking_tokens` (`768` / `512` / `384`), pass `enable_thinking=True` on Slots 1 & 2, and estimate Slot 0 prompt tokens dynamically (`~1,150+` vs. `512`). Because desktop apps were using `~8.7 GiB` VRAM after `R6`, live `llama-server` re-capture was deferred to avoid disturbing the desktop.
 - **Fix (Operational):** Once desktop GPU usage is below `~3.0 GiB` (`> 21.0 GiB` free in `nvidia-smi`), run `cat-ai-probes --probe vram slot2_contention` against a `trap`-guarded local `llama-server` to refresh the recorded artifact prior to tagging Phase 2 complete.
 
+### 3.3 `[LOW]` `R-RCP1` — Stopped Receipt Reply Left a Goal `active` After Its Tools Ran
+
+- **Status:** **Fixed in Phase 2 refactor C8** (decision 5a; [phase2_refactor_c0_branch_inventory.md](phase2_refactor_c0_branch_inventory.md) §8.5). Found by the C7 stop-signal pins.
+- **Detail:** When a foreground tool batch had run and a stop signal ended the turn before the receipt reply (during the receipt call, or between the last call and the receipt), the turn returned before the outcome-based goal transition. A goal whose tool succeeded stayed `active` with no reply and kept appearing in `active_goals_block`.
+- **Fix:** `_fg_settle_goal_after_tools` now also runs on those abort exits, unless a purge fence ended the turn. Each transition is a CAS from an active status, so an explicit cancel is kept. Regressions: `tests/test_c8_decisions.py` (success completes, all-failed cancels, stop after the batch, cancel kept, purge does not settle) and the updated C7 pin.
+
+### 3.4 `[LOW]` `R-EXC1` — Exception in Foreground Dispatch Leaves the Goal `active`
+
+- **Location:** `CognitiveEngine._fg_dispatch` and `_handle_perception_and_executive` (since C7).
+- **Detail:** An unexpected exception raised after goal binding (for example while building or emitting the reply) propagates out of `handle_percept`. Turn and goal abort registrations are released in its `finally`, but the goal created or continued this turn stays `active` with no reply, and keeps appearing in `active_goals_block`. Worker re-entry is not affected: its outer `finally` releases the goal (R-WK1). Pinned as baseline by `tests/test_c7_turn_phases.py::test_exception_in_each_foreground_phase_propagates_and_releases_the_turn[dispatch]`.
+- **Disposition:** Recorded in C8 (decision 5) and not fixed in the refactor; it is a crash path with no known producer. A fix would settle or release the goal from a turn-level `finally`: cancel a goal created this turn that has no outcomes, and leave a continued goal as it was.
+
 ---
 
 ## 4. Ledger of Resolved Phase 2 Findings (Verified Closed in Pass 3)

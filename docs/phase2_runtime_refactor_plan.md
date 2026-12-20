@@ -342,6 +342,15 @@ Do not change intentional branch differences just to reduce duplication. Any add
 - **Tests.** `tests/test_c8_stance_resolution.py` (10 tests) checks three things: a second pass that ends the turn never reaches dispatch, the restricted pass reuses the active pass's budget, and a purge during the restricted pass ends the turn before any commitment on both the first and the deeper pass. These pass on the pre-merge engine. A mutation run catches 4 of 5 seeded faults. The survivor, ignoring the fence set after the restricted pass, is an equivalent mutant: a purge of those sources also aborts the in-flight stream, and no await separates the call's return from the check.
 - **Open.** Merging B1/B2 and sharing narrow helpers with worker re-entry wait for decisions 1–6 in inventory §8.5.
 
+**C8 progress (part 2, semantic).** Decisions 1–6 were taken as recommended (inventory §8.6), each with tests in `tests/test_c8_decisions.py` and the updated C0 and C7 pins:
+
+- an explicit audience check before the thinking pass;
+- taint fields in its trace;
+- worker `observe_only` delivers a coding worker's verbatim block;
+- the goal-status asymmetry is intentional;
+- `R-RCP1` fixed (a stopped receipt reply still settles the goal), and `R-EXC1` recorded;
+- unreachable goal-bearing branches removed.
+
 ### C9–C11 — Move phases into runtime modules [mechanical series]
 
 - **C9:** extract control, perception and private watch lanes. Maintain verified control priority, audience separation and private-only inference boundaries.

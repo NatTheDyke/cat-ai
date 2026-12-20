@@ -14,7 +14,8 @@ in the plan). These tests pin what the phase boundaries must preserve:
   foreground phase (perception, first pass, restricted commitment pass, deep pass, recall
   re-entry, receipt re-entry), and an exception is raised inside each foreground and worker
   phase. These pins were observed identically on the pre-C7 engine. They characterize
-  baseline behavior and are not endorsed here.
+  baseline behavior and are not endorsed here. C8 decision 5a changed one of them: a stop
+  during the receipt re-entry now settles the goal from its outcomes.
 """
 
 from __future__ import annotations
@@ -298,7 +299,8 @@ STOP_SCENARIOS: dict[str, tuple[Callable[[_TurnRig], list[dict[str, Any]]], dict
         lambda rig: [{"json": _RMM}, {"before_return": _stop(rig), "json": _CREATE}],
         _effects(calls=2, traces=[*BASE, "executive_plan:request_more_memory"]),
     ),
-    # After the goal is bound and the tool has run: no receipt reply; the goal stays active.
+    # After the goal is bound and the tool has run: no receipt reply. Since C8 decision 5a the
+    # goal still settles from the outcomes (it stayed active before).
     "receipt_reentry": (
         lambda rig: [
             {"json": _EXEC},
@@ -307,8 +309,7 @@ STOP_SCENARIOS: dict[str, tuple[Callable[[_TurnRig], list[dict[str, Any]]], dict
         _effects(
             calls=2,
             traces=[*BASE, "executive_plan:execute_tools"],
-            goals=[(ROOM, "active", "Light", "alice")],
-            ram_goals=[(ROOM, "active")],
+            goals=[(ROOM, "completed", "Light", "alice")],
             actions=[("home.toggle_light", "succeeded")],
         ),
     ),

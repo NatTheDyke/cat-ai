@@ -7,10 +7,11 @@ prompt layouts for every re-entry stance and for cancellation, purge and audienc
 before and during re-entry. Cancellation is always issued from the test task (the control
 lane), never from inside the task being cancelled.
 
-Pinned values characterize baseline behavior and are not endorsed here. Rows flagged in
-docs/phase2_refactor_c0_branch_inventory.md §4.3 (re-entry stance handling) await an architect
-decision. The R-WK1 pins (§3: stranded awaiting_worker goals) were reversed in C3 per D-I: the
-goal now returns to active with a bumped version.
+Pinned values characterize baseline behavior and are not endorsed here. The re-entry stance
+rows of docs/phase2_refactor_c0_branch_inventory.md §4.3 were decided in C8 (decision 3, §8.5):
+escalations and ack_and_work stay bounded as pinned, and observe_only now delivers a coding
+worker's verbatim_block. The R-WK1 pins (§3: stranded awaiting_worker goals) were reversed in
+C3 per D-I: the goal now returns to active with a bumped version.
 """
 
 from __future__ import annotations
@@ -117,10 +118,23 @@ REENTRY_SCENARIOS: dict[str, tuple[list[dict[str, Any]], bool, dict[str, Any]]] 
             verbatim=[False, True],
         ),
     ),
-    # Inventory §4.3 (A): the coding worker's verbatim_block is never delivered.
-    "observe_only_drops_verbatim": (
+    # C8 decision 3 (inventory §8.5): the coding worker's verbatim_block is delivered on
+    # observe_only too (it was dropped silently before), and the goal completes.
+    "observe_only_delivers_verbatim": (
         [{"stance": "observe_only"}],
         True,
+        _effects(
+            calls=2,
+            traces=[_PLAN_ACK, "executive_worker_reentry:observe_only"],
+            goal_status="completed",
+            emitted=["On it.", ""],
+            verbatim=[False, True],
+        ),
+    ),
+    # Without a verbatim_block, observe_only settles the goal silently.
+    "observe_only_without_verbatim": (
+        [{"stance": "observe_only"}],
+        False,
         _effects(
             calls=2,
             traces=[_PLAN_ACK, "executive_worker_reentry:observe_only"],
@@ -148,7 +162,8 @@ REENTRY_SCENARIOS: dict[str, tuple[list[dict[str, Any]], bool, dict[str, Any]]] 
             verbatim=[False, True],
         ),
     ),
-    # Inventory §4.3 (A): escalation is not honored on re-entry; the goal stays active.
+    # Inventory §4.3: escalation is not honored on re-entry; the goal stays active.
+    # Confirmed intentional in C8 (decision 3): re-entry stays bounded.
     "escalate_with_verbatim": (
         [{"stance": "escalate_think", "escalation_reason": "hard"}],
         True,
@@ -173,7 +188,8 @@ REENTRY_SCENARIOS: dict[str, tuple[list[dict[str, Any]], bool, dict[str, Any]]] 
             verbatim=[False, False],
         ),
     ),
-    # Inventory §4.3 (A): the reply implies more work, but no worker is dispatched.
+    # Inventory §4.3: the reply implies more work, but no worker is dispatched.
+    # Confirmed intentional in C8 (decision 3): re-entry stays bounded.
     "ack_and_work_dispatches_nothing": (
         [dict(ACK, streamable_reply="More work.")],
         True,

@@ -224,3 +224,26 @@ An argument-substituted AST diff of the helper against each pre-merge copy shows
 4. **Goal status after tools.** The foreground cancels a goal on all-failed outcomes only if it was created this turn, and leaves `awaiting_confirmation` to the registry. The worker cancels regardless of origin and sets `awaiting_confirmation` explicitly.
 5. **C7 observations.** A stop signal during the foreground receipt re-entry leaves a goal `active` after its tool succeeded, with no reply. An exception in dispatch after goal binding leaves the goal `active`.
 6. **Dead goal-bearing observe-only code** in `_fg_resolve_stance` and `_fg_observe_after_restricted_pass`: remove it now (plan row "no implicit creation, attachment or mutation of a goal from passive observation"), or keep it defensively.
+
+### 8.6 Decisions taken (C8 part 2, semantic)
+
+1. **Done.** The thinking escalation checks the audience revision explicitly before the deeper pass. Test: a revision change that bypasses the engine's turn abort still prevents the deeper call.
+2. **Done.** `executive_escalated_think` records `context_tainted` / `taint_sources`, with the same key order as `executive_reentry_memory`. `input_trimmed` stays on `executive_plan` only.
+3. **Done.**
+   - Re-entry `ack_and_work`, `escalate_think` and `request_more_memory` stay bounded (tool-free branch), confirmed intentional.
+   - `observe_only` with a coding worker's `verbatim_block` now delivers the block through the tool-free path: liveness and pre-emit checks apply, and the goal settles as for observe-only. Without a block it settles silently as before.
+   - C0 pins: `observe_only_delivers_verbatim` (was `observe_only_drops_verbatim`) and the new `observe_only_without_verbatim`.
+4. **Intentional, unchanged.**
+   - The foreground cancels a goal on all-failed outcomes only if it was created this turn: a continued goal is not cancelled by one failed batch. `awaiting_confirmation` comes from the registry.
+   - Worker re-entry always acts on the goal that dispatched it, so it cancels on all-failed outcomes, and it sets `awaiting_confirmation` explicitly.
+   - Shared helpers carry the outcome classification only, not this policy.
+5. **Stop during the receipt reply:** fixed as `R-RCP1`. Once the batch has run, a stop that ends the turn before the reply settles the goal from the outcomes (a CAS from an active status, so a cancel is kept; a purge does not settle). **Exception in dispatch:** recorded as `R-EXC1` in `OUTSTANDING_ISSUES.md`, not fixed.
+6. **Done.** The unreachable goal-bearing branches are removed:
+   - observe-only goal completion and `active_goal_id` in `_fg_resolve_stance` and `_fg_observe_after_restricted_pass`;
+   - `existing_goal=` in its goal operations;
+   - the goal IDs in the second-pass fence sets;
+   - the goal branch of the fallback clarify.
+
+   Observe-only never attaches to, completes or changes a goal.
+
+Tests: `tests/test_c8_decisions.py` (7). All fail on the pre-decision engine. A mutation run catches all 7 seeded reversals: no explicit check, no taint fields, observe-only dropping the block, observe-only with a block left `active`, no settle on a stopped receipt, no settle after a batch abort, settle after a purge.

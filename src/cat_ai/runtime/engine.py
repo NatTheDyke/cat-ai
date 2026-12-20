@@ -2046,9 +2046,10 @@ class CognitiveEngine:
         proposals. `budget` is the active pass's thinking budget, reused by the restricted pass;
         `fence_ids` are the active pass's dependency IDs. `None` ends the turn.
 
-        `st.active_goal` is `None` on entry from every caller: goals are created only for a
-        non-escalating output, and only an escalating output reaches a second pass. The
-        goal-bearing observe-only branch is kept defensively (inventory §8).
+        No goal exists on entry from any caller: goals are created only for a non-escalating
+        output, and only an escalating output reaches a second pass. So observe-only never
+        attaches to, completes or otherwise changes a goal, and goal operations always start
+        from no goal (C8 decision 6; inventory §8.3).
         """
         # Never create a new GoalRecord on ObserveOnlyOutput (still honor authorized cancellations)
         if isinstance(st.out, ObserveOnlyOutput):
@@ -2062,7 +2063,7 @@ class CognitiveEngine:
             )
             await self._register_watch_proposals(
                 out=st.out,
-                active_goal_id=st.active_goal.goal_id if st.active_goal is not None else None,
+                active_goal_id=None,
                 percept=ctx.percept,
                 ident=ctx.ident,
                 vis_scope=ctx.vis_scope,
@@ -2070,14 +2071,6 @@ class CognitiveEngine:
                 commitment_label=watch_label,
                 ephemeral=(ctx.is_ephemeral or not label_permits_persistence(watch_label)),
             )
-            if (
-                st.active_goal is not None
-                and st.goal_created_here
-                and not self.goals.has_open_confirmations(
-                    st.active_goal.goal_id, now=ctx.percept.timestamp
-                )
-            ):
-                await self._update_goal_status(st.active_goal.goal_id, "completed")
             return None
 
         if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
@@ -2147,7 +2140,6 @@ class CognitiveEngine:
                     ),
                     default_summary=st.safe_default_summary,
                     ephemeral=st.commitment_ephemeral,
-                    existing_goal=st.active_goal,
                     now=ctx.percept.timestamp,
                     summary=self._fg_eligible_goal_summary(ctx, ex, st, st.out, st.commitment_isolated),
                 )
@@ -2156,7 +2148,7 @@ class CognitiveEngine:
                 ):
                     return None
                 st.active_goal = updated_goal
-                st.goal_created_here = st.goal_created_here or created
+                st.goal_created_here = created
                 self._fg_bind_goal_abort(ctx, st.active_goal)
                 if ctx.turn_abort.is_set():
                     return None
@@ -2186,6 +2178,13 @@ class CognitiveEngine:
         """
         # Bounded 1-step deeper thinking escalation
         if isinstance(st.out, EscalateThinkOutput):
+            # C8 decision 1: check the audience revision explicitly, as the recall pass does,
+            # rather than relying only on a reconfiguration aborting the turn.
+            if (
+                self.world_state.get_situation(ex.stream_target).audience_revision
+                != ex.output_sit.audience_revision
+            ):
+                return None
             deep_budget = ex.exec_role.thinking_budgets.get("complex", 768)
             st.exec_res = await self._deliberate_with_optional_stream(
                 stream_target=ex.stream_target,
@@ -2208,10 +2207,7 @@ class CognitiveEngine:
                 turn_abort=ctx.turn_abort,
                 now=ctx.percept.timestamp,
             )
-            esc_fence_ids = [
-                *st.broad_source_ids,
-                *([str(st.active_goal.goal_id)] if st.active_goal is not None else []),
-            ]
+            esc_fence_ids = list(st.broad_source_ids)
             if (
                 st.exec_res.aborted
                 or ctx.turn_abort.is_set()
@@ -2226,6 +2222,8 @@ class CognitiveEngine:
                 stage="executive_escalated_think",
                 payload={
                     "output": st.out.model_dump(mode="json"),
+                    "context_tainted": st.context_tainted,
+                    "taint_sources": list(st.taint_sources),
                     "ungrounded_claim": st.exec_res.ungrounded_claim_detected,
                     "streamed_chars": st.exec_res.streamed_chars,
                     "wall_ms": round(st.exec_res.wall_ms, 1),
@@ -2312,10 +2310,7 @@ class CognitiveEngine:
                     ]
                 )
             )
-            mem_fence_ids = [
-                *st.broad_source_ids,
-                *([str(st.active_goal.goal_id)] if st.active_goal is not None else []),
-            ]
+            mem_fence_ids = list(st.broad_source_ids)
             if self.privacy.any_parent_fenced(mem_fence_ids):
                 return None
 
@@ -2386,11 +2381,8 @@ class CognitiveEngine:
 
         # If Pass 2 STILL asks to escalate or request memory, clarify cleanly (hard-capped at <= 1!)
         if isinstance(st.out, (EscalateThinkOutput, RequestMoreMemoryOutput)):
-            fallback_goal_id = st.active_goal.goal_id if st.active_goal is not None else uuid4()
-            if st.active_goal is not None and not self.goals.has_open_confirmations(
-                st.active_goal.goal_id, now=ctx.percept.timestamp
-            ):
-                await self._update_goal_status(st.active_goal.goal_id, "completed")
+            # No goal exists here (only an escalating output reaches the fallback).
+            fallback_goal_id = uuid4()
             if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(st.broad_source_ids):
                 return None
             return await self.output.emit(
@@ -2480,9 +2472,15 @@ class CognitiveEngine:
                         break
                     current_goal = post_goal
 
-            if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(
+            # C8 decision 5a: once the batch has run, a stop or cancel that ends the turn before
+            # the reply still settles the goal from the outcomes (a CAS from an active status, so
+            # an explicit cancel is kept). A purge fence ends the turn without touching the goal.
+            batch_fenced = self.privacy.any_parent_fenced(
                 [*st.broad_source_ids, str(st.active_goal.goal_id)]
-            ):
+            )
+            if ctx.turn_abort.is_set() or batch_fenced:
+                if not batch_fenced:
+                    await self._fg_settle_goal_after_tools(ctx, st, outcomes)
                 return None
 
             # Use isolated receipt context if commitment was isolated away from NO_STORE broad window
@@ -2540,11 +2538,12 @@ class CognitiveEngine:
                 turn_abort=ctx.turn_abort,
                 now=ctx.percept.timestamp,
             )
-            if (
-                final_res.aborted
-                or ctx.turn_abort.is_set()
-                or self.privacy.any_parent_fenced([*receipt_source_ids, str(st.active_goal.goal_id)])
-            ):
+            receipt_fenced = self.privacy.any_parent_fenced(
+                [*receipt_source_ids, str(st.active_goal.goal_id)]
+            )
+            if final_res.aborted or ctx.turn_abort.is_set() or receipt_fenced:
+                if not receipt_fenced:
+                    await self._fg_settle_goal_after_tools(ctx, st, outcomes)
                 return None
 
             receipt_trace_ctx_ids = list(
@@ -2581,28 +2580,7 @@ class CognitiveEngine:
             if final_res.ungrounded_claim_detected is not None or reply_text is None:
                 reply_text = build_receipt_grounded_fallback(outcomes)
 
-            has_open_confs = self.goals.has_open_confirmations(
-                st.active_goal.goal_id, now=ctx.percept.timestamp
-            )
-            if (
-                outcomes
-                and all(o.pending_confirmation is None for o in outcomes)
-                and not has_open_confs
-                and any(o.action.state == ActionState.SUCCEEDED for o in outcomes)
-                and all(o.action.state != ActionState.OUTCOME_UNKNOWN for o in outcomes)
-            ):
-                await self._update_goal_status(st.active_goal.goal_id, "completed")
-            elif (
-                st.goal_created_here
-                and outcomes
-                and not has_open_confs
-                and all(o.pending_confirmation is None for o in outcomes)
-                and all(
-                    o.action.state in (ActionState.DENIED, ActionState.FAILED, ActionState.CANCELLED)
-                    for o in outcomes
-                )
-            ):
-                await self._update_goal_status(st.active_goal.goal_id, "cancelled")
+            await self._fg_settle_goal_after_tools(ctx, st, outcomes)
 
             # L1-P3: cancellation, purge or an audience change may land during the receipt trace
             # write. The outcome-based transition above is a CAS from an active status, so it
@@ -2824,6 +2802,40 @@ class CognitiveEngine:
             )
         return None
 
+    async def _fg_settle_goal_after_tools(
+        self, ctx: TurnContext, st: TurnState, outcomes: list[ToolExecutionOutcome]
+    ) -> None:
+        """
+        Outcome-based goal transition after a foreground tool batch: completed when some call
+        succeeded and none is of unknown outcome, cancelled when every call was denied, failed
+        or cancelled and the goal was created this turn; never while a confirmation is open.
+        Each is a CAS from an active status, so a cancelled or purged goal stays as it is.
+        """
+        if st.active_goal is None:
+            return
+        has_open_confs = self.goals.has_open_confirmations(
+            st.active_goal.goal_id, now=ctx.percept.timestamp
+        )
+        if (
+            outcomes
+            and all(o.pending_confirmation is None for o in outcomes)
+            and not has_open_confs
+            and any(o.action.state == ActionState.SUCCEEDED for o in outcomes)
+            and all(o.action.state != ActionState.OUTCOME_UNKNOWN for o in outcomes)
+        ):
+            await self._update_goal_status(st.active_goal.goal_id, "completed")
+        elif (
+            st.goal_created_here
+            and outcomes
+            and not has_open_confs
+            and all(o.pending_confirmation is None for o in outcomes)
+            and all(
+                o.action.state in (ActionState.DENIED, ActionState.FAILED, ActionState.CANCELLED)
+                for o in outcomes
+            )
+        ):
+            await self._update_goal_status(st.active_goal.goal_id, "cancelled")
+
     def _fg_bind_goal_abort(self, ctx: TurnContext, goal_obj: GoalRecord) -> None:
         self._turns.register_goal_abort(goal_obj.goal_id, ctx.turn_abort)
         live = self.goals.get_goal(goal_obj.goal_id)
@@ -2858,22 +2870,23 @@ class CognitiveEngine:
 
     async def _fg_observe_after_restricted_pass(
         self,
-            ctx: TurnContext,
-            ex: ExecutiveContext,
-            st: TurnState,
-            obs: ObserveOnlyOutput, restricted_label: InformationLabel
+        ctx: TurnContext,
+        ex: ExecutiveContext,
+        st: TurnState,
+        obs: ObserveOnlyOutput,
+        restricted_label: InformationLabel,
     ) -> None:
         """
         R-ISO1: a restricted commitment pass that decides `observe_only` is honored exactly as
         a fresh `observe_only` (no GoalRecord; authorized cancellations and watch proposals
-        only), labelled with the restricted context it was generated from. Goal creation is
-        deferred across escalation, so no goal can exist here; any that somehow does is closed
-        exactly as the escalation copies close one.
+        only), labelled with the restricted context it was generated from. No goal exists here:
+        goal creation is deferred across escalation (C8 decision 6 removed the unreachable
+        goal-completion branch).
         """
         await self._apply_cancel_handles(out=obs, handle_map=ex.handle_map, ident=ctx.ident)
         await self._register_watch_proposals(
             out=obs,
-            active_goal_id=st.active_goal.goal_id if st.active_goal is not None else None,
+            active_goal_id=None,
             percept=ctx.percept,
             ident=ctx.ident,
             vis_scope=ctx.vis_scope,
@@ -2881,14 +2894,6 @@ class CognitiveEngine:
             commitment_label=restricted_label,
             ephemeral=(ctx.is_ephemeral or not label_permits_persistence(restricted_label)),
         )
-        if (
-            st.active_goal is not None
-            and st.goal_created_here
-            and not self.goals.has_open_confirmations(
-                st.active_goal.goal_id, now=ctx.percept.timestamp
-            )
-        ):
-            await self._update_goal_status(st.active_goal.goal_id, "completed")
 
     # ------------------------------------------------------------------
     # Restricted Commitment Context & Anti-Rewrap Isolation (A2 / P2 / P3)
@@ -4778,7 +4783,11 @@ class CognitiveEngine:
             if jid != wctx.job_uuid
         ]
 
-        if isinstance(wd.out, ObserveOnlyOutput):
+        # C8 decision 3: an observe-only re-entry without a coding worker's verbatim block
+        # settles the goal silently. With one, it takes the tool-free path below, so the block is
+        # delivered after the same liveness and pre-emit checks and the goal settles as for
+        # observe-only (completed, or awaiting confirmation while confirmations are open).
+        if isinstance(wd.out, ObserveOnlyOutput) and wctx.verbatim_block is None:
             if not remaining_jobs:
                 next_obs_status: Literal["completed", "awaiting_confirmation"] = (
                     "awaiting_confirmation"
@@ -5020,7 +5029,8 @@ class CognitiveEngine:
             )
             return
 
-        # Tool-free worker re-entry reply (RespondOutput / ClarifyOutput / AskConfirmOutput)
+        # Tool-free worker re-entry reply (RespondOutput / ClarifyOutput / AskConfirmOutput, and
+        # ObserveOnlyOutput carrying a verbatim block)
         reply_text = self._extract_streamable_reply(wd.out)
         if reply_text is not None and wd.exec_res.ungrounded_claim_detected is not None:
             reply_text = build_receipt_grounded_fallback(())
@@ -5034,7 +5044,7 @@ class CognitiveEngine:
         has_open_confs = self.goals.has_open_confirmations(wctx.goal_id, now=wctx.now)
         if not remaining_jobs:
             next_tf_status: Literal["completed", "awaiting_confirmation", "active"]
-            if isinstance(wd.out, RespondOutput) and not has_open_confs:
+            if isinstance(wd.out, (RespondOutput, ObserveOnlyOutput)) and not has_open_confs:
                 next_tf_status = "completed"
             elif has_open_confs or isinstance(wd.out, AskConfirmOutput):
                 next_tf_status = "awaiting_confirmation"
