@@ -253,9 +253,17 @@ class OutputCoordinator:
         if entry.end_notified:
             return False
         entry.end_notified = True
-        for end_sink in self._stream_end_sinks:
-            await end_sink(stream_id, True)
+        await self._notify_stream_end(stream_id, True)
         return True
+
+    async def _notify_stream_end(self, stream_id: str, aborted: bool) -> None:
+        """Tell every stream-end sink; one that raises (a client gone away) is logged and
+        skipped, so it cannot abort the turn that owns the stream (P4-3)."""
+        for end_sink in self._stream_end_sinks:
+            try:
+                await end_sink(stream_id, aborted)
+            except Exception as exc:  # noqa: BLE001 - fail closed on adapter sink failure (P4-3)
+                logger.warning("Stream end sink failed for stream %s: %s", stream_id, exc)
 
     def register_sink(self, sink: OutputSink) -> None:
         self._sinks.append(sink)
@@ -396,8 +404,7 @@ class OutputCoordinator:
             self._world_state.set_output_active(stream_id, False)
 
         if popped_entry is None or not popped_entry.end_notified:
-            for end_sink in self._stream_end_sinks:
-                await end_sink(stream_id, aborted)
+            await self._notify_stream_end(stream_id, aborted)
 
     async def emit_stream_delta(
         self,
@@ -432,7 +439,15 @@ class OutputCoordinator:
                 if self._entry_violation(stream_id, entry) is not None:
                     await self._abort_active_entry(stream_id, entry)
                     return False
-            await sink(stream_id, delta)
+            try:
+                await sink(stream_id, delta)
+            except Exception as exc:  # noqa: BLE001 - fail closed on adapter sink failure (P4-3)
+                # Like a failed text sink: the reply is not delivered. Abort the stream so the
+                # deliberation ends as aborted and the turn settles its goal (P4-3).
+                logger.warning("Stream sink failed for stream %s: %s", stream_id, exc)
+                if entry is not None:
+                    await self._abort_active_entry(stream_id, entry)
+                return False
         return True
 
     def handle_speech_stop(self, stream_id: str) -> None:

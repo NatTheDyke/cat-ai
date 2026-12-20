@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `787 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Automated Health:** `793 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
 > **Audit Status:** **`HOLD`** at Pass 4 (December 19, 2026, fresh-eyes read-only, at `3268eb1`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 2 Low` (§7). Pass 4 confirmed every Pass 3 code finding and every refactor-found fix closed except a residual of `R-WK1`, and re-rated `R-TOP1` High.  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`) and `P4-2` (commit pending) are fixed. Open: `P4-3` (R-EXC1 producer), `P4-4` (file walk before the search deadline).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`) and `P4-3` / `R-EXC1` (commit pending) are fixed. Open: `P4-4` (file walk before the search deadline).  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -39,12 +39,12 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `R-OUT1` | Invariant-touching | Not yet audited | Fixed | `f7e561e` | `test_r_out1_*`; `tests/test_c1_delivery_authorization.py` |
 | `R-WK1` | Invariant-touching | Pass 4: partially closed | Fixed (D-I); the residual exits are fixed as `P4-2` | `af39f4e` (decision), `9978bc7` | `..._releases_goal` (4); `tests/test_c3_worker_goal_release.py` |
 | `R-RCP1` | Low | Not yet audited | Fixed | `e551e01` | `tests/test_c8_decisions.py` |
-| `R-EXC1` | Low | Pass 4: Low confirmed; a producer exists (`P4-3`) | **Recorded, not fixed** (§3.4) | `e551e01` (recorded) | baseline pin in `tests/test_c7_turn_phases.py` |
+| `R-EXC1` | Low | Pass 4: Low confirmed; a producer exists (`P4-3`) | Fixed with `P4-3` (§3.4) | `e551e01` (recorded), pending (fix) | baseline pin reversed in `tests/test_c7_turn_phases.py`; `tests/test_p4_3_turn_failure_settles_goal.py` |
 | `R-FN1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_fence_ownership.py` |
 | `R-PC1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_sweep_post_commit.py` |
 | `R-TOP1` / `P4-1` | **High** (re-rated by Pass 4) | Open (Pass 4) | Fixed (schema v6 reminder labels) | `5f5dbdd` | `tests/test_p4_1_reminder_provenance.py` (8) |
-| `P4-2` | Medium (invariant-touching) | Open (Pass 4) | Fixed (dropped jobs release their goal) | pending | `tests/test_p4_2_dropped_worker_release.py` (6) |
-| `P4-3` | Low | Open (Pass 4) | **Open** (§7; closes `R-EXC1`) | — | — |
+| `P4-2` | Medium (invariant-touching) | Open (Pass 4) | Fixed (dropped jobs release their goal) | `3cd0ff6` | `tests/test_p4_2_dropped_worker_release.py` (6) |
+| `P4-3` | Low | Open (Pass 4) | Fixed (stream sinks fail closed; turn-level settle; closes `R-EXC1`) | pending | `tests/test_p4_3_turn_failure_settles_goal.py` (6) |
 | `P4-4` | Low | Open (Pass 4) | **Open** (§7) | — | — |
 
 ---
@@ -131,10 +131,10 @@ File and line locations in §§2–3 are the audit evidence at the Pass 3 baseli
 
 ### 3.4 `[LOW]` `R-EXC1` — Exception in Foreground Dispatch Leaves the Goal `active`
 
-- **Status:** **Recorded, not fixed** (`e551e01`).
+- **Status:** **Fixed in C14 with `P4-3`** (recorded in `e551e01`; Pass 4 found a producer, a stream sink that raises, so it is no longer a crash path with no known producer).
 - **Location:** `StanceHandlers.dispatch` and its three handlers in `runtime/stance_handlers.py` (since C10; `CognitiveEngine._fg_dispatch` in C7–C9), called from `CognitiveEngine._handle_perception_and_executive`.
 - **Detail:** An unexpected exception raised after goal binding (for example while building or emitting the reply) propagates out of `handle_percept`. Turn and goal abort registrations are released in its `finally`, but the goal created or continued this turn stays `active` with no reply, and keeps appearing in `active_goals_block`. Worker re-entry is not affected: its outer `finally` releases the goal (R-WK1). Pinned as baseline by `tests/test_c7_turn_phases.py::test_exception_in_each_foreground_phase_propagates_and_releases_the_turn[dispatch]`.
-- **Disposition:** Recorded in C8 (decision 5) and not fixed in the refactor; it is a crash path with no known producer. A fix would settle or release the goal from a turn-level `finally`: cancel a goal created this turn that has no outcomes, and leave a continued goal as it was.
+- **Disposition:** Recorded in C8 (decision 5). Fixed in C14 with `P4-3` (§7): an exception that escapes a foreground phase now settles the goal created that turn, then propagates. The baseline pin is reversed (the goal is `cancelled`).
 
 ### 3.5 `[LOW]` `R-FN1` — A Rolled-Back Purge or Sweep Could Unfence an ID Another Flow Relied On
 
@@ -222,7 +222,7 @@ Each was reproduced deterministically before its fix. The plan's findings table 
 | `R-OUT1` | With two sinks, the first changed the audience roster mid-emission and the second still received the old private content. | Fixed `f7e561e`: `DeliveryAuthorization` re-validated before every sink. |
 | `R-WK1` | A roster change before submit, during a worker job or during re-entry left the goal in `awaiting_worker` with no job, permanently. | Fixed `9978bc7` under D-I: released to `active` with a version bump on every such exit and on restart. |
 | `R-RCP1` | A stop after the tool batch but before the receipt reply left a succeeded goal `active` with no reply. | Fixed `e551e01`. |
-| `R-EXC1` | An exception in foreground dispatch after goal binding leaves the goal `active`. | Recorded `e551e01`; not fixed (no known producer). |
+| `R-EXC1` | An exception in foreground dispatch after goal binding leaves the goal `active`. | Recorded `e551e01`; fixed with `P4-3` in C14 (§3.4, §7). |
 | `R-FN1` | A rolled-back sweep or purge unfenced an ID another in-flight flow relied on (two interleavings). | Fixed `b4d429d`. |
 | `R-PC1` | A failed post-commit step skipped the sweep's remaining RAM sync and checkpoint. | Fixed `b4d429d`. |
 | `R-TOP1` | Receipt prompts label stored reminder text by the call, not its source. | Re-rated High by Pass 4; fixed as `P4-1` (§3.7). |
@@ -251,8 +251,8 @@ Run by an independent agent with a clean context, against `refactor/phase2-runti
 | ID | Severity | Finding | Disposition |
 | :--- | :--- | :--- | :--- |
 | `P4-1` | High | `R-TOP1` re-rated (§3.7): guest-derived reminder text laundered through receipts into untainted prompts and outlived its retention. | Fixed (§3.7; `5f5dbdd`). |
-| `P4-2` | Medium (invariant-touching: I-07, D-I) | A source in a worker job's hand-off label is forgotten while the job runs. `WorkerRunner` then suppresses the completion, or the re-entry claim fails before the `finally` that releases the goal, and the goal stays `awaiting_worker`. This predates the R-WK1 fix. | Fixed (commit pending), see below. |
-| `P4-3` | Low | A stream sink that raises (a disconnecting client) after the tools ran leaves the goal `active` with no reply: a real producer for `R-EXC1`. | Open. Fix: stream sinks fail closed like text sinks, and the goal is settled from a turn-level `finally`. |
+| `P4-2` | Medium (invariant-touching: I-07, D-I) | A source in a worker job's hand-off label is forgotten while the job runs. `WorkerRunner` then suppresses the completion, or the re-entry claim fails before the `finally` that releases the goal, and the goal stays `awaiting_worker`. This predates the R-WK1 fix. | Fixed (`3cd0ff6`), see below. |
+| `P4-3` | Low | A stream sink that raises (a disconnecting client) after the tools ran leaves the goal `active` with no reply: a real producer for `R-EXC1`. | Fixed (commit pending), see below; closes `R-EXC1`. |
 | `P4-4` | Low | `search_code` and `list_files` walk the whole dev root before the 2 s deadline starts (15 s on a 232k-file root). This predates C4. | Open. Fix: check the deadline during the walk. |
 
 **`P4-2` fix.** The fix covers three exits. The audit named two, and the third was found while reproducing them.
@@ -274,6 +274,24 @@ Run by an independent agent with a clean context, against `refactor/phase2-runti
   
   On the pre-fix code the three exit tests fail with the goal in `awaiting_worker`, and the auditor's reproduction passes on the fix.
 - **Mutations:** 6 of 8 caught. The two survivors are unreachable: a consumed-job guard, now removed as redundant, and the job-version pin. A goal in `awaiting_worker` with no job exists only inside a turn that holds the stream lock the release waits for, so the pin cannot be reached; it stays as the documented contract.
+
+**`P4-3` fix (closes `R-EXC1`).**
+- **Sinks fail closed:** stream sinks and stream-end sinks now fail closed, as text sinks already did. A failure is logged and the stream is aborted, so the coordinator refuses later chunks and the end sinks hear one aborted end. The deliberation then ends as aborted, and the receipt path settles the goal from its tool outcomes, as for any stopped receipt (`R-RCP1`).
+- **Turn-level settle:** an exception that still escapes a foreground phase runs `StanceHandlers.settle_goal_after_failed_turn` from the turn, then propagates:
+  - A goal created that turn is settled by its tool outcomes if a tool ran, and cancelled otherwise.
+  - An `awaiting_worker` goal with no job is released (R-WK1).
+  - A goal awaiting confirmation is left to the confirmation flow.
+  - A goal continued from an earlier turn is left as it was.
+- **Regressions:** `tests/test_p4_3_turn_failure_settles_goal.py` (6 tests):
+  - the Pass 4 scenario, where the goal completes and nothing raises;
+  - a failing stream-end sink;
+  - an error after a tool ran, which completes the goal and still propagates;
+  - a continued goal left `active`;
+  - an error before submit, which releases the `awaiting_worker` goal;
+  - the coordinator closing a failed stream itself.
+  
+  On the pre-fix code four of them fail; the continued-goal guard passes on both. The `R-EXC1` baseline pin in `tests/test_c7_turn_phases.py` is reversed from `active` to `cancelled`.
+- **Mutations:** 7 of 8 caught. The survivor is the open-confirmation guard on the cancel. It is reachable only if an error lands inside the registry after it creates a confirmation and before the call returns, so it stays as a defensive check.
 
 **Backlog** (does not affect the verdict):
 - The API-change list in §6 omits several additive keyword arguments: `emit(abort_event, efference_restrictions)`, `update_status(from_statuses)` and others.

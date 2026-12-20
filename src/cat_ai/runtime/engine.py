@@ -789,19 +789,27 @@ class CognitiveEngine:
             turn_abort=turn_abort,
         )
         st = TurnState()
-        perc = await self._perception.run(ctx)
-        if not isinstance(perc, PerceptionResult):
-            return perc
-        ex = await self._executive_turn.first_pass(ctx, perc, st)
-        if not isinstance(ex, ExecutiveContext):
-            return ex
-        result = await self._executive_turn.resolve_commitment(ctx, perc, ex, st)
-        if result is not CONTINUE_TURN:
-            return result
-        result = await self._executive_turn.second_pass(ctx, perc, ex, st)
-        if result is not CONTINUE_TURN:
-            return result
-        return await self._stances.dispatch(ctx, perc, ex, st)
+        try:
+            perc = await self._perception.run(ctx)
+            if not isinstance(perc, PerceptionResult):
+                return perc
+            ex = await self._executive_turn.first_pass(ctx, perc, st)
+            if not isinstance(ex, ExecutiveContext):
+                return ex
+            result = await self._executive_turn.resolve_commitment(ctx, perc, ex, st)
+            if result is not CONTINUE_TURN:
+                return result
+            result = await self._executive_turn.second_pass(ctx, perc, ex, st)
+            if result is not CONTINUE_TURN:
+                return result
+            return await self._stances.dispatch(ctx, perc, ex, st)
+        except Exception:
+            # P4-3 / R-EXC1: settle the goal this turn created, then let the error propagate.
+            try:
+                await self._stances.settle_goal_after_failed_turn(ctx, st)
+            except Exception:
+                logger.exception("Settling the goal after a failed turn also failed")
+            raise
 
     # ------------------------------------------------------------------
     # Compatibility delegates pinned by the C0 facade contract (C5 / C10)

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
     from cat_ai.config import RoleModelConfig
     from cat_ai.executive.planner import ExecutiveCallResult
+    from cat_ai.mcp.registry import ToolExecutionOutcome
     from cat_ai.memory.merger import MemoryQueryContext, MergedMemoryPacket
     from cat_ai.memory.sqlite_store import SourceAnchor
     from cat_ai.perception.identity import ResolvedIdentity
@@ -197,6 +198,7 @@ class TurnState:
         "request_summary",
         "safe_default_summary",
         "taint_sources",
+        "tool_outcomes",
     )
 
     # Deliberation context (rebuilt by a memory escalation).
@@ -222,6 +224,8 @@ class TurnState:
     commitment_ephemeral: bool
     active_goal: GoalRecord | None
     goal_created_here: bool
+    # The foreground tool batch's outcomes so far, for the turn-level settle (P4-3, R-EXC1).
+    tool_outcomes: list[ToolExecutionOutcome]
 
 
 @dataclass(frozen=True)

@@ -158,6 +158,7 @@ class StanceHandlers:
         """`ExecuteToolsOutput` with a bound goal (`dispatch` checked both)."""
         assert isinstance(st.out, ExecuteToolsOutput) and st.active_goal is not None
         outcomes: list[ToolExecutionOutcome] = []
+        st.tool_outcomes = outcomes
         current_goal = st.active_goal
         for call in st.out.direct_tool_calls:
             if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(
@@ -551,6 +552,34 @@ class StanceHandlers:
                 efference_restrictions=eff_restrictions,
             )
         return None
+
+    async def settle_goal_after_failed_turn(self, ctx: TurnContext, st: TurnState) -> None:
+        """
+        P4-3 / R-EXC1: a foreground phase raised after this turn bound a goal. A goal continued
+        from an earlier turn is left as it was. A goal created this turn is settled as the
+        aborted-receipt path settles it: by its tool outcomes if a tool ran, otherwise
+        cancelled. If it is `awaiting_worker` it is released (R-WK1) unless a job was attached.
+        A goal awaiting confirmation is left to the confirmation flow. Every transition is a
+        CAS, so a goal already cancelled, purged or moved on stays as it is.
+        """
+        goal = getattr(st, "active_goal", None)
+        if goal is None or not getattr(st, "goal_created_here", False):
+            return
+        live = self.goals.get_goal(goal.goal_id)
+        if live is None:
+            return
+        if live.status == "awaiting_worker":
+            await self._release_stranded_worker_goal(
+                goal.goal_id, expected_version=live.goal_version, now=ctx.percept.timestamp
+            )
+            return
+        if live.status != "active":
+            return
+        outcomes: list[ToolExecutionOutcome] = getattr(st, "tool_outcomes", [])
+        if outcomes:
+            await self.settle_goal_after_tools(ctx, st, outcomes)
+        elif not self.goals.has_open_confirmations(goal.goal_id, now=ctx.percept.timestamp):
+            await self._update_goal_status(goal.goal_id, "cancelled")
 
     async def settle_goal_after_tools(
         self, ctx: TurnContext, st: TurnState, outcomes: list[ToolExecutionOutcome]

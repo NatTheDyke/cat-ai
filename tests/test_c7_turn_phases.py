@@ -430,15 +430,15 @@ FOREGROUND_FAILURES: dict[str, tuple[list[dict[str, Any]], tuple[_Target, str], 
         ("memory_merger", "escalate_recall"),
         _effects(calls=1, traces=[*BASE, "executive_plan:request_more_memory"]),
     ),
-    # The goal was created and bound before dispatch failed; it is left active, unreplied.
+    # The goal was created and bound before dispatch failed. Reversed in C14 (P4-3, R-EXC1):
+    # the turn-level settle cancels it, since no tool ran; it was left active, unreplied.
     "dispatch": (
         [_CREATE],
         (stance_handlers, "extract_streamable_reply"),
         _effects(
             calls=1,
             traces=[*BASE, "executive_plan:respond"],
-            goals=[(ROOM, "active", "C0 topic", "alice")],
-            ram_goals=[(ROOM, "active")],
+            goals=[(ROOM, "cancelled", "C0 topic", "alice")],
         ),
     ),
 }

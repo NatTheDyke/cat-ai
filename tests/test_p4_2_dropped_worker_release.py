@@ -66,6 +66,7 @@ class _Rig:
             slot2=[self.worker_spec],
         )
         self.emitted: list[str] = []
+        self.turn_error: BaseException | None = None
 
     async def pause(self) -> None:
         self.paused.set()
@@ -103,7 +104,10 @@ class _Rig:
             assert goal.status == "awaiting_worker"
             await while_paused(engine)
             self.release.set()
-            await asyncio.wait_for(turn, timeout=10)
+            try:
+                await asyncio.wait_for(turn, timeout=10)
+            except Exception as exc:  # noqa: BLE001 - recorded for the caller to check
+                self.turn_error = exc
             await asyncio.wait_for(engine.wait_idle(), timeout=10)
             stored = await engine.store.get_goal(goal.goal_id)
             ram = engine.goals.get_goal(goal.goal_id)
