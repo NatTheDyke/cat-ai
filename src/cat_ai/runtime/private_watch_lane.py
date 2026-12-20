@@ -118,6 +118,15 @@ class PrivateWatchLane:
             obs_label = owner_scoped_observation_label(percept_label, owner_pid)
             if not label_permitted_for_audience(obs_label, dm_allowed_scopes):
                 continue
+            # P4H-1: a watch whose label the DM may not show (e.g. it also carries the scope of
+            # the channel it came from) is left out, so the rest are still nudged.
+            owner_watches = [
+                w
+                for w in owner_watches
+                if label_permitted_for_audience(label_from_watch_item(w), dm_allowed_scopes)
+            ]
+            if not owner_watches:
+                continue
             watch_labels = [label_from_watch_item(w) for w in owner_watches]
             nudge_label = combine_labels([obs_label, *watch_labels], retention_class="derived")
             dm_ephemeral = (
@@ -263,6 +272,16 @@ class PrivateWatchLane:
                 allowed_scopes=dm_allowed_scopes,
                 now=percept.timestamp,
             )
+
+            # P4H-1: only the watches the DM bundle admitted may reach the prompt (the matched
+            # note), the goal summary or the goal's lineage. A dropped watch's text has no label
+            # in this bundle, so it would be stored and rendered without it.
+            admitted_watch_ids = {
+                f.fragment_id for f in dm_bundle.fragments if f.kind == "watch_item"
+            }
+            owner_watches = [w for w in owner_watches if str(w.watch_id) in admitted_watch_ids]
+            if not owner_watches:
+                continue
 
             dm_ephemeral = (
                 is_ephemeral
