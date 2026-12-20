@@ -24,7 +24,7 @@ flowchart LR
     S1["1. Fix H1-P3 (High)<br/>Untrusted Goal Sweep &<br/>Restart Taint Rehydration"] --> S4
     S2["2. Fix M1-P3 (Medium)<br/>Linear-Time RE2 (or AST Cap)<br/>in dev_readonly.py"] --> S4
     S3["3. Fix L1-P3 (Low)<br/>Post-Trace turn_abort Check<br/>in engine.py"] --> S4
-    S4["4. Regression Gate<br/>pytest -W error (840 green)<br/>+ ruff check clean<br/>+ C13 architect diff sign-off"] --> S5
+    S4["4. Regression Gate<br/>pytest -W error (845 green)<br/>+ ruff check clean<br/>+ C13 architect diff sign-off"] --> S5
     S5["5. Idle-GPU P2-10 Refresh (L2-P3)<br/>cat-ai-probes vram slot2_contention<br/>(when desktop VRAM < 3 GiB)"] --> S6
     S6["6. Pass 4 Fresh-Eyes Sign-Off<br/>Verdict: EXIT RECOMMENDED<br/>(0 Critical / 0 High / 0 Inv. Medium)"] --> S7
     S7["7. Commit & Push Phase 2<br/>Unlock Phase 3"]
@@ -57,7 +57,7 @@ Steps 1–3 were carried out by the Phase 2 runtime refactor ([phase2_runtime_re
   - **Required change:** Re-check `turn_abort.is_set()` and `privacy.any_parent_fenced(...)` immediately after `record_trace(stage="executive_receipt_reply")` and before `self.output.emit(...)`.
 
 - [x] **Step 4 — Automated Regression & Lint Gate**
-  - Run `.venv/bin/pytest -W error -q` -> **100% pass, 0 warnings**. *Current: `840 passed`.*
+  - Run `.venv/bin/pytest -W error -q` -> **100% pass, 0 warnings**. *Current: `845 passed`.*
   - Run `.venv/bin/ruff check src tests tools` -> **`All checks passed!`**. *Current: clean.*
   - Architect diff sign-off (`0` spec drift, `0` §14 scope creep). *Done: C13 (`3268eb1`).*
 
@@ -73,7 +73,8 @@ Steps 1–3 were carried out by the Phase 2 runtime refactor ([phase2_runtime_re
   - **Re-run 3 (December 20, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7.3](OUTSTANDING_ISSUES.md#73-pass-4-re-run-3--december-20-2026)). One High, `P4D-1`, is fixed (`4ceae6d`).
   - **Label-class sweep (author, December 20, 2026)** ([OUTSTANDING_ISSUES.md §7.4](OUTSTANDING_ISSUES.md#74-label-class-sweep-author-before-the-next-re-run--december-20-2026)): four more sites fixed (`2121756`).
   - **Re-run 4 (December 20, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7.5](OUTSTANDING_ISSUES.md#75-pass-4-re-run-4--december-20-2026)). `P4E-1` (High) and `P4E-2` (invariant-touching Medium) are fixed (`6503122`).
-  - **Re-run 5 (December 20, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7.6](OUTSTANDING_ISSUES.md#76-pass-4-re-run-5--december-20-2026)). `P4F-1` (High), `P4F-2` and `P4F-3` (invariant-touching Mediums) are fixed. Still to do: a further fresh re-run.
+  - **Re-run 5 (December 20, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7.6](OUTSTANDING_ISSUES.md#76-pass-4-re-run-5--december-20-2026)). `P4F-1` (High), `P4F-2` and `P4F-3` (invariant-touching Mediums) are fixed (`65a0737`).
+  - **Re-run 6 (December 20, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7.7](OUTSTANDING_ISSUES.md#77-pass-4-re-run-6--december-20-2026)). `P4G-2` (High) and `P4G-1` (invariant-touching Medium) are fixed. Still to do: a further fresh re-run.
   - Run a read-only fresh-eyes Auditor pass verifying `H1-P3`, `M1-P3`, `L1-P3`, `L2-P3`, the refactor-found fixes (`R-ISO1`, `R-IF1`, `R-IF2`, `R-OUT1`, `R-WK1`, `R-RCP1`, `R-FN1`, `R-PC1`), the open residuals (`R-EXC1`, `R-TOP1`), and full repository non-regression.
   - **Required verdict:** **`EXIT RECOMMENDED`** (`0 Critical · 0 High`, `0` invariant-touching `Medium`s).
 

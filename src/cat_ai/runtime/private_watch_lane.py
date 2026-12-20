@@ -352,8 +352,15 @@ class PrivateWatchLane:
             if not reply_text:
                 continue
 
-            # Bind nudge goal cleanly to triggering percept + matched watch sources (NOT arbitrary room history!)
-            dm_goal_parents = tuple(dict.fromkeys(owner_watch_src_ids))
+            # Bind the nudge goal to the triggering percept, the matched watches' sources and
+            # (P4G-2) every source of the label it is stored under: its summary is model text
+            # written from that whole bundle (room turns included), so the purge and the
+            # retention sweep must reach it through any of them.
+            dm_goal_parents = tuple(
+                dict.fromkeys(
+                    (*owner_watch_src_ids, *dm_bundle.effective_label.source_ids)
+                )
+            )
             dm_goal = await self.goals.create_goal(
                 stream_id=dm_stream,
                 owner_person_id=owner_pid,

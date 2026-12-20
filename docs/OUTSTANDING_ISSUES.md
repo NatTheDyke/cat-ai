@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes through `22def44`) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `840 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
-> **Audit Status:** **`HOLD`** at the fifth Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `6503122`): `0 Critical · 1 High · 2 Medium (invariant-touching) · 0 Low` (§7.6). It confirmed every earlier finding closed except that `P4E-1` and `P4E-2` were only partly closed, and found `P4F-1` to `P4F-3`. The fourth re-run (at `2121756`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4E-1`, `P4E-2`, §7.5); the third re-run (at `97881e2`) was `HOLD` with `1 High` (`P4D-1`, §7.3); the second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, a label-class sweep followed (§7.4, `2121756`), the fourth re-run's `P4E-1` and `P4E-2` are fixed (`6503122`), and the fifth re-run's `P4F-1` to `P4F-3` are fixed (commit pending). A further fresh Pass 4 re-run is next.  
+> **Automated Health:** `845 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Audit Status:** **`HOLD`** at the sixth Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `65a0737`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 0 Low` (§7.7). It confirmed every earlier finding closed except `P4F-2` on the observe-only path, and found `P4G-1` and `P4G-2` (both missing lineage links). The fifth re-run (at `6503122`) was `HOLD` with `1 High · 2 Medium (invariant-touching)` (`P4F-1` to `P4F-3`, §7.6); the fourth re-run (at `2121756`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4E-1`, `P4E-2`, §7.5); the third re-run (at `97881e2`) was `HOLD` with `1 High` (`P4D-1`, §7.3); the second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, a label-class sweep followed (§7.4, `2121756`), the fourth re-run's `P4E-1` and `P4E-2` are fixed (`6503122`), the fifth re-run's `P4F-1` to `P4F-3` are fixed (`65a0737`), and the sixth re-run's `P4G-1` and `P4G-2` are fixed (commit pending). A further fresh Pass 4 re-run is next.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -52,9 +52,11 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `P4D-1` | **High** | Open (Pass 4 re-run 3) | Fixed (reminder scope and delivery follow every scope of its label) | `4ceae6d` | `tests/test_p4d_1_reminder_visibility.py` (5) |
 | `P4E-1` | **High** | Open (Pass 4 re-run 4) | Fixed (an ungrounded commitment counts narrower content in view; widened by `P4F-2`) | `6503122` | `tests/test_p4e_1_ungrounded_private_paraphrase.py` (4 since `P4F-2`) |
 | `P4E-2` | Medium (invariant-touching) | Open (Pass 4 re-run 4) | Fixed (a trusted reminder outlives its request's raw retention; I-10 outcome; no-restart path in `P4F-3`) | `6503122` | `tests/test_p4e_2_reminder_retention.py` (6) |
-| `P4F-1` | **High** | Open (Pass 4 re-run 5) | Fixed (a watch's predicate is grounded as well as its value) | pending | `tests/test_p4f_1_watch_predicate.py` (4) |
-| `P4F-2` | Medium (invariant-touching) | Open (Pass 4 re-run 5) | Fixed (an ungrounded commitment takes every source in view) | pending | `tests/test_p4f_2_paraphrase_lineage.py` (5) |
-| `P4F-3` | Medium (invariant-touching) | Open (Pass 4 re-run 5) | Fixed (a source past retention no longer binds a labelled reminder, swept or not) | pending | `tests/test_p4f_3_reminder_no_restart.py` (2) |
+| `P4F-1` | **High** | Open (Pass 4 re-run 5) | Fixed (a watch's predicate is grounded as well as its value) | `65a0737` | `tests/test_p4f_1_watch_predicate.py` (4) |
+| `P4F-2` | Medium (invariant-touching) | Open (Pass 4 re-run 5) | Fixed (an ungrounded commitment takes every source in view; observe-only watches in `P4G-1`) | `65a0737` | `tests/test_p4f_2_paraphrase_lineage.py` (5) |
+| `P4F-3` | Medium (invariant-touching) | Open (Pass 4 re-run 5) | Fixed (a source past retention no longer binds a labelled reminder, swept or not) | `65a0737` | `tests/test_p4f_3_reminder_no_restart.py` (2) |
+| `P4G-1` | Medium (invariant-touching) | Open (Pass 4 re-run 6) | Fixed (a watch is linked to, fenced and evicted by its label's sources) | pending | `tests/test_p4g_1_watch_label_lineage.py` (3) |
+| `P4G-2` | **High** | Open (Pass 4 re-run 6) | Fixed (the private-watch DM goal is linked to its label's sources) | pending | `tests/test_p4g_2_dm_goal_lineage.py` (2) |
 
 ---
 
@@ -544,9 +546,9 @@ Run by another new independent agent with a clean context, against `6503122`; th
 
 | ID | Severity | Finding | Disposition |
 | :--- | :--- | :--- | :--- |
-| `P4F-1` | High (same class as `P4E-1`; §6.1 item 1, I-02, I-04) | A watch item's stored description is `predicate: value`, but the `MEDIUM-2` grounding check looked only at the value. A predicate paraphrasing Alice's private recall skipped the fallback, so the watch was stored as `stream:<channel>` with a clean channel label. Once Bob (household) joined, it appeared in his turn's Stage 1/2 prompt. Predates C14. | Fixed (commit pending), see below. |
-| `P4F-2` | Medium (invariant-touching; I-02, I-08; acceptance matrix "No-overlap paraphrase retains prior dependencies") | `P4E-1` counted only content in view that was narrower than the commitment context (visibility, capture or taint). A no-overlap paraphrase of a clean, same-scope recall that the assistant had quoted back kept neither the recall's lineage nor its expiry. After the fact was purged, the reminder and goal summary paraphrasing it survived. Predates C14. | Fixed (commit pending; the architect chose the option), see below. |
-| `P4F-3` | Medium (invariant-touching; I-07; `P4E-2` not closed without a restart) | The `P4E-2` fix ignored only *tombstoned* sources at delivery, but the retention sweep runs only at engine start. In a process that stayed up past day 90, the request's STM row was live with a past `retention_expires_at`. The delivered copy expired at birth and the household reminder was recorded `failed`. | Fixed (commit pending), see below. |
+| `P4F-1` | High (same class as `P4E-1`; §6.1 item 1, I-02, I-04) | A watch item's stored description is `predicate: value`, but the `MEDIUM-2` grounding check looked only at the value. A predicate paraphrasing Alice's private recall skipped the fallback, so the watch was stored as `stream:<channel>` with a clean channel label. Once Bob (household) joined, it appeared in his turn's Stage 1/2 prompt. Predates C14. | Fixed (`65a0737`), see below. |
+| `P4F-2` | Medium (invariant-touching; I-02, I-08; acceptance matrix "No-overlap paraphrase retains prior dependencies") | `P4E-1` counted only content in view that was narrower than the commitment context (visibility, capture or taint). A no-overlap paraphrase of a clean, same-scope recall that the assistant had quoted back kept neither the recall's lineage nor its expiry. After the fact was purged, the reminder and goal summary paraphrasing it survived. Predates C14. | Fixed (`65a0737`; the architect chose the option), see below. |
+| `P4F-3` | Medium (invariant-touching; I-07; `P4E-2` not closed without a restart) | The `P4E-2` fix ignored only *tombstoned* sources at delivery, but the retention sweep runs only at engine start. In a process that stayed up past day 90, the request's STM row was live with a past `retention_expires_at`. The delivered copy expired at birth and the household reminder was recorded `failed`. | Fixed (`65a0737`), see below. |
 
 **`P4F-1` fix.** A watch proposal's predicate and value are both grounded, each separately: one joined string makes cross-field word pairs that appear in neither field.
 - **Regressions:** `tests/test_p4f_1_watch_predicate.py` (4 tests):
@@ -587,5 +589,52 @@ The auditor's three reproduction files (8 tests) pass on the fix.
 - `reminder_storage_label` drops every trusted expiry, not only the request's raw retention: for example a recalled household belief's 365-day bound. A purge still reaches the reminder through its lineage, but the fact simply expiring does not. Put to the architect to confirm the scope of the `P4E-2` decision.
 - Public watch fragments count toward the broad bundle's label but are never rendered in the Executive prompt. This over-labels; it leaks nothing.
 - The `§7.5` item on `label_narrows` comparing expiry no longer applies: `P4F-2` folds expiry in.
+- The earlier runs' backlog is still open.
+
+**Commit:** `65a0737`.
+
+### 7.7 Pass 4 Re-Run 6 — December 20, 2026
+
+Run by another new independent agent with a clean context, against `65a0737`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 1 High · 1 Medium (invariant-touching) · 0 Low`.
+
+**Closed:**
+- The Pass 3 findings (and `L2-P3` consistent with its recorded data), every refactor-found fix, `P4-1` to `P4-4`, `P4B-1`, `P4C-1`, `P4C-2`, `P4D-1` and the four sweep fixes.
+- `P4E-1`, `P4E-2`, `P4F-1` and `P4F-3`. `P4F-2` for reminders, goals and watches with a goal; its observe-only path is `P4G-1`.
+- No schema, API or scope drift.
+
+Both findings have one root cause, which predates C14: a stored copy whose label records its sources, with no derivation edge to them. So the purge and the retention sweep, which follow edges, did not reach it. `P4B-1` added the edges for reminders, and goal ops add them for foreground goals; two stores were missed. The §7.4 sweep had checked the DM goal's label but not its lineage.
+
+| ID | Severity | Finding | Disposition |
+| :--- | :--- | :--- | :--- |
+| `P4G-1` | Medium (invariant-touching; I-08, I-02; `P4F-2` not closed on the observe-only path) | A watch was linked only to its request and its goal. An `observe_only` turn has no goal, so a watch paraphrasing a fact the assistant had quoted back recorded the fact in its label but had no edge to it. After `purge_events([fact])`, the watch stayed in SQLite and in RAM, and its text reached the next turn's prompt. | Fixed (commit pending), see below. |
+| `P4G-2` | High (same class as `H1-P3` and `P4-1`; §7.3 Decision 1, I-08, I-02) | The private watch lane stored its DM goal under the whole DM bundle's label (room window turns included) but linked it only to the triggering percept and the matched watches' sources. Its summary is model text. After Bob's room turn was purged, the goal stayed active, and after a restart (fence gone) it was rendered into Alice's DM prompts. A guest's text copied into the summary outlived the guest's 7-day retention: at day 9 the sweep and WAL checkpoint left the canary bytes in the database. | Fixed (commit pending), see below. |
+
+**`P4G-1` fix.** A watch is linked to every source its label records, as a reminder is: derivation edges by node kind, the purge fence checked over them, and RAM eviction when any of them is purged.
+- **Regressions:** `tests/test_p4g_1_watch_label_lineage.py` (3 tests):
+  - the auditor's scenario: the observe-only watch is purged with the fact, in SQLite, RAM and later prompts;
+  - a control: a watch with a goal is purged too;
+  - a watch is linked to, evicted by and fenced by its label's sources.
+
+  On the pre-fix code the defect test and the unit test fail; the control passes.
+- **Mutations:** 3 of 3 caught.
+
+**`P4G-2` fix.** The DM goal's parents are the matched watches' sources and every source of the label it is stored under, as foreground goals pass their commitment parents.
+- **Regressions:** `tests/test_p4g_2_dm_goal_lineage.py` (2 tests):
+  - the DM goal is purged with the room turn it paraphrased, and nothing of it is rendered after a restart;
+  - a guest's text copied into the DM goal is gone, bytes included, after the guest's 7-day retention.
+
+  On the pre-fix code both fail.
+- **Mutations:** 1 of 1 caught.
+
+The auditor's purge and guest-retention reproductions pass on the fix.
+
+**Put to the architect, not fixed.** The auditor's second `P4G-1` reproduction lets the recalled fact reach its *own* expiry (a 30-day bound) instead of being purged. After the sweep, the observe-only watch's row is still stored with its label expired, so it is dead but its text remains. The `P6-MED-1` handoff covers expired STM sources, not a fact's own bound, and the sweep wipes descendants only of untrusted expiring roots. This is the same open question as the `§7.6` backlog item for reminders: whether a commitment derived from a trusted fact outlives the fact's own expiry. Reminders currently do (`P4E-2`); watches are kept but unusable.
+
+**Backlog** (does not affect the verdict):
+- A watch's label expiry is handed off only by the sweep, which runs at start-up. In a process that stays up, a watch likely stops matching after expiry. This is the watch analogue of `P4F-3`. Not reproduced.
+- `claim_reminder_due` refuses a reminder whose `source_event_id` row is tombstoned and records no outcome. It relies on the sweep having cleared that ID first.
+- `resume_stream_playback` re-claims reminders already `due` (DUE→DUE), which could double-deliver one in flight. Not reproduced.
 - The earlier runs' backlog is still open.
 

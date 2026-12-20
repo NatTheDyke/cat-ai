@@ -102,10 +102,24 @@ class AttentionAgendaManager:
                     )
                     item = item.model_copy(update={"created_at": stamped_created})
 
+                # P4G-1: the watch also derives from its label's own sources (a recalled fact the
+                # assistant quoted back, folded in by P4F-2), so the purge and the retention
+                # sweep reach it through them, as for a reminder (P4B-1).
+                direct_ids = {
+                    str(item.watch_id),
+                    str(item.source_goal_id) if item.source_goal_id else "",
+                    str(item.source_event_id) if item.source_event_id else "",
+                }
+                label_parents = [
+                    sid
+                    for sid in dict.fromkeys(item.label.source_ids if item.label else ())
+                    if sid and sid not in direct_ids
+                ]
                 fenced_ids = [
                     str(item.watch_id),
                     str(item.source_goal_id) if item.source_goal_id else None,
                     str(item.source_event_id) if item.source_event_id else None,
+                    *label_parents,
                 ]
                 if self._store.is_fenced(fenced_ids):
                     self._items.pop(item.watch_id, None)
@@ -144,6 +158,15 @@ class AttentionAgendaManager:
                         child_id=str(item.watch_id),
                         child_kind="watch_item",
                     )
+                if label_parents:
+                    kinds = await self._store.classify_node_kinds(label_parents)
+                    for pid in label_parents:
+                        await self._store.add_derivation_edge(
+                            parent_id=pid,
+                            parent_kind=kinds.get(pid, "short_term_event"),
+                            child_id=str(item.watch_id),
+                            child_kind="watch_item",
+                        )
 
                 evicted_concurrently = any(
                     fid in self._pending_evictions for fid in fenced_ids if fid
@@ -294,6 +317,8 @@ class AttentionAgendaManager:
                 and (
                     (w.source_event_id is not None and str(w.source_event_id) in purged_ids)
                     or (w.source_goal_id is not None and str(w.source_goal_id) in purged_ids)
+                    # P4G-1: or any source its label records.
+                    or (w.label is not None and any(s in purged_ids for s in w.label.source_ids))
                 )
             )
         ]

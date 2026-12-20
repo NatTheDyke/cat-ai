@@ -1,7 +1,7 @@
 # `cat-ai` — As-Built Subsystem Architecture, Layouts & Behavioral Reference
 
 > **Specification Baseline:** Normative v2.3 ([ARCHITECTURE.md](ARCHITECTURE.md))  
-> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 7` since Phase 2 C14 (P4-1 reminder labels in v6, P4B-1 confirmation labels in v7), 58 Python source modules (excluding `__init__.py`) across 16 packages, 67 test files / `840` tests)  
+> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 7` since Phase 2 C14 (P4-1 reminder labels in v6, P4B-1 confirmation labels in v7), 58 Python source modules (excluding `__init__.py`) across 16 packages, 69 test files / `845` tests)  
 > **Hardware Target:** Profile A Default — Single NVIDIA RTX 4090 (`24.00 GiB`) running `Qwen3-30B-A3B-Q4_K_M` on `/usr/bin/llama-server` across 3 pinned unified-KV slots (`id_slot = 0, 1, 2`) + CPU-only `BAAI/bge-small-en-v1.5` ONNX embeddings (`0.00 GiB` VRAM)  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
