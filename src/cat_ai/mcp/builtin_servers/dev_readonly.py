@@ -21,6 +21,7 @@ import re
 import stat
 import time
 import warnings
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,25 @@ _MAX_MATCH_LINE_CHARS: int = 300
 # RE2 memory budget for one compiled search pattern (RE2's own default, stated explicitly).
 # A pattern whose program does not fit is rejected at compile time.
 _RE2_MAX_MEM: int = 8 * 1024 * 1024
+
+
+class _WalkDeadline:
+    """
+    P4-4: one monotonic deadline shared by a tool's directory walk and its scan, so walking a
+    large tree counts against the same bound as reading it. `passed()` latches: once it has
+    reported the deadline, `hit` stays true and the caller reports `truncated`.
+    """
+
+    __slots__ = ("at", "hit")
+
+    def __init__(self, seconds: float) -> None:
+        self.at = time.monotonic() + seconds
+        self.hit = False
+
+    def passed(self) -> bool:
+        if not self.hit and time.monotonic() >= self.at:
+            self.hit = True
+        return self.hit
 
 
 def _compile_search_regex(pattern: str) -> tuple[Any | None, str | None]:
@@ -320,20 +340,25 @@ class DevReadonlyToolset:
             return await asyncio.to_thread(self._search_code, arguments)
         raise ValueError(f"Unknown dev_tools tool: {tool_name}")
 
-    def _iter_safe_files(self, base_dir: Path) -> list[tuple[Path, Path]]:
+    def _iter_safe_files(
+        self, base_dir: Path, deadline: _WalkDeadline | None = None
+    ) -> Iterator[tuple[Path, Path]]:
         """
         Walk `base_dir` with `followlinks=False`, pruning ignored/restricted dirs & symlinked dirs,
         and verifying every file's raw & resolved target is a non-restricted regular file strictly
-        inside `root_dir`. Returns sorted `(display_path, resolved_target)` pairs.
+        inside `root_dir`. Yields `(display_path, resolved_target)` pairs lazily, in sorted order
+        within each directory. With a `deadline`, the walk stops once it passes (P4-4: before,
+        the whole tree was collected before any deadline started).
         """
         if self._root_dir is None:
             raise PermissionError("dev_root_dir_not_configured")
         root_resolved = self._root_dir.resolve(strict=False)
         if _is_restricted_relative_path(base_dir.relative_to(root_resolved)) is not None:
-            return []
-        collected: list[tuple[Path, Path]] = []
+            return
 
         for dirpath, dirnames, filenames in os.walk(base_dir, topdown=True, followlinks=False):
+            if deadline is not None and deadline.passed():
+                return
             current_dir = Path(dirpath)
             # Prune ignored/restricted directories and any symlinked directories before descent
             pruned_dirs: list[str] = []
@@ -357,6 +382,8 @@ class DevReadonlyToolset:
             dirnames[:] = pruned_dirs
 
             for fname in sorted(filenames):
+                if deadline is not None and deadline.passed():
+                    return
                 fpath = current_dir / fname
                 if _is_restricted_relative_path(fpath.relative_to(root_resolved)) is not None:
                     continue
@@ -374,9 +401,7 @@ class DevReadonlyToolset:
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                collected.append((fpath, target))
-
-        return collected
+                yield fpath, target
 
     def _list_files(self, arguments: dict[str, Any]) -> dict[str, Any]:
         raw_path = arguments.get("path", ".")
@@ -411,8 +436,9 @@ class DevReadonlyToolset:
 
         files: list[str] = []
         truncated = False
+        deadline = _WalkDeadline(MAX_SEARCH_DURATION_SEC)
 
-        for fpath, _target in self._iter_safe_files(target_dir):
+        for fpath, _target in self._iter_safe_files(target_dir, deadline):
             rel_from_root = fpath.relative_to(root_resolved).as_posix()
             if glob_pat is not None:
                 rel_from_base = fpath.relative_to(target_dir).as_posix()
@@ -426,6 +452,7 @@ class DevReadonlyToolset:
                 truncated = True
                 break
             files.append(rel_from_root)
+        truncated = truncated or deadline.hit
 
         return {
             "ok": True,
@@ -663,9 +690,11 @@ class DevReadonlyToolset:
 
         assert self._root_dir is not None
         root_resolved = self._root_dir.resolve(strict=False)
-        candidates: list[tuple[Path, Path]]
+        # P4-4: the deadline starts before the walk, which now counts against it.
+        deadline = _WalkDeadline(MAX_SEARCH_DURATION_SEC)
+        candidates: Iterable[tuple[Path, Path]]
         if target.is_dir():
-            candidates = self._iter_safe_files(target)
+            candidates = self._iter_safe_files(target, deadline)
         else:
             try:
                 st = target.stat()
@@ -678,12 +707,11 @@ class DevReadonlyToolset:
         max_scan_bytes = max(self._config.dev_max_file_bytes * 8, 512 * 1024)
         matches: list[dict[str, Any]] = []
         truncated = False
-        deadline = time.monotonic() + MAX_SEARCH_DURATION_SEC
 
         for fpath, resolved_file in candidates:
             if truncated:
                 break
-            if time.monotonic() >= deadline:
+            if deadline.passed():
                 truncated = True
                 break
             try:
@@ -703,7 +731,7 @@ class DevReadonlyToolset:
 
             rel_posix = fpath.relative_to(root_resolved).as_posix()
             for line_no, line in enumerate(decoded.splitlines(), start=1):
-                if (not literal or (line_no & 0x3F) == 0) and time.monotonic() >= deadline:
+                if (not literal or (line_no & 0x3F) == 0) and deadline.passed():
                     truncated = True
                     break
                 scan_line = line[:MAX_SEARCH_LINE_CHARS]
@@ -727,6 +755,9 @@ class DevReadonlyToolset:
                         "text": snippet,
                     }
                 )
+
+        # The walk may have stopped at the deadline without the loop seeing it (P4-4).
+        truncated = truncated or deadline.hit
 
         return {
             "ok": True,

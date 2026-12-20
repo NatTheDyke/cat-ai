@@ -1,7 +1,7 @@
 # `cat-ai` — As-Built Subsystem Architecture, Layouts & Behavioral Reference
 
 > **Specification Baseline:** Normative v2.3 ([ARCHITECTURE.md](ARCHITECTURE.md))  
-> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 6` since Phase 2 C14 (P4-1, reminder labels), 58 Python source modules (excluding `__init__.py`) across 16 packages, 57 test files / `793` tests)  
+> **Implementation Scope:** Phase 0 + Phase 1 + Phase 2 (`SCHEMA_VERSION = 6` since Phase 2 C14 (P4-1, reminder labels), 58 Python source modules (excluding `__init__.py`) across 16 packages, 58 test files / `798` tests)  
 > **Hardware Target:** Profile A Default — Single NVIDIA RTX 4090 (`24.00 GiB`) running `Qwen3-30B-A3B-Q4_K_M` on `/usr/bin/llama-server` across 3 pinned unified-KV slots (`id_slot = 0, 1, 2`) + CPU-only `BAAI/bge-small-en-v1.5` ONNX embeddings (`0.00 GiB` VRAM)  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
@@ -518,8 +518,8 @@ sequenceDiagram
   - Offline fixture-backed by default (`allow_live_network = False`); pure-stdlib `html.parser` strips scripts/styles/SVG/iframes/comments.
   - Live-mode SSRF defense: blocks non-`http(s)`, credentials, localhost/single-label/homoglyph hosts, all private/loopback/link-local/CGNAT/ULA/NAT64/6to4/Teredo/non-canonical IPv4/IPv6 ranges, pins validated DNS IPs directly inside `_PinnedIPNetworkBackend` (`httpcore.AsyncConnectionPool` with TLS SNI preserved and zero second DNS lookup) across every manual redirect hop (`<= 5` hops, `<= 2 MiB`), and forces `trust_env=False` (ignoring `HTTP_PROXY`/`.netrc`).
   - Bills `<title>` + body tokens (`Decimal` `2.8 chars/token`) against `<= 2,000` tokens/page and `<= 12,000` cumulative tokens/job, and **unconditionally** stamps `provenance = "external_untrusted"`, `context_tainted = True`, and `content_expires_at <= now + 1d`.
-- **`CodingWorker` (`workers/coding.py`) & `DevReadonlyToolset` (`dev_readonly.py`, `747` lines):**
-  - Fails closed (`dev_root_dir_not_configured`) until an explicit workspace root is configured; step-by-step `resolve_jailed_path` resolves symlinks strictly (catching `ELOOP`), blocks `..`/absolute/symlink escapes, and blocks `.git`, `.venv`, `node_modules`, `__pycache__`, `.env*`, `*.db*`, `*.sqlite*`, `*.pem`, and `*.key` across `list_files`, `read_file`, and `search_code` (`400`-line / `64 KiB` caps, zero write or shell tools). `search_code(literal=False)` runs on RE2 (`google-re2`, linear-time, no backtracking) since Phase 2 refactor C4 (`M1-P3`); constructs RE2 lacks are rejected as `unsupported_regex_pattern`, with no fallback to CPython `re`.
+- **`CodingWorker` (`workers/coding.py`) & `DevReadonlyToolset` (`dev_readonly.py`, `778` lines):**
+  - Fails closed (`dev_root_dir_not_configured`) until an explicit workspace root is configured; step-by-step `resolve_jailed_path` resolves symlinks strictly (catching `ELOOP`), blocks `..`/absolute/symlink escapes, and blocks `.git`, `.venv`, `node_modules`, `__pycache__`, `.env*`, `*.db*`, `*.sqlite*`, `*.pem`, and `*.key` across `list_files`, `read_file`, and `search_code` (`400`-line / `64 KiB` caps, zero write or shell tools). `search_code(literal=False)` runs on RE2 (`google-re2`, linear-time, no backtracking) since Phase 2 refactor C4 (`M1-P3`); constructs RE2 lacks are rejected as `unsupported_regex_pattern`, with no fallback to CPython `re`. `search_code` and `list_files` share one 2 s deadline across the lazy directory walk and the scan, and report `truncated` when it passes (P4-4).
   - Preserves `WorkerResult.verbatim_block` character-for-character untouched through `CognitiveEngine` -> `OutputCoordinator` -> CLI/adapter without Executive paraphrasing.
 
 ---

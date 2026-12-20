@@ -91,6 +91,7 @@ Use stable provisional IDs below until incorporated into the existing audit ledg
 | R-TOP1 / P4-1 | Recorded during C2 as a Low residual of R-IF1. Pass 4 reproduced it: guest-derived reminder text read back through `personal.list_reminders` entered an UNTAINTED receipt prompt, its reply copies had no expiry, and the next owner write ran unconfirmed. Due delivery built an untainted label by hand. | Re-rated **High** (invariant-touching). **Fixed in C14:** schema v6 `reminders.label_json`; per-item admission at `MCPRegistry`; result labels folded into the foreground and worker receipts, efference and traces; delivery keeps the stored label. Regressions: `tests/test_p4_1_reminder_provenance.py`. |
 | P4-2 | Pass 4: R-WK1 residual. A worker job is dropped without a completion, so no re-entry runs to release the goal. This happens when the runner suppresses the completion of a job whose hand-off source was fenced while it ran, or when the purge evicts a published completion before its claim. Found while reproducing it: the pre-submit re-check also skipped the release when a hand-off source was fenced. | Invariant-touching Medium (I-07, D-I). **Fixed in C14:** the runner reports each dropped job through `set_drop_listener`, `WorkerReentry.handle_dropped` runs the R-WK1 compare-and-swap at the job's version, and the pre-submit exit releases unconditionally. Regressions: `tests/test_p4_2_dropped_worker_release.py`. |
 | P4-3 / R-EXC1 | Pass 4 found a producer for R-EXC1 (recorded in C8): a stream sink that raises (a client gone away) during the receipt pass, after the tools ran, escaped `handle_percept` and left the goal created that turn `active` with no reply. | Low. **Fixed in C14:** stream and stream-end sinks fail closed (the stream is aborted and the receipt path settles the goal). A turn-level handler settles the goal created that turn when a foreground phase raises, then re-raises. The R-EXC1 baseline pin is reversed. Regressions: `tests/test_p4_3_turn_failure_settles_goal.py`. |
+| P4-4 | Pass 4: `search_code` and `list_files` collected the whole dev root before `search_code` started its 2 s deadline, and `list_files` had none (15 s on a 232k-file root). Predates C4. | Low. **Fixed in C14:** the walk is a lazy generator that checks one deadline shared with the scan, at every directory and file; both tools report `truncated`. Regressions: `tests/test_p4_4_dev_walk_deadline.py`. |
 
 ## 5. Target module ownership
 
@@ -633,7 +634,7 @@ Proposed phases:
 Complete §8. Do not tag or push Phase 2 until the required evidence and user's explicit go-ahead, as stated in the existing close-out tracker.
 
 **C14 progress.**
-- **§8 item 1:** met. `793` tests pass with `-W error` (773 at the live gate, plus 8 P4-1, 6 P4-2 and 6 P4-3 regressions), and `ruff check src tests tools` is clean. There are no skips or xfails.
+- **§8 item 1:** met. `798` tests pass with `-W error` (773 at the live gate, plus 8 P4-1, 6 P4-2, 6 P4-3 and 5 P4-4 regressions), and `ruff check src tests tools` is clean. There are no skips or xfails.
 - **§8 item 2:** met. The closure evidence is in [OUTSTANDING_ISSUES.md §1.1](OUTSTANDING_ISSUES.md#11-status-by-finding-audit-vs-implementation).
 - **§8 item 3 (L2-P3):** passed. At `3268eb1` (clean tree), December 19, 2026, `tools/live_gate.sh`, llama-server build 12977, `Qwen3-30B-A3B-Q4_K_M`, Profile A launch (`--ctx-size 24576 --parallel 3 --kv-unified --kv-unified-per-slot 16384`, flash-attn, q8_0 KV): peak `21.29 GiB` (probe; independent 1 Hz sampler `21,828 MiB`), `12,787` concurrent prompt tokens inside `24,576`, server-confirmed Slot 2 preemption `13.26 ms`, Slot 0 p50/p95 `36.20 / 38.13 ms`; `passes_23_gib_gate`, `concurrent_slots_ok`, `preemption_server_confirmed` and `passes_500ms_p95_gate` all true. Desktop VRAM `2,385 MiB` before, `2,384 MiB` after teardown, no `llama-server` left. Raw JSON and logs: `data/phase2_c14_live_gate/` (gitignored). The run used `tools/live_gate.sh`, which refuses to start when `llama-server` is already running or desktop VRAM is at or above 3,000 MiB, and tears down through an `EXIT` trap. The held-out eval was not re-run, because this gate measures hardware only and changes no thresholds.
 - **§8 item 4 (Pass 4):** first run `HOLD` (a fresh agent, read-only, at `3268eb1`; [OUTSTANDING_ISSUES.md §7](OUTSTANDING_ISSUES.md#7-pass-4-fresh-eyes-read-only--december-19-2026)). The refactor author does not issue a verdict.
@@ -652,11 +653,16 @@ Complete §8. Do not tag or push Phase 2 until the required evidence and user's 
     - An exception that escapes a foreground phase settles the goal created that turn, then propagates. A continued goal is left as it was.
     - Regressions: `tests/test_p4_3_turn_failure_settles_goal.py`, 6 tests; the R-EXC1 baseline pin in `tests/test_c7_turn_phases.py` is reversed (`active` to `cancelled`).
     - Mutations: 7 of 8 caught; the survivor is a defensive guard (see OUTSTANDING_ISSUES.md §7).
+    - Commit: `196f53e`.
+  - **P4-4 (file walk before the search deadline, Low): fixed.**
+    - The walk is lazy and checks one deadline shared with the scan; `list_files` now has the same 2 s bound. On `/usr/share`, 15.83 s / 16.90 s fell to 2.00 s each.
+    - Regressions: `tests/test_p4_4_dev_walk_deadline.py`, 5 tests; on the pre-fix code both slow-walk tests fail.
+    - Mutations: 6 of 6 caught.
   - **API additions (additive; the facade and its pinned contract are unchanged):**
     - P4-1: `StoredReminder.label`, `PersonalMcpServer.invoke(label=)`, `PersonalMcpServer.get_reminder_label`, `ToolExecutionOutcome.result_label`, `compute_efference(result_labels=)` and `executive/tool_outcomes.fold_result_labels`.
     - P4-2: `WorkerRunner.set_drop_listener` and `WorkerReentry.handle_dropped`.
     - P4-3: `StanceHandlers.settle_goal_after_failed_turn` and `TurnState.tool_outcomes`.
-  - **Still to do:** P4-4 (Low), then a fresh Pass 4 re-run.
+  - **Still to do:** a fresh Pass 4 re-run.
 
 ## 7. Minimum acceptance matrix
 

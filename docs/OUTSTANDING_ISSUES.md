@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `793 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Automated Health:** `798 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
 > **Audit Status:** **`HOLD`** at Pass 4 (December 19, 2026, fresh-eyes read-only, at `3268eb1`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 2 Low` (§7). Pass 4 confirmed every Pass 3 code finding and every refactor-found fix closed except a residual of `R-WK1`, and re-rated `R-TOP1` High.  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`) and `P4-3` / `R-EXC1` (commit pending) are fixed. Open: `P4-4` (file walk before the search deadline).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`) and `P4-4` (commit pending) are fixed. Every Pass 4 finding is fixed; a fresh Pass 4 re-run is next.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -39,13 +39,13 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `R-OUT1` | Invariant-touching | Not yet audited | Fixed | `f7e561e` | `test_r_out1_*`; `tests/test_c1_delivery_authorization.py` |
 | `R-WK1` | Invariant-touching | Pass 4: partially closed | Fixed (D-I); the residual exits are fixed as `P4-2` | `af39f4e` (decision), `9978bc7` | `..._releases_goal` (4); `tests/test_c3_worker_goal_release.py` |
 | `R-RCP1` | Low | Not yet audited | Fixed | `e551e01` | `tests/test_c8_decisions.py` |
-| `R-EXC1` | Low | Pass 4: Low confirmed; a producer exists (`P4-3`) | Fixed with `P4-3` (§3.4) | `e551e01` (recorded), pending (fix) | baseline pin reversed in `tests/test_c7_turn_phases.py`; `tests/test_p4_3_turn_failure_settles_goal.py` |
+| `R-EXC1` | Low | Pass 4: Low confirmed; a producer exists (`P4-3`) | Fixed with `P4-3` (§3.4) | `e551e01` (recorded), `196f53e` (fix) | baseline pin reversed in `tests/test_c7_turn_phases.py`; `tests/test_p4_3_turn_failure_settles_goal.py` |
 | `R-FN1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_fence_ownership.py` |
 | `R-PC1` | Low | Not yet audited | Fixed | `b4d429d` | `tests/test_c12_sweep_post_commit.py` |
 | `R-TOP1` / `P4-1` | **High** (re-rated by Pass 4) | Open (Pass 4) | Fixed (schema v6 reminder labels) | `5f5dbdd` | `tests/test_p4_1_reminder_provenance.py` (8) |
 | `P4-2` | Medium (invariant-touching) | Open (Pass 4) | Fixed (dropped jobs release their goal) | `3cd0ff6` | `tests/test_p4_2_dropped_worker_release.py` (6) |
-| `P4-3` | Low | Open (Pass 4) | Fixed (stream sinks fail closed; turn-level settle; closes `R-EXC1`) | pending | `tests/test_p4_3_turn_failure_settles_goal.py` (6) |
-| `P4-4` | Low | Open (Pass 4) | **Open** (§7) | — | — |
+| `P4-3` | Low | Open (Pass 4) | Fixed (stream sinks fail closed; turn-level settle; closes `R-EXC1`) | `196f53e` | `tests/test_p4_3_turn_failure_settles_goal.py` (6) |
+| `P4-4` | Low | Open (Pass 4) | Fixed (the walk counts against the deadline) | pending | `tests/test_p4_4_dev_walk_deadline.py` (5) |
 
 ---
 
@@ -252,8 +252,8 @@ Run by an independent agent with a clean context, against `refactor/phase2-runti
 | :--- | :--- | :--- | :--- |
 | `P4-1` | High | `R-TOP1` re-rated (§3.7): guest-derived reminder text laundered through receipts into untainted prompts and outlived its retention. | Fixed (§3.7; `5f5dbdd`). |
 | `P4-2` | Medium (invariant-touching: I-07, D-I) | A source in a worker job's hand-off label is forgotten while the job runs. `WorkerRunner` then suppresses the completion, or the re-entry claim fails before the `finally` that releases the goal, and the goal stays `awaiting_worker`. This predates the R-WK1 fix. | Fixed (`3cd0ff6`), see below. |
-| `P4-3` | Low | A stream sink that raises (a disconnecting client) after the tools ran leaves the goal `active` with no reply: a real producer for `R-EXC1`. | Fixed (commit pending), see below; closes `R-EXC1`. |
-| `P4-4` | Low | `search_code` and `list_files` walk the whole dev root before the 2 s deadline starts (15 s on a 232k-file root). This predates C4. | Open. Fix: check the deadline during the walk. |
+| `P4-3` | Low | A stream sink that raises (a disconnecting client) after the tools ran leaves the goal `active` with no reply: a real producer for `R-EXC1`. | Fixed (`196f53e`), see below; closes `R-EXC1`. |
+| `P4-4` | Low | `search_code` and `list_files` walk the whole dev root before the 2 s deadline starts (15 s on a 232k-file root). This predates C4. | Fixed (commit pending), see below. |
 
 **`P4-2` fix.** The fix covers three exits. The audit named two, and the third was found while reproducing them.
 
@@ -292,6 +292,19 @@ Run by an independent agent with a clean context, against `refactor/phase2-runti
   
   On the pre-fix code four of them fail; the continued-goal guard passes on both. The `R-EXC1` baseline pin in `tests/test_c7_turn_phases.py` is reversed from `active` to `cancelled`.
 - **Mutations:** 7 of 8 caught. The survivor is the open-confirmation guard on the cancel. It is reachable only if an error lands inside the registry after it creates a confirmation and before the call returns, so it stays as a defensive check.
+
+**`P4-4` fix.**
+- `DevReadonlyToolset._iter_safe_files` now yields files lazily and takes a deadline, which it checks at every directory and every file. `search_code` starts its deadline before the walk, and `list_files` now has one, the same `MAX_SEARCH_DURATION_SEC` (2 s).
+- When the walk stops at the deadline, both tools report `truncated`. Results within the deadline are unchanged, in the same order.
+- **Measured on `/usr/share`:** `search_code` went from 15.83 s to 2.00 s and `list_files` from 16.90 s to 2.00 s; both now report `truncated`.
+- **Regressions:** `tests/test_p4_4_dev_walk_deadline.py` (5 tests):
+  - a slow walk stops at the deadline, for both tools;
+  - results under the deadline are unchanged;
+  - a tree of directories with no files stops at the deadline (only the per-directory check can stop it);
+  - one directory of slow-to-check files stops at the deadline (only the per-file check can stop it).
+  
+  On the pre-fix code both slow-walk tests fail.
+- **Mutations:** 6 of 6 caught.
 
 **Backlog** (does not affect the verdict):
 - The API-change list in §6 omits several additive keyword arguments: `emit(abort_event, efference_restrictions)`, `update_status(from_statuses)` and others.
