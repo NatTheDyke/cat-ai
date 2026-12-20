@@ -360,7 +360,8 @@ async def test_listing_admits_each_reminder_by_its_own_label(tmp_path: Path) -> 
         labels: dict[str, InformationLabel | None] = {
             "clean": _label(),
             "bob_only": _label(vis=("private:bob",)),
-            "expired": _label(expires_at=t0 - timedelta(minutes=1)),
+            # P4E-2: only tainted or untrusted content keeps a binding expiry on a reminder.
+            "expired": _label(tainted=True, expires_at=t0 - timedelta(minutes=1)),
             "fenced": _label(sources=("ev_p41_fenced_root",)),
             "legacy": None,
         }

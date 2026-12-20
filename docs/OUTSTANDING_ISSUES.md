@@ -2,9 +2,9 @@
 
 > **Snapshot Date:** December 19, 2026 (Phase 2 refactor C13)  
 > **Git Baseline:** branch `refactor/phase2-runtime` (refactor C0–C13 at `3268eb1`, then the C14 Pass 4 fixes through `22def44`) on top of `main` at `a410939`, the Pass 3 baseline (Phase 1 close-out `7ec294b` + Phase 2 tickets `T0`–`T8`, `R1`–`R13`)  
-> **Automated Health:** `818 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
-> **Audit Status:** **`HOLD`** at the third Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `97881e2`): `0 Critical · 1 High · 0 Medium · 0 Low` (§7.3). It confirmed `P4C-1`, `P4C-2` and every earlier finding closed, and found `P4D-1` (the same label class, on the reminder-delivery path). The second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
-> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, and a label-class sweep followed (§7.4, commit pending). A further fresh Pass 4 re-run is next.  
+> **Automated Health:** `829 passed` (`pytest -W error -q`, 0 warnings; the Pass 3 baseline had 462) · `ruff check src tests tools` clean  
+> **Audit Status:** **`HOLD`** at the fourth Pass 4 re-run (December 20, 2026, fresh-eyes read-only, at `2121756`): `0 Critical · 1 High · 1 Medium (invariant-touching) · 0 Low` (§7.5). It confirmed `P4D-1`, the label-class sweep and every earlier finding closed, and found `P4E-1` and `P4E-2`. The third re-run (at `97881e2`) was `HOLD` with `1 High` (`P4D-1`, §7.3); the second re-run (at `7eb5c30`) was `HOLD` with `1 High · 1 Medium (invariant-touching)` (`P4C-1`, `P4C-2`, §7.2); the first re-run (at `22def44`) was `HOLD` with `1 High` (`P4B-1`, §7.1); the first run (December 19, at `3268eb1`) was `HOLD` with `1 High · 1 Medium (invariant-touching) · 2 Low` (§7).  
+> **Implementation Status:** every Pass 3 code finding is fixed on the refactor branch, with regression evidence (§1.1), and the `L2-P3` live probe passed on December 19, 2026 (C14). `R-TOP1` / `P4-1` (`5f5dbdd`), `P4-2` (`3cd0ff6`), `P4-3` / `R-EXC1` (`196f53e`), `P4-4` (`22def44`), the first re-run's `P4B-1` (`7eb5c30`; schema v7) and the second re-run's `P4C-1` and `P4C-2` (`97881e2`) and the third re-run's `P4D-1` (`4ceae6d`) are fixed, a label-class sweep followed (§7.4, `2121756`), and the fourth re-run's `P4E-1` and `P4E-2` are fixed (commit pending). A further fresh Pass 4 re-run is next.  
 > **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [REMAINING_WORK.md](REMAINING_WORK.md)
 
 ---
@@ -50,6 +50,8 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 | `P4C-1` | **High** | Open (Pass 4 re-run 2) | Fixed (confirmation text rendered under its proposal's label) | `97881e2` | `tests/test_p4c_confirmation_fragment_label.py` (5 of 6) |
 | `P4C-2` | Medium (invariant-touching) | Open (Pass 4 re-run 2) | Fixed (cancel ack uses the legacy goal's floor) | `97881e2` | `tests/test_p4c_confirmation_fragment_label.py` (1 of 6) |
 | `P4D-1` | **High** | Open (Pass 4 re-run 3) | Fixed (reminder scope and delivery follow every scope of its label) | `4ceae6d` | `tests/test_p4d_1_reminder_visibility.py` (5) |
+| `P4E-1` | **High** | Open (Pass 4 re-run 4) | Fixed (an ungrounded commitment counts narrower content in view) | pending | `tests/test_p4e_1_ungrounded_private_paraphrase.py` (5) |
+| `P4E-2` | Medium (invariant-touching) | Open (Pass 4 re-run 4) | Fixed (a trusted reminder outlives its request's raw retention; I-10 outcome) | pending | `tests/test_p4e_2_reminder_retention.py` (6) |
 
 ---
 
@@ -462,4 +464,64 @@ Also every `output.emit` site (text against label), and every store that keeps t
 - The private watch lane's DM goal takes its bundle's label; re-entry writes no goals or memory proposals.
 
 **Regressions:** `tests/test_c14_label_class_sweep.py` (4 tests). All four fail on `4ceae6d`; 4 of 4 mutations caught. The `text_sim` change is a dev console and is not covered.
+
+**Commit:** `2121756`.
+
+### 7.5 Pass 4 Re-Run 4 — December 20, 2026
+
+Run by another new independent agent with a clean context, against `2121756`, after the label-class sweep.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 1 High · 1 Medium (invariant-touching) · 0 Low`.
+
+**Closed:**
+- The Pass 3 findings and every refactor-found fix.
+- `P4-1` to `P4-4`, `P4B-1`, `P4C-1`, `P4C-2` and `P4D-1`.
+- The four sweep fixes (§7.4).
+- No schema, API or scope drift.
+
+| ID | Severity | Finding | Disposition |
+| :--- | :--- | :--- | :--- |
+| `P4E-1` | High (same class; §6.1 item 1, §7.3 Decision 1, I-02) | The `MEDIUM-2` ungrounded fallback widens an ungrounded commitment's label only by other-speaker, lower-trust or tainted turns. Content the same speaker said or saw, including a private recall quoted back to them and a private goal in view, was skipped. Scenario: Alice, alone in a channel, has a private belief recalled; next turn the model writes a reminder that paraphrases it, sharing no token with it. The reminder was stored under the channel label and delivered into the channel after Bob (household) joined. Goal summaries had the same gap. Predates C14. | Fixed (commit pending), see below. |
+| `P4E-2` | Medium (invariant-touching; I-10; a regression from `P4-1`) | Since `P4-1` a reminder stores the label it was created under, and a request's label expires with its raw text (90 days for a household member). A household reminder due after day 90 was refused at delivery, recorded as `outcome_unknown` although no sink was tried (I-10), and dropped from listings. The retention sweep keeps such a reminder (protected), so its text stayed stored but unusable. At `3268eb1` (before C14) the same reminder was delivered. | Fixed (commit pending; the architect chose the option), see below. |
+
+**`P4E-1` fix.**
+- `label_narrows(base, other)` (new, `security/commitment_labels.py`): whether folding `other` into `base` adds a visibility constraint, a stricter capture policy or taint.
+- The ungrounded fallback in `resolve_commitment_label` also folds in any window turn or goal fragment whose label narrows the commitment context's label, whoever said it. `goal_summary_is_eligible` refuses a summary under the same rule.
+- Expiry and trusted provenance are not compared. A trusted turn's expiry is its raw retention, and the assistant's own clean replies are `self_output`, so every earlier turn would count. Untrusted content is tainted, so it and its binding expiry are folded in already.
+- **Regressions:** `tests/test_p4e_1_ungrounded_private_paraphrase.py` (5 tests):
+  - the auditor's scenario: the reminder keeps `private:alice` and goes to Alice's DM, not the channel;
+  - a paraphrase of a private goal in view keeps the private label;
+  - a goal summary paraphrasing a private recall is not stored;
+  - `label_narrows` compares visibility, capture and taint only;
+  - a control: a paraphrase of channel-only content keeps the channel scope.
+
+  On the pre-fix code the four defect tests fail and the control passes. The auditor's reproduction passes on the fix.
+- **Mutations:** 6 of 6 caught.
+
+**`P4E-2` fix.** Architect decision (December 20, 2026): a reminder from trusted content is not bound by its request's raw-retention window. The alternatives were handing the expiry off as for watch items (`P6-MED-1`), dropping content expiry from every trusted percept label, or keeping the limit and only reporting it.
+- `reminder_storage_label(label)` (new, `security/commitment_labels.py`): an untainted label whose provenance is neither `external_untrusted` nor `inferred` drops its `content_expires_at`. The reminder lasts until it is delivered or cancelled. Tainted or untrusted content keeps its binding expiry (Decision 1), so `P4B-1` and `P4D-1` are unaffected.
+- It applies when a reminder is created, and when a stored reminder is loaded back (start-up recovery of pending and due reminders, playback resume). So a row stored at v6 or v7 with such an expiry is covered without a migration.
+- At delivery, a source the retention sweep has already tombstoned no longer binds a reminder with a recorded label. The sweep keeps the tombstoned STM row with its past `retention_expires_at`, and since `P4-1` the delivered copy also takes the stored label's sources. So the copy expired at birth. A legacy reminder (no recorded label) still expires with its sources.
+- I-10: a reminder whose label has expired is recorded `failed`, and no sink is tried. `outcome_unknown` stays for a sink that was tried.
+- **Regressions:** `tests/test_p4e_2_reminder_retention.py` (6 tests):
+  - a household reminder due at day 100 is delivered after the sweep tombstones its request;
+  - it is listed at day 100;
+  - the storage rule drops only a clean expiry;
+  - a clean expiry already stored is dropped when pending and due reminders are loaded;
+  - and on playback resume;
+  - an expired tainted reminder is recorded `failed`, with nothing sent.
+
+  On the pre-fix code all six fail. The auditor's three reproductions pass on the fix.
+- **Mutations:** 8 of 8 caught.
+- `tests/test_p4_1_reminder_provenance.py`: the listing test's expired item now uses a tainted label. A clean label no longer gives a reminder a binding expiry.
+
+**Backlog** (does not affect the verdict):
+- The private-watch DM `extra_note` and the goal-summary fallback can include descriptions of watches that were dropped.
+- `eligible_agenda` does not check a watch label's expiry.
+- The RAM watch-label handoff replaces the expiry whenever a source is wiped. The SQLite one does so only if it has already expired.
+- A household goal's label expires at 90 days (its summary is withheld and a cancel ack refused). This predates C14, and is the goal form of `P4E-2`.
+- `label_narrows` could compare expiry once trusted percepts stop treating raw retention as content expiry.
+- The retention sweep runs only at engine start; there is no periodic sweep.
+- `WITHHELD_REMINDER_TEXT` was missing from the plan's API list (added now).
+- The earlier runs' backlog is still open.
 

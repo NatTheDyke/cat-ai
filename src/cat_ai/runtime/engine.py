@@ -99,8 +99,10 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.perception import FullParseLLMOutput, InternalEvent, Percept
 from cat_ai.schemas.state import SituationalState, WatchItem
+from cat_ai.security.commitment_labels import reminder_storage_label
 from cat_ai.security.context_assembler import (
     combine_labels,
+    label_not_expired,
     label_permits_persistence,
     owner_scoped_observation_label,
 )
@@ -612,7 +614,8 @@ class CognitiveEngine:
                     delivery_id=row.delivery_id or str(uuid4()),
                     status=ReminderDeliveryState.DUE.value,
                     # Sweep: a recovered reminder keeps the label it was created under (P4-1).
-                    label=row.label,
+                    # P4E-2: less a trusted request's raw-retention expiry.
+                    label=reminder_storage_label(row.label),
                 )
                 self.personal_mcp._due_reminders[entry.reminder_id] = entry
                 candidates[entry.reminder_id] = entry
@@ -1070,12 +1073,17 @@ class CognitiveEngine:
                     return
 
             # Compute earliest retention expiry across source events (if any) for derived efference (P5)
+            # P4E-2: for a reminder with a recorded label, a source the retention sweep has
+            # already tombstoned no longer binds: its raw content is gone, and the stored label
+            # carries any expiry that does bind (tainted content keeps it). A legacy reminder
+            # (no recorded label) still expires with its sources.
             earliest_exp: datetime | None = None
             if src_ids and self.store.is_open:
                 ph = ",".join("?" for _ in src_ids)
+                live_only = " AND tombstoned_at IS NULL" if stored_rem_label is not None else ""
                 async with self.store.read_conn.execute(
                     f"SELECT retention_expires_at FROM short_term_events WHERE event_id IN ({ph}) "
-                    "AND retention_expires_at IS NOT NULL",
+                    f"AND retention_expires_at IS NOT NULL{live_only}",
                     src_ids,
                 ) as cur:
                     exps = [datetime.fromisoformat(str(r[0])) for r in await cur.fetchall()]
@@ -1121,6 +1129,15 @@ class CognitiveEngine:
                     }
                 )
             earliest_exp = rem_label.content_expires_at
+            if rem_id and not label_not_expired(rem_label, now=event.created_at):
+                # P4E-2 (I-10): its label has expired, so it cannot be delivered and no sink is
+                # tried. That is a known outcome (failed), not an unknown one.
+                await self.personal_mcp.acknowledge_delivery(
+                    str(rem_id),
+                    delivery_id=str(delivery_id) if delivery_id else None,
+                    outcome=ReminderDeliveryState.FAILED,
+                )
+                return
             persist_eff = not is_eph_rem and label_permits_persistence(rem_label)
             prefix = f"{owner.title()}, reminder: " if owner else "Reminder: "
             expected_rev = target_sit.audience_revision

@@ -285,6 +285,49 @@ def is_other_or_lower_trust_turn(turn: WindowTurn, speaker_person_id: str | None
     )
 
 
+def label_narrows(base: InformationLabel, other: InformationLabel) -> bool:
+    """
+    P4E-1: whether combining `other` into `base` would make `base` more restrictive: a
+    visibility constraint it does not already carry, a stricter capture policy or taint.
+    Content the current speaker said or saw can still be narrower
+    than the commitment context (a private recall quoted back to them), so who spoke is not
+    enough to decide whether an ungrounded proposal may depend on it.
+
+    Expiry and trusted provenance are not compared: a trusted turn's expiry is its raw
+    retention window, and the assistant's own clean replies are `self_output`, so every
+    earlier turn would count. Untrusted content is tainted, so it (and its binding expiry,
+    Decision 1) is folded in already.
+    """
+    combined = combine_labels([base, other], retention_class=base.retention_class)
+    return (
+        set(combined.visibility_constraints) != set(base.visibility_constraints)
+        or combined.capture_policy != base.capture_policy
+        or combined.context_tainted != base.context_tainted
+    )
+
+
+_UNTRUSTED_PROVENANCE: frozenset[str] = frozenset({"external_untrusted", "inferred"})
+
+
+def reminder_storage_label(label: InformationLabel | None) -> InformationLabel | None:
+    """
+    P4E-2: the label a reminder keeps for as long as it exists. When the content is trusted
+    (untainted, from neither untrusted nor inferred provenance), it drops its expiry: that
+    expiry is the raw-retention window of the request it came from (90 days for a household
+    member), not a limit on the commitment, which lasts until it is delivered or cancelled.
+    Untrusted or tainted content keeps its binding expiry (Decision 1). Everything else is
+    unchanged: visibility, capture policy, provenance, taint and lineage.
+    """
+    if (
+        label is None
+        or label.content_expires_at is None
+        or label.context_tainted
+        or label.provenance in _UNTRUSTED_PROVENANCE
+    ):
+        return label
+    return label.model_copy(update={"content_expires_at": None})
+
+
 def goal_summary_is_eligible(
     summary: str,
     *,
@@ -302,12 +345,17 @@ def goal_summary_is_eligible(
     bundle_text = " ".join(f.content for f in commitment_bundle.fragments)
     if not (extract_content_tokens(summary) - extract_content_tokens(bundle_text)):
         return True
+    base = commitment_bundle.effective_label
     if any(
-        is_other_or_lower_trust_turn(t, speaker_person_id) for t in admitted_window_turns
+        is_other_or_lower_trust_turn(t, speaker_person_id)
+        or label_narrows(base, t.effective_label)
+        for t in admitted_window_turns
     ):
         return False
     return not any(
-        f.label.context_tainted or f.label.provenance == "external_untrusted"
+        f.label.context_tainted
+        or f.label.provenance == "external_untrusted"
+        or label_narrows(base, f.label)
         for f in goal_fragments
     )
 
@@ -370,16 +418,26 @@ def resolve_commitment_label(
         bundle_text=bundle_text,
         bundle_tokens=bundle_tokens,
     ):
+        # P4E-1: besides other-speaker and lower-trust turns, anything in view whose label is
+        # narrower than the commitment context (a private or expiring recall quoted back to
+        # the speaker) may be what an ungrounded paraphrase came from.
+        base = commitment_bundle.effective_label
         for turn in admitted_window_turns:
             if turn.event_id in seen_turn_ids:
                 continue
-            if is_other_or_lower_trust_turn(turn, speaker_person_id):
+            if is_other_or_lower_trust_turn(turn, speaker_person_id) or label_narrows(
+                base, turn.effective_label
+            ):
                 contributing_labels.append(turn.effective_label)
                 seen_turn_ids.add(turn.event_id)
         for frag in goal_fragments:
             if frag.fragment_id in seen_turn_ids:
                 continue
-            if frag.label.context_tainted or frag.label.provenance == "external_untrusted":
+            if (
+                frag.label.context_tainted
+                or frag.label.provenance == "external_untrusted"
+                or label_narrows(base, frag.label)
+            ):
                 contributing_labels.append(frag.label)
                 seen_turn_ids.add(frag.fragment_id)
 
