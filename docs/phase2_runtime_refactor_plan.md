@@ -386,6 +386,44 @@ A mutation run catches every non-equivalent fault. The equivalent ones are the l
 
 **Exit (each):** green suite and comparison harness, no service locator/circular import or private access to another module's internals that bypasses its contract. All cancellation, recall, private-watch, worker and forget cross-lane tests pass. `engine.py` should become predominantly a front door; ~600 lines is an aspiration, not a gate.
 
+**C9 close-out.** The control, perception and private watch lanes are extracted. `engine.py` goes from 5,627 to 4,152 lines. The change is mechanical.
+
+- **`runtime/control_lane.py` (`ControlLane`).**
+  - `evaluate_stage0` holds the pre-gate evaluation and each control kind's verified authorization, which `submit_percept` and `handle_percept` each carried as identical copies.
+  - `is_fast_control` is `submit_percept`'s fast-path classification.
+  - `handle_stage0` runs the shortcuts: speech stop, goal cancel, in-flight cancel, and confirmation approval or disambiguation. It returns `CONTINUE_TURN` when none applies.
+  - The lane also holds the three shortcut handlers and the control-signal bus callback.
+- **`runtime/perception_turn.py` (`PerceptionTurn`).**
+  - `admit`: verified admission, capture policy, label and the audience-filtered window.
+  - `capture`: the working-memory turn, the STM row and the Stage 0 trace.
+  - `run`: what was `_fg_perception`. The forget-candidate and prompt-token helpers move here too.
+- **`runtime/private_watch_lane.py` (`PrivateWatchLane`).** It holds the ambient and out-of-band DM nudges. `ensure_private_dm_situation` now goes through the public `WorldStateManager.ensure_stream`. That is equivalent: `ensure_stream` creates a missing stream and returns an existing one unchanged, so it no longer reads `world_state._situations`.
+- **`handle_percept`** is now a front door: admit, then evaluate Stage 0, capture, run the shortcuts, then the foreground turn. New carriers in `turn_types.py`: `AdmittedPercept` and `CapturedTurn`. `ContinueTurn` (the sentinel's type) is now public, because two modules annotate with it.
+- **The cancel-phrase match** moves into `perception/pre_gate.cancel_phrase_kind`, next to the private helpers it uses.
+- **Dependencies.**
+  - Each lane receives its components explicitly. It also receives the engine operations it needs as bound methods at construction: allowed scopes, deliberation, goal context, goal status, reply text and the forget flow.
+  - Several of those operations move in C10 and C11. Until then, tests patch the lane or the component, not the engine attribute.
+  - The engine keeps three delegates:
+    - `_fg_perception`, because the C7 phase test stubs it;
+    - `_handle_ambient_private_watches`, pinned in the facade contract;
+    - `_ensure_private_dm_situation`, still used by the first pass and internal events.
+- **Verification.**
+  - AST comparison against the pre-C9 engine:
+    - all 11 moved functions match after the declared renames (0 differing lines);
+    - the four re-inlined `handle_percept` slices and the `submit_percept` block match exactly;
+    - the two Stage 0 copies were identical;
+    - the other 59 engine methods are unchanged.
+  - Golden prompts are unchanged.
+  - `tests/test_c9_lanes.py` (14 tests) pins what the new orchestration must keep:
+    - capture runs before a shortcut, and a shortcut's reply follows the captured turn;
+    - the STM-persisted flag reaches the forget route;
+    - taint sees the raw window, context the audience-filtered one;
+    - the turn's abort is registered with its speaker.
+
+    It also pins the structure: no lane imports the engine, imports a private name, or touches another object's private attribute, and the lanes share the engine's component instances.
+  - A mutation run catches all 9 seeded faults in the orchestration. Five of them were caught by no test before C9.
+- **Remaining private access in the engine** (not new): `configure_stream` and `update_stream_config` still read `world_state._situations`.
+
 ### C12 — Extract retention sweep planning and application [mechanical after C3]
 
 The goal/commitment filtering phase may already have been extracted as C12a (see C3). C12 extracts the remaining phases and must not reorder or change C12a's behavior.

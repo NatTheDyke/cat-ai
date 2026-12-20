@@ -17,6 +17,10 @@ boundary:
 A phase that ends the turn returns the turn's result. Otherwise the perception and first-pass
 phases return their result type, and the other phases return `CONTINUE_TURN`.
 
+Before the phases (refactor C9), `AdmittedPercept` carries what admission built for the turn,
+and `CapturedTurn` what capture recorded. The control lane's Stage 0 shortcuts also return
+`CONTINUE_TURN` when none applies.
+
 Worker re-entry (`InternalEvent(cause="worker_completed")`) has comparable boundaries:
 authoritative validation, re-entry context, deliberation, then dispatch. `WorkerTurnContext`
 holds what the one-shot job claim established; `WorkerReentryAdmission`,
@@ -48,6 +52,7 @@ if TYPE_CHECKING:
         ContextFragment,
         InformationLabel,
         PermissionTier,
+        ProvenanceLevel,
     )
     from cat_ai.schemas.executive import GoalRecord, WorkerResult
     from cat_ai.schemas.perception import FullParseLLMOutput, InternalEvent, Percept
@@ -56,14 +61,51 @@ if TYPE_CHECKING:
     from cat_ai.workers.base import SubmittedWorkerJob
 
 
-class _ContinueTurn(Enum):
+class ContinueTurn(Enum):
     """Returned by a phase that does not end the turn and has no result of its own."""
 
     CONTINUE_TURN = "continue_turn"
 
 
-CONTINUE_TURN: Final = _ContinueTurn.CONTINUE_TURN
+CONTINUE_TURN: Final = ContinueTurn.CONTINUE_TURN
 
+
+
+@dataclass(frozen=True)
+class AdmittedPercept:
+    """An admitted percept with its capture policy, label and audience-filtered window."""
+
+    percept: Percept
+    sit: SituationalState
+    ident: ResolvedIdentity
+    event_id: str
+    effective_capture: CapturePolicy
+    is_ephemeral: bool
+    forget_candidate: bool
+    recent_before_raw: tuple[WindowTurn, ...]
+    allowed_scopes: tuple[str, ...]
+    vis_scope: str
+    provenance: ProvenanceLevel
+    retention_expires_at: datetime | None
+    percept_tainted: bool
+    percept_label: InformationLabel
+    percept_fragment: ContextFragment
+    recent_admitted: tuple[WindowTurn, ...]
+    history_for_context: tuple[str, ...]
+    window_event_ids_for_context: list[str]
+    window_fragments: tuple[ContextFragment, ...]
+
+
+@dataclass(frozen=True)
+class CapturedTurn:
+    """
+    What capture recorded. `persist_stm` writes the STM row once (if still permitted);
+    `persisted_to_stm` is whether capture already wrote it.
+    """
+
+    window_turn: WindowTurn
+    persisted_to_stm: bool
+    persist_stm: Callable[[], Awaitable[None]]
 
 @dataclass(frozen=True)
 class TurnContext:

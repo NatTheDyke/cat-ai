@@ -83,6 +83,24 @@ def _mentions_assistant(text: str, assistant_names: tuple[str, ...]) -> bool:
     return False
 
 
+
+def cancel_phrase_kind(text: str, salience: SalienceConfig) -> Literal["plural", "singular"] | None:
+    """
+    Whether `text`, without a leading assistant mention, is one of the configured Stage 0
+    cancel phrases: `plural` (cancel everything) or `singular`.
+    """
+    norm = _normalize_text(text)
+    stripped, _ = _strip_leading_mention(norm, salience.assistant_names)
+    plural = frozenset(p.lower() for p in salience.stage0_shortcuts.plural_cancel_phrases)
+    if stripped in plural:
+        return "plural"
+    singular = frozenset(
+        p.lower() for p in salience.stage0_shortcuts.singular_cancel_phrases
+    )
+    if stripped in singular:
+        return "singular"
+    return None
+
 def evaluate_pre_gate(
     *,
     percept: Percept,

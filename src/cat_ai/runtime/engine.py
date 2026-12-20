@@ -26,16 +26,14 @@ import asyncio
 import contextlib
 import json
 import logging
-import math
 import re
-import time
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Self
 from uuid import UUID, uuid4
 
-from cat_ai.bus.event_bus import CancelGoalSignal, EventBus, SpeechStopSignal
+from cat_ai.bus.event_bus import EventBus
 from cat_ai.config import AppConfig
 from cat_ai.executive.actions import ActionLedger
 from cat_ai.executive.goals import (
@@ -44,7 +42,6 @@ from cat_ai.executive.goals import (
     GOAL_FRAGMENT_KIND,
     GoalManager,
     goal_label_or_floor,
-    unclassified_goal_label,
 )
 from cat_ai.executive.planner import (
     ExecutiveCallResult,
@@ -73,29 +70,29 @@ from cat_ai.perception.full_parser import FullParser, select_thinking_budget
 from cat_ai.perception.identity import IdentityResolver, ResolvedIdentity
 from cat_ai.perception.micro_gate import (
     MicroGate,
-    build_stage1_messages,
-    detect_matched_watch_items,
 )
-from cat_ai.perception.pre_gate import (
-    _normalize_text,
-    _strip_leading_mention,
-    evaluate_pre_gate,
-)
+from cat_ai.runtime.control_lane import ControlLane
 from cat_ai.runtime.embeddings import (
     EmbeddingProvider,
 )
 from cat_ai.runtime.inference_queue import (
     PRIORITY_EXECUTIVE,
-    PRIORITY_PERCEPTION,
     InferenceQueue,
     InferenceQueueError,
     ReservationAbortedError,
     SlotReleaseChecker,
 )
 from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.runtime.perception_turn import (
+    PerceptionTurn,
+    estimate_prompt_tokens,
+    is_forget_candidate,
+)
+from cat_ai.runtime.private_watch_lane import PrivateWatchLane, ensure_private_dm_situation
 from cat_ai.runtime.turn_control import TurnControl
 from cat_ai.runtime.turn_types import (
     CONTINUE_TURN,
+    ContinueTurn,
     ExecutiveContext,
     PerceptionResult,
     TurnContext,
@@ -104,21 +101,17 @@ from cat_ai.runtime.turn_types import (
     WorkerReentryAdmission,
     WorkerReentryContext,
     WorkerTurnContext,
-    _ContinueTurn,
 )
 from cat_ai.runtime.wiring import build_engine_components
 from cat_ai.schemas.common import (
-    ActionState,
     CapturePolicy,
     ContextBundle,
     ContextFragment,
     InformationLabel,
     PermissionTier,
-    ProvenanceLevel,
     ReminderDeliveryState,
     ToolRiskTier,
     to_utc_iso,
-    utc_now,
 )
 from cat_ai.schemas.executive import (
     AckAndWorkOutput,
@@ -132,8 +125,8 @@ from cat_ai.schemas.executive import (
     RequestMoreMemoryOutput,
     RespondOutput,
 )
-from cat_ai.schemas.perception import FullParseLLMOutput, IntentType, InternalEvent, Percept
-from cat_ai.schemas.state import AttentionAgenda, SituationalState, WatchItem
+from cat_ai.schemas.perception import FullParseLLMOutput, InternalEvent, Percept
+from cat_ai.schemas.state import SituationalState, WatchItem
 from cat_ai.security.commitment_labels import (
     goal_summary_is_eligible,
     resolve_commitment_label,
@@ -157,7 +150,6 @@ from cat_ai.security.policy import (
     SecurityPolicyEngine,
     add_label_taint,
     audience_capped_read_tier,
-    can_issue_stream_control,
     compute_turn_taint,
     evaluate_stream_scopes,
     is_sender_admitted_for_turn,
@@ -180,28 +172,7 @@ from cat_ai.workers.base import (
 
 logger = logging.getLogger(__name__)
 
-# Deterministic pre-capture detector for explicit forget/erase commands (HIGH-2, P4).
-# Held strictly in RAM until Stage 2 confirms non-forget intent; uncertain candidates fail closed.
-_FORGET_CANDIDATE_RE = re.compile(
-    r"(?:\b(?:forget|erase|wipe|purge|scrub)\b|"
-    r"\b(?:don['’]?t|do\s+not)\s+remember\b|"
-    r"\bdelete\s+(?:that|this|my\s+(?:last|previous|secret|message|note|memory|record)|"
-    r"what\s+i\s+(?:just\s+)?said)\b)",
-    re.IGNORECASE,
-)
-
 _MAX_CONFLICT_NOTES_PER_STREAM: int = 32
-
-
-def _is_forget_candidate(text: str) -> bool:
-    """Return True if `text` is a deterministic forget/erase command candidate (HIGH-2)."""
-    return bool(text and _FORGET_CANDIDATE_RE.search(text))
-
-
-def _estimate_prompt_tokens(chars: int, *, chars_per_token: float = 2.8) -> int:
-    if chars <= 0:
-        return 1
-    return max(math.ceil(chars / chars_per_token), 1)
 
 
 def _goal_context_fragments_of(bundle: ContextBundle) -> tuple[ContextFragment, ...]:
@@ -293,7 +264,6 @@ class CognitiveEngine:
 
         self._owns_client = components.owns_client
         self._owns_embedder = components.owns_embedder
-        self._use_monotonic_latch = use_monotonic_latch
         self._untrusted_retention_days: int = components.untrusted_retention_days
         self._enable_background_consolidation = components.enable_background_consolidation
 
@@ -303,9 +273,62 @@ class CognitiveEngine:
         self._goal_handoff_confidence: dict[UUID, float] = {}
         self._belief_conflicts_by_stream: dict[str, list[dict[str, Any]]] = {}
 
+        # Foreground lanes (C9). Each gets explicit components and the engine operations it uses;
+        # the watch lane comes first because perception hands private watch matches to it.
+        self._watch_lane = PrivateWatchLane(
+            config=self.config,
+            world_state=self.world_state,
+            store=self.store,
+            policy=self.policy,
+            goals=self.goals,
+            privacy=self.privacy,
+            output=self.output,
+            allowed_scopes_for_stream=self._allowed_scopes_for_stream,
+            deliberate=self._deliberate_with_optional_stream,
+            render_goal_context=self._render_goal_context,
+            update_goal_status=self._update_goal_status,
+            grounded_reply_text=self._grounded_reply_text,
+        )
+        self._control = ControlLane(
+            config=self.config,
+            world_state=self.world_state,
+            store=self.store,
+            policy=self.policy,
+            goals=self.goals,
+            actions=self.actions,
+            mcp=self.mcp,
+            workers=self.workers,
+            output=self.output,
+            bus=self.bus,
+            turns=self._turns,
+            goal_handoff_confidence=self._goal_handoff_confidence,
+            use_monotonic_latch=use_monotonic_latch,
+            allowed_scopes_for_stream=self._allowed_scopes_for_stream,
+            update_goal_status=self._update_goal_status,
+        )
+        self._perception = PerceptionTurn(
+            config=self.config,
+            consolidator=self.consolidator,
+            world_state=self.world_state,
+            identity=self.identity,
+            store=self.store,
+            goals=self.goals,
+            actions=self.actions,
+            bus=self.bus,
+            privacy=self.privacy,
+            agenda=self.agenda,
+            inference_queue=self.inference_queue,
+            micro_gate=self.micro_gate,
+            full_parser=self.full_parser,
+            watch_lane=self._watch_lane,
+            last_event_by_stream=self._last_event_by_stream,
+            untrusted_retention_days=self._untrusted_retention_days,
+            allowed_scopes_for_stream=self._allowed_scopes_for_stream,
+            handle_forget_request=self._handle_forget_request,
+        )
         self.bus.subscribe_percepts(self._on_percept)
         self.bus.subscribe_internal(self._on_internal_event)
-        self.bus.subscribe_control(self._on_control_signal)
+        self.bus.subscribe_control(self._control.on_control_signal)
 
     def _untrusted_worker_floor(self, now: datetime) -> InformationLabel:
         """Build dynamic untrusted research floor bound to configured untrusted retention days."""
@@ -651,32 +674,6 @@ class CognitiveEngine:
     # Concurrent Interrupt-Capable Ingress (`submit_percept`) & Main Loop
     # ------------------------------------------------------------------
 
-    def _compute_latch_mono_args(
-        self, stream_id: str, percept_ts: datetime
-    ) -> tuple[float | None, float | None]:
-        """Return (last_ai_utterance_mono, now_mono) in live mode, or (None, None) in replay mode (M10)."""
-        mono_ts = self.world_state.get_last_ai_utterance_mono(stream_id)
-        if (
-            self._use_monotonic_latch
-            and mono_ts is not None
-            and abs((utc_now() - percept_ts).total_seconds()) < 10.0
-        ):
-            return mono_ts, time.monotonic()
-        return None, None
-
-    def _is_cancel_phrase(self, text: str) -> Literal["plural", "singular"] | None:
-        norm = _normalize_text(text)
-        stripped, _ = _strip_leading_mention(norm, self.config.salience.assistant_names)
-        plural = frozenset(p.lower() for p in self.config.salience.stage0_shortcuts.plural_cancel_phrases)
-        if stripped in plural:
-            return "plural"
-        singular = frozenset(
-            p.lower() for p in self.config.salience.stage0_shortcuts.singular_cancel_phrases
-        )
-        if stripped in singular:
-            return "singular"
-        return None
-
     async def submit_percept(self, percept: Percept) -> asyncio.Task[OutgoingAction | None]:
         """
         Non-blocking concurrent percept ingress (ADD-4, P10):
@@ -699,69 +696,11 @@ class CognitiveEngine:
             self._turns.track_task(task)
             return task
 
-        speech_stop_auth = can_issue_stream_control(
-            sit,
-            speaker_person_id=ident.person_id,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
-            control_kind="speech_stop",
-        )
-        cancel_auth = can_issue_stream_control(
-            sit,
-            speaker_person_id=ident.person_id,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
-            control_kind="goal_cancel",
-        )
-        confirm_auth = can_issue_stream_control(
-            sit,
-            speaker_person_id=ident.person_id,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
-            control_kind="confirm",
-        )
-        active_goals = self.goals.active_goals_for_stream(percept.stream_id)
-        pending_confs = self.goals.pending_confirmations_for_stream(
-            percept.stream_id, now=percept.timestamp
-        )
-        last_mono, now_mono = self._compute_latch_mono_args(percept.stream_id, percept.timestamp)
-        has_inflight = self._turns.has_inflight_turns(percept.stream_id)
-        pre = evaluate_pre_gate(
-            percept=percept,
-            speaker_person_id=ident.person_id,
-            speaker_is_owner=(ident.permission_tier == PermissionTier.OWNER),
-            situation=sit,
-            active_goals_in_stream=active_goals,
-            pending_confirmations_in_stream=pending_confs,
-            output_active_in_stream=(
-                self.world_state.is_output_active(percept.stream_id) or has_inflight
-            ),
-            config=self.config.salience,
-            now=percept.timestamp,
-            identity_confidence=ident.identity_confidence,
-            confirm_confidence_for_tool=self.policy.confidence_floor_for_tool,
-            sender_admitted=True,
-            speech_stop_authorized=speech_stop_auth,
-            cancel_authorized=cancel_auth,
-            confirm_authorized=confirm_auth,
-            last_ai_utterance_mono=last_mono,
-            now_mono=now_mono,
-            pending_confirmations_count=len(pending_confs),
-        )
+        stage0 = self._control.evaluate_stage0(percept, sit, ident)
+        pre, has_inflight = stage0.pre, stage0.has_inflight
 
         # Fast interrupt checks BEFORE spawning a queued full turn:
-        cancel_kind = self._is_cancel_phrase(percept.content) if pre.addressed_to_ai else None
-        is_inflight_cancel = (
-            cancel_auth
-            and has_inflight
-            and cancel_kind is not None
-            and ident.identity_confidence >= 0.80
-        )
-        is_fast_control = (
-            pre.route in ("speech_stop", "cancel_goal", "confirmation_reply")
-            or pre.reason == "ambiguous_pending_confirmations"
-            or is_inflight_cancel
-        )
+        is_fast_control = self._control.is_fast_control(percept, ident, stage0)
         if is_fast_control:
             # Execute immediately on the fast control path (zero blocking on slow Executive!)
             res = await self.handle_percept(percept)
@@ -774,7 +713,7 @@ class CognitiveEngine:
             return ctrl_task
 
         if (
-            _is_forget_candidate(percept.content)
+            is_forget_candidate(percept.content)
             and pre.addressed_to_ai
             and ident.person_id is not None
             and ident.identity_confidence >= 0.80
@@ -792,436 +731,47 @@ class CognitiveEngine:
 
     async def handle_percept(self, percept: Percept) -> OutgoingAction | None:
         """Process a single Percept through Verified Admission -> Stage 0 -> 1 -> 2 -> Executive -> Output."""
-        self.consolidator.notify_live_activity()
-        sit = self.world_state.get_situation(percept.stream_id)
-        await self.world_state.persist_situation(percept.stream_id)
-        ident = await self.identity.resolve(percept.source, audience_mode=sit.audience_mode)
-        event_id = str(percept.percept_id)
-
-        # 1. Verified Stream Admission BEFORE any capture, Stage 0 shortcut, or context access (CRITICAL-2, HIGH-5, P1)
-        sender_admitted = is_sender_admitted_for_turn(sit, ident)
-        if not sender_admitted:
-            _ = evaluate_pre_gate(
-                percept=percept,
-                speaker_person_id=ident.person_id,
-                speaker_is_owner=False,
-                situation=sit,
-                active_goals_in_stream=(),
-                pending_confirmations_in_stream=(),
-                output_active_in_stream=False,
-                config=self.config.salience,
-                now=percept.timestamp,
-                identity_confidence=ident.identity_confidence,
-                sender_admitted=False,
-                control_authorized=False,
-            )
-            # Quarantine cleanly: zero SQLite writes, zero RAM pollution, zero closed-stream replies.
+        # 1. Verified stream admission before any capture, Stage 0 shortcut or context access;
+        #    the percept's capture policy, label and audience-filtered window (C9: perception).
+        adm = await self._perception.admit(percept)
+        if adm is None:
             return None
-
-        # Sweep expired confirmations cleanly before Stage 0 / Executive
-        await self.goals.sweep_expired_confirmations(
-            now=percept.timestamp, actions=self.actions, bus=self.bus
-        )
-
-        # 2. Effective CapturePolicy & Visibility Scope (M7 >= 0.80 floor, unknown_bystander NO_STORE)
-        effective_capture = sit.capture_policy
-        if (
-            ident.permission_tier == PermissionTier.UNTRUSTED
-            and sit.audience_mode == "partial_unknown"
-            and self.config.security.default_capture_policy.get("unknown_bystander")
-            == CapturePolicy.NO_STORE
-        ):
-            effective_capture = CapturePolicy.NO_STORE
-        is_ephemeral = effective_capture == CapturePolicy.NO_STORE
-
-        # Always-ephemeral pre-capture holding for forget command candidates (HIGH-2, P4)
-        forget_candidate = _is_forget_candidate(percept.content)
-
-        # Snapshot prior turns & allowed audience scopes BEFORE building the percept's label
-        recent_before_raw = self.world_state.get_recent_turns(
-            percept.stream_id, limit=8, now=percept.timestamp
-        )
-        allowed_scopes = await self._allowed_scopes_for_stream(
-            sit,
-            current_speaker_id=ident.person_id,
-            current_speaker_tier=ident.permission_tier,
-            current_speaker_confidence=ident.identity_confidence,
-            recent_turns=recent_before_raw,
-        )
-
-        vis_scope = visibility_scope_for_capture(
-            situation=sit,
-            speaker_person_id=ident.person_id,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
-            effective_capture=effective_capture,
-        )
-        # If a guest/untrusted speaker is present in a partial_unknown room ("household" withheld
-        # from current audience), an utterance spoken aloud in that room right now gets stream scope
-        # (unless PRIVATE_ONLY, which stays strictly private:<speaker> and redirects to DM).
-        if (
-            vis_scope == "household"
-            and sit.audience_mode == "partial_unknown"
-            and "household" not in allowed_scopes
-        ):
-            vis_scope = f"stream:{sit.stream_id}"
-
-        provenance: ProvenanceLevel = (
-            "user_stated"
-            if (
-                ident.permission_tier in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
-                and ident.identity_confidence >= 0.80
-            )
-            else "external_untrusted"
-        )
-        # H2 / Decision 1: Low-confidence (< 0.80) turns (including low-confidence OWNER/HOUSEHOLD)
-        # NEVER receive indefinite/extended STM retention — bound strictly to UNTRUSTED tier (<= 1d).
-        effective_retention_tier = (
-            PermissionTier.UNTRUSTED
-            if (
-                ident.identity_confidence < 0.80
-                or ident.permission_tier == PermissionTier.UNTRUSTED
-            )
-            else ident.permission_tier
-        )
-        ret_days = self.config.security.retention_days.get(effective_retention_tier)
-        if effective_retention_tier == PermissionTier.UNTRUSTED and ret_days is None:
-            ret_days = self._untrusted_retention_days
-        ret_exp = (
-            percept.timestamp + timedelta(days=ret_days) if ret_days is not None else None
-        )
-        percept_tainted = (
-            provenance == "external_untrusted"
-            or ident.permission_tier in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
-            or ident.identity_confidence < 0.80
-        )
-        percept_label = InformationLabel(
-            visibility_constraints=(vis_scope,),
-            capture_policy=effective_capture,
-            provenance=provenance,
-            context_tainted=percept_tainted,
-            retention_class="raw",
-            content_expires_at=ret_exp,
-            source_ids=(event_id,),
-        )
-        percept_fragment = ContextFragment(
-            fragment_id=event_id,
-            kind="current_request",
-            content=f"{ident.display_name}: {percept.content}",
-            label=percept_label,
-        )
-
-        # ADD-2: Filter RAM window turns strictly by intended audience BEFORE prompt assembly!
-        recent_admitted = self.world_state.get_recent_turns(
-            percept.stream_id, limit=8, allowed_scopes=allowed_scopes, now=percept.timestamp
-        )
-        history_for_context = tuple(f"{t.speaker_label}: {t.content}" for t in recent_admitted)
-        window_event_ids_for_context = [t.event_id for t in recent_admitted]
-        window_fragments = tuple(
-            ContextFragment(
-                fragment_id=t.event_id,
-                kind="window_turn",
-                content=f"{t.speaker_label}: {t.content}",
-                label=t.effective_label,
-            )
-            for t in recent_admitted
-        )
-
-        # Stage 0: Verified Control Authority + Monotonic/Replay Latch + Confirmation Disambiguation
-        speech_stop_auth = can_issue_stream_control(
-            sit,
-            speaker_person_id=ident.person_id,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
-            control_kind="speech_stop",
-        )
-        cancel_auth = can_issue_stream_control(
-            sit,
-            speaker_person_id=ident.person_id,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
-            control_kind="goal_cancel",
-        )
-        confirm_auth = can_issue_stream_control(
-            sit,
-            speaker_person_id=ident.person_id,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
-            control_kind="confirm",
-        )
-        active_goals = self.goals.active_goals_for_stream(percept.stream_id)
-        pending_confs = self.goals.pending_confirmations_for_stream(
-            percept.stream_id, now=percept.timestamp
-        )
-        last_mono, now_mono = self._compute_latch_mono_args(percept.stream_id, percept.timestamp)
-        has_inflight = self._turns.has_inflight_turns(percept.stream_id)
-
-        pre = evaluate_pre_gate(
-            percept=percept,
-            speaker_person_id=ident.person_id,
-            speaker_is_owner=(ident.permission_tier == PermissionTier.OWNER),
-            situation=sit,
-            active_goals_in_stream=active_goals,
-            pending_confirmations_in_stream=pending_confs,
-            output_active_in_stream=(
-                self.world_state.is_output_active(percept.stream_id) or has_inflight
-            ),
-            config=self.config.salience,
-            now=percept.timestamp,
-            identity_confidence=ident.identity_confidence,
-            confirm_confidence_for_tool=self.policy.confidence_floor_for_tool,
-            sender_admitted=True,
-            speech_stop_authorized=speech_stop_auth,
-            cancel_authorized=cancel_auth,
-            confirm_authorized=confirm_auth,
-            last_ai_utterance_mono=last_mono,
-            now_mono=now_mono,
-            pending_confirmations_count=len(pending_confs),
-        )
-
-        # Build WindowTurn; for forget_candidate defer RAM capture until Stage 2 confirms non-forget (MEDIUM-1)
-        current_window_turn = WindowTurn(
-            event_id=event_id,
-            stream_id=percept.stream_id,
-            speaker_person_id=ident.person_id,
-            speaker_label=ident.display_name,
-            speaker_permission=ident.permission_tier,
-            identity_confidence=ident.identity_confidence,
-            content=percept.content,
-            is_efference_copy=False,
-            timestamp=percept.timestamp,
-            label=percept_label,
-        )
-        if not forget_candidate:
-            self.world_state.record_turn(current_window_turn)
-
-        persisted_to_stm = False
-
-        async def _persist_stm_if_permitted() -> None:
-            nonlocal persisted_to_stm
-            if persisted_to_stm or is_ephemeral:
-                return
-            if self.privacy.any_parent_fenced([event_id]):
-                return
-            ok = await self.store.append_short_term_event(
-                event_id=event_id,
-                trace_id=str(percept.trace_id),
-                stream_id=percept.stream_id,
-                visibility_scope=vis_scope,
-                visibility_constraints=percept_label.visibility_constraints,
-                speaker_person_id=ident.person_id,
-                raw_content=percept.content,
-                provenance=provenance,
-                context_tainted=percept_tainted,
-                retention_class="raw",
-                event_timestamp=percept.timestamp,
-                retention_expires_at=ret_exp,
-                capture_policy=effective_capture,
-            )
-            if ok:
-                persisted_to_stm = True
-                self._last_event_by_stream.setdefault(percept.stream_id, []).append(event_id)
-
-        if not is_ephemeral and not forget_candidate:
-            await _persist_stm_if_permitted()
-
-        if not is_ephemeral and not forget_candidate:
-            await self.store.record_trace(
-                trace_id=percept.trace_id,
-                event_id=event_id,
-                stage="stage0_pre_gate",
-                payload={
-                    "route": pre.route,
-                    "reason": pre.reason,
-                    "addressed": pre.addressed_to_ai,
-                    "identity_confidence": ident.identity_confidence,
-                },
-                capture_policy=effective_capture,
-            )
-
-        # Fast Stage 0: SpeechStop (halts playback & in-flight decode; preserves goals & due reminders!)
-        if pre.route == "speech_stop":
-            self._turns.abort_stream_turns(percept.stream_id)
-            await self.bus.publish_control(
-                SpeechStopSignal(
-                    stream_id=percept.stream_id,
-                    speaker_person_id=ident.person_id,
-                    reason=pre.reason,
-                )
-            )
-            return None
-
-        # Fast Stage 0: Goal Cancel (also aborts in-flight Executive decode on the same stream — P10!)
-        if pre.route == "cancel_goal" and pre.target_goal_ids:
-            async with self._turns.arbiter_lock:
-                is_owner_cancel = (
-                    ident.permission_tier == PermissionTier.OWNER
-                    and ident.identity_confidence >= 0.90
-                )
-                self._turns.abort_stream_turns(
-                    percept.stream_id,
-                    only_owner_person_id=None if is_owner_cancel else ident.person_id,
-                )
-                return await self._handle_cancel_shortcut(
-                    percept=percept,
-                    sit=sit,
-                    ident=ident,
-                    goal_ids=pre.target_goal_ids,
-                    vis_scope=vis_scope,
-                    allowed_scopes=allowed_scopes,
-                    source_event_id=event_id,
-                    percept_label=percept_label,
-                    persist_efference=(not is_ephemeral),
-                )
-
-        # Fast Stage 0: Cancel addressed while an in-flight turn is still decoding before Goal creation (P10)
-        cancel_kind = self._is_cancel_phrase(percept.content) if pre.addressed_to_ai else None
-        if (
-            cancel_auth
-            and has_inflight
-            and cancel_kind is not None
-            and ident.identity_confidence >= 0.80
-        ):
-            async with self._turns.arbiter_lock:
-                is_owner_cancel = (
-                    ident.permission_tier == PermissionTier.OWNER
-                    and ident.identity_confidence >= 0.90
-                )
-                aborted_cnt = self._turns.abort_stream_turns(
-                    percept.stream_id,
-                    only_owner_person_id=(
-                        None
-                        if (is_owner_cancel and cancel_kind == "plural")
-                        else ident.person_id
-                    ),
-                )
-                if aborted_cnt == 0 and is_owner_cancel:
-                    aborted_cnt = self._turns.abort_stream_turns(percept.stream_id)
-                cancelled = await self.goals.cancel_goals_for_speaker(
-                    percept.stream_id,
-                    ident.person_id,
-                    cancel_all=(cancel_kind == "plural"),
-                    speaker_is_owner=is_owner_cancel,
-                    actions=self.actions,
-                    now=percept.timestamp,
-                )
-                for cg in cancelled:
-                    self._turns.abort_goal_turns(cg.goal_id)
-                    await self.workers.cancel_goal_jobs(cg.goal_id)
-                    self._goal_handoff_confidence.pop(cg.goal_id, None)
-                if aborted_cnt > 0 or cancelled:
-                    msg = (
-                        f"Cancelled {len(cancelled)} goal(s) and stopped the in-progress request."
-                        if cancelled
-                        else "Cancelled the in-progress request."
-                    )
-                    return await self.output.emit(
-                        trace_id=percept.trace_id,
-                        goal_id=cancelled[0].goal_id if cancelled else uuid4(),
-                        target_stream_id=percept.stream_id,
-                        text=msg,
-                        source_event_ids=[event_id],
-                        visibility_scope=vis_scope,
-                        persist_efference=(not is_ephemeral),
-                        label=percept_label,
-                        expected_audience_revision=sit.audience_revision,
-                        allowed_scopes=allowed_scopes,
-                        now=percept.timestamp,
-                    )
-
-        # Fast Stage 0: Ambiguous Simultaneous Confirmations (P7 / HIGH-7 / P6-CRIT-1 — NEVER leak hidden summaries!)
-        if pre.reason == "ambiguous_pending_confirmations":
-            _conf, status = self.goals.find_unique_pending_confirmation(
-                percept.stream_id,
-                approver_person_id=ident.person_id,
-                allowed_scopes=allowed_scopes,
-                now=percept.timestamp,
-            )
-            if status != "unique":
-                return await self._emit_ambiguous_confirmation_prompt(
-                    percept=percept,
-                    sit=sit,
-                    ident=ident,
-                    vis_scope=vis_scope,
-                    allowed_scopes=allowed_scopes,
-                    source_event_id=event_id,
-                    percept_label=percept_label,
-                )
-
-        # Fast Stage 0: Unique / Explicitly Disambiguated Confirmation Approval (P7 / HIGH-7 / P6-CRIT-1)
-        if pre.route == "confirmation_reply" and pre.matched_confirmation_id is not None:
-            target_conf_id = pre.matched_confirmation_id
-            if pre.reason != "exact_confirmation_disambiguated_by_reply":
-                unique_conf, conf_status = self.goals.find_unique_pending_confirmation(
-                    percept.stream_id,
-                    approver_person_id=ident.person_id,
-                    allowed_scopes=allowed_scopes,
-                    now=percept.timestamp,
-                )
-                if conf_status == "ambiguous":
-                    return await self._emit_ambiguous_confirmation_prompt(
-                        percept=percept,
-                        sit=sit,
-                        ident=ident,
-                        vis_scope=vis_scope,
-                        allowed_scopes=allowed_scopes,
-                        source_event_id=event_id,
-                        percept_label=percept_label,
-                    )
-                if conf_status == "unique" and unique_conf is not None:
-                    target_conf_id = unique_conf.confirmation_id
-                elif conf_status == "none":
-                    return await self.output.emit(
-                        trace_id=percept.trace_id,
-                        goal_id=uuid4(),
-                        target_stream_id=percept.stream_id,
-                        text="That confirmation is no longer valid in this stream audience.",
-                        source_event_ids=[event_id],
-                        visibility_scope=vis_scope,
-                        persist_efference=False,
-                        label=percept_label,
-                        expected_audience_revision=sit.audience_revision,
-                        allowed_scopes=allowed_scopes,
-                        now=percept.timestamp,
-                    )
-            async with self._turns.arbiter_lock:
-                return await self._handle_confirmation_shortcut(
-                    percept=percept,
-                    sit=sit,
-                    ident=ident,
-                    confirmation_id=target_conf_id,
-                    vis_scope=vis_scope,
-                    allowed_scopes=allowed_scopes,
-                    source_event_id=event_id,
-                    percept_label=percept_label,
-                    persist_efference=(not is_ephemeral),
-                )
+        # 2. Stage 0: verified control authority, latch and confirmation disambiguation.
+        stage0 = self._control.evaluate_stage0(percept, adm.sit, adm.ident)
+        # 3. Working-memory turn, STM row and Stage 0 trace (deferred for a forget candidate).
+        captured = await self._perception.capture(adm, stage0.pre)
+        # 4. Stage 0 shortcuts end the turn here.
+        shortcut = await self._control.handle_stage0(adm, stage0)
+        if shortcut is not CONTINUE_TURN:
+            return shortcut
 
         # Register per-turn abort event for Stage 1/2/Executive cancellation (P10)
         turn_abort = asyncio.Event()
-        self._turns.register_turn_abort(percept.stream_id, turn_abort, owner_person_id=ident.person_id)
+        self._turns.register_turn_abort(
+            percept.stream_id, turn_abort, owner_person_id=adm.ident.person_id
+        )
         try:
             return await self._handle_perception_and_executive(
                 percept=percept,
-                sit=sit,
-                ident=ident,
-                event_id=event_id,
-                vis_scope=vis_scope,
-                effective_capture=effective_capture,
-                is_ephemeral=is_ephemeral,
-                forget_candidate=forget_candidate,
-                persisted_to_stm=persisted_to_stm,
-                persist_stm_cb=_persist_stm_if_permitted,
-                current_window_turn=current_window_turn,
-                percept_label=percept_label,
-                percept_fragment=percept_fragment,
-                recent_before_raw=recent_before_raw,
-                recent_admitted=recent_admitted,
-                history_for_context=history_for_context,
-                window_event_ids_for_context=window_event_ids_for_context,
-                window_fragments=window_fragments,
-                allowed_scopes=allowed_scopes,
-                pre=pre,
+                sit=adm.sit,
+                ident=adm.ident,
+                event_id=adm.event_id,
+                vis_scope=adm.vis_scope,
+                effective_capture=adm.effective_capture,
+                is_ephemeral=adm.is_ephemeral,
+                forget_candidate=adm.forget_candidate,
+                persisted_to_stm=captured.persisted_to_stm,
+                persist_stm_cb=captured.persist_stm,
+                current_window_turn=captured.window_turn,
+                percept_label=adm.percept_label,
+                percept_fragment=adm.percept_fragment,
+                recent_before_raw=adm.recent_before_raw,
+                recent_admitted=adm.recent_admitted,
+                history_for_context=adm.history_for_context,
+                window_event_ids_for_context=adm.window_event_ids_for_context,
+                window_fragments=adm.window_fragments,
+                allowed_scopes=adm.allowed_scopes,
+                pre=stage0.pre,
                 turn_abort=turn_abort,
             )
         finally:
@@ -1299,469 +849,8 @@ class CognitiveEngine:
     async def _fg_perception(
         self, ctx: TurnContext
     ) -> PerceptionResult | OutgoingAction | None:
-        """
-        Foreground phase 1, perception: Stage 1 / Stage 2 on Slot 0, watch matching, the
-        ephemeral forget route, Stage 2 traces, the N-gate, private watch lanes and the public
-        re-parse. Returns the turn's result when the turn ends here.
-        """
-        # Stage 1 & Stage 2 on Pinned Slot 0 via InferenceQueue (A1 private watch lane, A4 prefix reservation)
-        active_agenda = self.agenda.eligible_agenda(
-            situation=ctx.sit,
-            allowed_scopes=ctx.allowed_scopes,
-            now=ctx.percept.timestamp,
-        )
-        # CRITICAL-2: On PRIVATE_ONLY / private:<speaker> turns, NEVER allow another person's
-        # watch item to observe or match this speaker's private utterance!
-        if ctx.vis_scope.startswith("private:") or any(
-            sc.startswith("private:") for sc in ctx.percept_label.visibility_constraints
-        ):
-            active_agenda = AttentionAgenda(
-                items=tuple(
-                    w
-                    for w in active_agenda.items
-                    if ctx.ident.person_id is not None and w.owner_person_id == ctx.ident.person_id
-                ),
-                updated_at=active_agenda.updated_at,
-            )
-        private_agenda_present = ctx.sit.audience_mode != "private_dm" and any(
-            w.visibility_scope.startswith("private:") or w.delivery_policy == "private_dm_only"
-            for w in active_agenda.items
-        )
-        private_agenda_src_ids = list(
-            dict.fromkeys(
-                str(w.source_event_id)
-                for w in active_agenda.items
-                if w.source_event_id is not None and w.visibility_scope.startswith("private:")
-            )
-        )
-        matched_watches: list[WatchItem] = []
-        stage1_msgs: list[dict[str, str]]
-        gate_decision: Literal["S", "N", "E"] = "E"
-        low_confidence_fallback = False
-        stage2_saw_private_watches = False
-
-        # Compute whether the admitted prompt context contains NO_STORE fragments (ADD-3)
-        stage0_bundle_preview, _ = assemble_context_bundle(
-            purpose="perception_preview",
-            situation=ctx.sit,
-            allowed_scopes=tuple(dict.fromkeys([*ctx.allowed_scopes, ctx.vis_scope])),
-            fragments=[ctx.percept_fragment, *ctx.window_fragments],
-            allow_no_store=True,
-            now=ctx.percept.timestamp,
-        )
-        perception_trace_capture = (
-            CapturePolicy.NO_STORE
-            if (
-                ctx.is_ephemeral
-                or ctx.forget_candidate
-                or private_agenda_present
-                or not label_permits_persistence(stage0_bundle_preview.effective_label)
-            )
-            else ctx.effective_capture
-        )
-
-        # Estimate & trim Slot 0 prompt inputs to Slot 0's input budget before acquiring Slot 0 (MEDIUM-5 / P10)
-        profile = self.config.models.current_profile
-        slot0_role = profile.roles["perception_full"]
-        slot0_queue_max_prompt = max(
-            min(self.inference_queue.per_slot_limit, self.inference_queue.ctx_size)
-            - slot0_role.max_tokens
-            - 128,
-            256,
-        )
-        role_input_budget = slot0_role.effective_input_budget(
-            profile.server, template_overhead_tokens=128
-        )
-        slot0_max_prompt_tokens = (
-            min(slot0_queue_max_prompt, role_input_budget)
-            if role_input_budget is not None
-            else slot0_queue_max_prompt
-        )
-        slot0_max_chars = max(int(slot0_max_prompt_tokens * 2.8) - 256, 512)
-        slot0_fixed_chars = (
-            1800
-            + sum(len(w.description) + 40 for w in active_agenda.items)
-            + len(ctx.ident.display_name)
-            + 16
-        )
-        slot0_avail_chars = max(slot0_max_chars - slot0_fixed_chars, 256)
-        slot0_content = slot0_role.truncate_to_input_budget(
-            ctx.percept.content, server=profile.server
-        )
-        latest_char_cap = max(int(slot0_avail_chars * 0.75), 256)
-        if len(slot0_content) > latest_char_cap:
-            slot0_content = slot0_content[:latest_char_cap] + "\n...[truncated to Slot 0 budget]"
-        slot0_percept = (
-            ctx.percept.model_copy(update={"content": slot0_content})
-            if slot0_content != ctx.percept.content
-            else ctx.percept
-        )
-        rem_hist_chars = max(slot0_avail_chars - len(slot0_content), 0)
-        trimmed_hist_rev: list[str] = []
-        used_hist_chars = 0
-        for h_line in reversed(ctx.history_for_context):
-            if used_hist_chars >= rem_hist_chars:
-                break
-            remaining = rem_hist_chars - used_hist_chars
-            if len(h_line) > remaining:
-                if remaining >= 64:
-                    trimmed_hist_rev.append(h_line[: remaining - 16] + "...[truncated]")
-                    used_hist_chars = rem_hist_chars
-                break
-            trimmed_hist_rev.append(h_line)
-            used_hist_chars += len(h_line)
-        slot0_history = tuple(reversed(trimmed_hist_rev))
-        stage1_preview_chars = (
-            1800
-            + sum(len(h) for h in slot0_history)
-            + len(slot0_content)
-            + sum(len(w.description) + 40 for w in active_agenda.items)
-        )
-        slot0_prompt_tokens = min(
-            _estimate_prompt_tokens(stage1_preview_chars), slot0_max_prompt_tokens
-        )
-        slot0_prefix_key = (
-            f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:priv={int(private_agenda_present)}"
-        )
-
-        try:
-            async with self.inference_queue.slot_session(
-                id_slot=slot0_role.id_slot,
-                priority=PRIORITY_PERCEPTION,
-                prompt_tokens=slot0_prompt_tokens,
-                output_tokens=slot0_role.max_tokens,
-                thinking_tokens=0,
-                template_overhead=128,
-                prefix_key=slot0_prefix_key,
-                abort_event=ctx.turn_abort,
-            ) as slot0_res:
-                if ctx.pre.route == "stage1_micro_gate":
-                    gate_out = await self.micro_gate.evaluate(
-                        percept=slot0_percept,
-                        speaker_label=ctx.ident.display_name,
-                        situation=ctx.sit,
-                        recent_history=slot0_history,
-                        agenda=active_agenda,
-                        in_active_latch=ctx.pre.addressed_to_ai,
-                        abort_event=slot0_res.abort_event,
-                    )
-                    if slot0_res.abort_event.is_set() or self.privacy.any_parent_fenced([ctx.event_id]):
-                        return None
-                    stage1_msgs = gate_out.stage1_messages
-                    matched_watches = list(
-                        dict.fromkeys(
-                            [
-                                *gate_out.matched_watch_items,
-                                *detect_matched_watch_items(ctx.percept, active_agenda),
-                            ]
-                        )
-                    )
-                    gate_decision = gate_out.result.decision
-                    low_confidence_fallback = gate_out.result.low_confidence_fallback
-                    await self.store.record_trace(
-                        trace_id=ctx.percept.trace_id,
-                        event_id=ctx.event_id,
-                        context_event_ids=list(
-                            dict.fromkeys([*ctx.window_event_ids_for_context, *private_agenda_src_ids])
-                        ),
-                        stage="stage1_micro_gate",
-                        payload=gate_out.result.model_dump(mode="json"),
-                        capture_policy=perception_trace_capture,
-                    )
-                    if gate_decision == "S":
-                        return None
-                    # Stage 2 suffix extension in the SAME Slot 0 reservation (100% KV prefix reuse!)
-                    stage2_saw_private_watches = private_agenda_present
-                    parsed = await self.full_parser.parse(
-                        stage1_messages=stage1_msgs,
-                        include_private_watches=True,
-                        abort_event=slot0_res.abort_event,
-                    )
-                else:
-                    # Direct addressed turn: match private watch hints deterministically in code,
-                    # and run Stage 2 via clean public parse (ZERO private watch text in prompt — M1!)
-                    matched_watches = list(detect_matched_watch_items(ctx.percept, active_agenda))
-                    if private_agenda_present:
-                        stage2_saw_private_watches = False
-                        parsed = await self.full_parser.parse_public(
-                            agenda=active_agenda,
-                            recent_history=slot0_history,
-                            latest_line=f"{ctx.ident.display_name}: {slot0_content}",
-                            floor_holder=ctx.sit.floor_holder_person_id,
-                            in_active_latch=True,
-                            allowed_scopes=ctx.allowed_scopes,
-                            abort_event=slot0_res.abort_event,
-                        )
-                    else:
-                        stage1_msgs = build_stage1_messages(
-                            agenda=active_agenda,
-                            recent_history=slot0_history,
-                            latest_line=f"{ctx.ident.display_name}: {slot0_content}",
-                            floor_holder=ctx.sit.floor_holder_person_id,
-                            in_active_latch=True,
-                        )
-                        parsed = await self.full_parser.parse(
-                            stage1_messages=stage1_msgs,
-                            include_private_watches=True,
-                            abort_event=slot0_res.abort_event,
-                        )
-
-                if slot0_res.abort_event.is_set() or self.privacy.any_parent_fenced([ctx.event_id]):
-                    self.inference_queue.set_release_hint(slot0_res, aborted=True)
-                    return None
-                if not private_agenda_present and not ctx.is_ephemeral and not ctx.forget_candidate:
-                    self.inference_queue.set_release_hint(
-                        slot0_res, resident_tokens=slot0_prompt_tokens
-                    )
-        except ReservationAbortedError:
-            return None
-        except InferenceQueueError as exc:
-            logger.warning("Slot 0 perception queue unavailable (%s); degrading cleanly.", exc)
-            return None
-
-        # Merge semantic WatchItem matches reported by Stage 2 ONLY from watches visible to that Stage 2 pass
-        seen_watch_ids = {w.watch_id for w in matched_watches}
-        if stage2_saw_private_watches or not private_agenda_present:
-            for idx in parsed.matched_watch_indices:
-                if 0 <= idx < len(active_agenda.items):
-                    item = active_agenda.items[idx]
-                    if item.watch_id not in seen_watch_ids:
-                        matched_watches.append(item)
-                        seen_watch_ids.add(item.watch_id)
-        else:
-            public_only_items = [
-                w
-                for w in active_agenda.items
-                if w.delivery_policy != "private_dm_only"
-                and not w.visibility_scope.startswith("private:")
-            ]
-            for idx in parsed.matched_watch_indices:
-                if 0 <= idx < len(public_only_items):
-                    item = public_only_items[idx]
-                    if item.watch_id not in seen_watch_ids:
-                        matched_watches.append(item)
-                        seen_watch_ids.add(item.watch_id)
-
-        # Filter out any watch item fenced mid-flight
-        matched_watches = [
-            w
-            for w in matched_watches
-            if not self.privacy.any_parent_fenced(
-                [
-                    str(w.watch_id),
-                    *([str(w.source_event_id)] if w.source_event_id is not None else []),
-                ]
-            )
-        ]
-
-        private_watches = [
-            w
-            for w in matched_watches
-            if (w.delivery_policy == "private_dm_only" or w.visibility_scope.startswith("private:"))
-            and ctx.sit.audience_mode != "private_dm"
-        ]
-        public_watches = [w for w in matched_watches if w not in private_watches]
-        matched_watch_src_ids = list(
-            dict.fromkeys(
-                str(w.source_event_id) for w in matched_watches if w.source_event_id is not None
-            )
-        )
-        public_watch_src_ids = list(
-            dict.fromkeys(
-                str(w.source_event_id) for w in public_watches if w.source_event_id is not None
-            )
-        )
-
-        # Always-Ephemeral Forget Requests (HIGH-2, P4, P5):
-        # NEVER persist command text or Stage 2 traces to SQLite; evict RAM on every branch!
-        if parsed.intent == IntentType.FORGET_REQUEST:
-            forget_scopes = tuple(
-                dict.fromkeys(
-                    [
-                        *ctx.allowed_scopes,
-                        ctx.vis_scope,
-                        *(
-                            [f"private:{ctx.ident.person_id}"]
-                            if ctx.ident.person_id and ctx.ident.identity_confidence >= 0.80
-                            else []
-                        ),
-                    ]
-                )
-            )
-            return await self._handle_forget_request(
-                percept=ctx.percept,
-                sit=ctx.sit,
-                ident=ctx.ident,
-                parsed=parsed,
-                allowed_scopes=forget_scopes,
-                vis_scope=ctx.vis_scope,
-                forget_event_id=ctx.event_id,
-                was_persisted_to_stm=ctx.persisted_to_stm,
-            )
-
-        # Confirmed NOT a forget request -> record deferred RAM turn and persist held STM row if permitted (MEDIUM-1)
-        if ctx.forget_candidate:
-            if not self.privacy.any_parent_fenced([ctx.event_id]):
-                self.world_state.record_turn(ctx.current_window_turn)
-            if not ctx.is_ephemeral:
-                await ctx.persist_stm_cb()
-
-        stage2_ctx_ids = list(
-            dict.fromkeys(
-                [*ctx.window_event_ids_for_context, *private_agenda_src_ids, *matched_watch_src_ids]
-            )
-        )
-        # M1 / CRITICAL-1: NEVER write parsed_json or shared-room trace when private_agenda_present or NO_STORE!
-        stage2_trace_cap = (
-            CapturePolicy.NO_STORE
-            if (
-                ctx.is_ephemeral
-                or private_agenda_present
-                or bool(private_watches)
-                or not label_permits_persistence(stage0_bundle_preview.effective_label)
-            )
-            else ctx.effective_capture
-        )
-        await self.store.record_trace(
-            trace_id=ctx.percept.trace_id,
-            event_id=ctx.event_id,
-            context_event_ids=stage2_ctx_ids,
-            stage="stage2_full_parse",
-            payload=parsed.model_dump(mode="json"),
-            capture_policy=stage2_trace_cap,
-        )
-        # P6-HIGH-1: Only persist Stage 2 parsed_json directly onto `short_term_events` when NO
-        # external rolling-window turns entered Stage 2 (self-contained parse). When window turns
-        # were exposed, `stage2_full_parse` is already stored in `cognitive_traces` WITH full
-        # `trace_context_events` linkage so both explicit forget and retention sweeps purge it cleanly!
-        if (
-            not ctx.is_ephemeral
-            and not private_watches
-            and not private_agenda_present
-            and not ctx.window_event_ids_for_context
-            and stage2_trace_cap != CapturePolicy.NO_STORE
-            and label_permits_persistence(stage0_bundle_preview.effective_label)
-        ):
-            await self.store.update_short_term_event_parsed(
-                ctx.event_id, parsed.model_dump(mode="json")
-            )
-
-        # On N decision, stay silent unless low-mass AND Stage 2 confirms direct request or WatchItem match
-        if gate_decision == "N":
-            allow_engage = ctx.pre.addressed_to_ai or bool(active_agenda.items)
-            should_escalate = (
-                low_confidence_fallback
-                and allow_engage
-                and (
-                    (
-                        parsed.target_kind == "self"
-                        and parsed.intent
-                        in (
-                            IntentType.DIRECT_REQUEST,
-                            IntentType.QUESTION,
-                            IntentType.FORGET_REQUEST,
-                            IntentType.CONFIRMATION_REPLY,
-                        )
-                    )
-                    or bool(matched_watches)
-                )
-            )
-            if not should_escalate:
-                return None
-
-        # Mark matched WatchItems fired (never persisting fired_at to SQLite on NO_STORE turns)
-        for watch in matched_watches:
-            await self.agenda.mark_fired(
-                watch.watch_id, now=ctx.percept.timestamp, persist=(not ctx.is_ephemeral)
-            )
-
-        private_by_owner: dict[str, list[WatchItem]] = {}
-        for watch in private_watches:
-            private_by_owner.setdefault(watch.owner_person_id, []).append(watch)
-
-        is_direct_ai_turn = (ctx.pre.route == "direct_full_parse") or (
-            ctx.pre.addressed_to_ai and parsed.target_kind == "self"
-        )
-
-        # Case B: Unaddressed ambient turn matching ONLY private_dm_only watch item(s) (A1, P12)
-        if private_by_owner and not is_direct_ai_turn and not public_watches:
-            # Evict Slot 0 private-lane cache before leaving perception
-            self.inference_queue.evict_resident_cache(slot0_role.id_slot)
-            return await self._handle_ambient_private_watches(
-                percept=ctx.percept,
-                sit=ctx.sit,
-                ident=ctx.ident,
-                event_id=ctx.event_id,
-                effective_capture=ctx.effective_capture,
-                is_ephemeral=ctx.is_ephemeral,
-                percept_label=ctx.percept_label,
-                private_by_owner=private_by_owner,
-                recent_admitted=ctx.recent_admitted,
-                recent_before_raw=ctx.recent_before_raw,
-                allowed_scopes=ctx.allowed_scopes,
-                parsed=parsed,
-                turn_abort=ctx.turn_abort,
-            )
-
-        # If Stage 2 ran in the private matching lane (ambient with private watches) AND a public
-        # room reply is also required, drop private-lane reasoning/KV suffix and sanitize/re-parse!
-        public_parsed = parsed
-        if stage2_saw_private_watches:
-            self.inference_queue.evict_resident_cache(slot0_role.id_slot)
-            if parsed.memory_queries:
-                try:
-                    async with self.inference_queue.slot_session(
-                        id_slot=slot0_role.id_slot,
-                        priority=PRIORITY_PERCEPTION,
-                        prompt_tokens=slot0_prompt_tokens,
-                        output_tokens=slot0_role.max_tokens,
-                        thinking_tokens=0,
-                        template_overhead=128,
-                        prefix_key=f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:pub",
-                        abort_event=ctx.turn_abort,
-                    ) as pub_slot:
-                        public_parsed = await self.full_parser.parse_public(
-                            agenda=active_agenda,
-                            recent_history=slot0_history,
-                            latest_line=f"{ctx.ident.display_name}: {slot0_content}",
-                            floor_holder=ctx.sit.floor_holder_person_id,
-                            in_active_latch=ctx.pre.addressed_to_ai,
-                            allowed_scopes=ctx.allowed_scopes,
-                            abort_event=pub_slot.abort_event,
-                        )
-                except ReservationAbortedError:
-                    return None
-                except InferenceQueueError as exc:
-                    logger.warning(
-                        "Slot 0 public re-parse queue unavailable (%s); degrading cleanly.", exc
-                    )
-                    return None
-            else:
-                public_parsed = parsed.model_copy(
-                    update={
-                        "topic_summary": ctx.percept.content.strip()[:120] or "User request",
-                        "memory_queries": [],
-                    }
-                )
-
-        # Case A: Direct addressed turn (or public watch) + matched private_dm_only watch(es):
-        # Deliver isolated out-of-band private DM nudge(s) per owner, keep main reply in stream!
-        if private_by_owner:
-            await self._emit_out_of_band_private_watches(
-                percept=ctx.percept,
-                event_id=ctx.event_id,
-                is_ephemeral=ctx.is_ephemeral,
-                percept_label=ctx.percept_label,
-                private_by_owner=private_by_owner,
-            )
-
-        return PerceptionResult(
-            private_agenda_present=private_agenda_present,
-            private_watches=private_watches,
-            public_watches=public_watches,
-            public_watch_src_ids=public_watch_src_ids,
-            public_parsed=public_parsed,
-        )
+        """Foreground phase 1, perception (`PerceptionTurn.run`; C9)."""
+        return await self._perception.run(ctx)
 
     async def _fg_first_pass(
         self, ctx: TurnContext, perc: PerceptionResult, st: TurnState
@@ -2011,7 +1100,7 @@ class CognitiveEngine:
         perc: PerceptionResult,
         ex: ExecutiveContext,
         st: TurnState,
-    ) -> _ContinueTurn | OutgoingAction | None:
+    ) -> ContinueTurn | OutgoingAction | None:
         """
         Foreground phase 3, commitment resolution: observe-only, the restricted commitment pass
         and goal association for a first-pass output (deferred across an escalation).
@@ -2041,7 +1130,7 @@ class CognitiveEngine:
         *,
         budget: int,
         fence_ids: list[str],
-    ) -> _ContinueTurn | None:
+    ) -> ContinueTurn | None:
         """
         C8 block A, shared by the first pass and both second passes: resolve the current
         output's stance. Observe-only ends the turn without a goal (authorized cancellations
@@ -2175,7 +1264,7 @@ class CognitiveEngine:
         perc: PerceptionResult,
         ex: ExecutiveContext,
         st: TurnState,
-    ) -> _ContinueTurn | OutgoingAction | None:
+    ) -> ContinueTurn | OutgoingAction | None:
         """
         Foreground phase 4, the optional second pass: one bounded thinking escalation or memory
         escalation (rebuilding the deliberation context), each with its own commitment
@@ -2350,7 +1439,7 @@ class CognitiveEngine:
         snippet_cap: int,
         extra_note: str | None,
         trace_stage: str,
-    ) -> _ContinueTurn | None:
+    ) -> ContinueTurn | None:
         """
         C8 block B, shared by the thinking and recall escalations once each has prepared its
         context: the second deliberation, its abort and fence check, its trace, then stance
@@ -3065,13 +2154,7 @@ class CognitiveEngine:
 
     def _ensure_private_dm_situation(self, dm_stream: str, owner_person_id: str) -> SituationalState:
         """Ensure dm:<owner> defaults to private_dm without clobbering existing config."""
-        if dm_stream not in self.world_state._situations:
-            return self.world_state.ensure_stream(
-                dm_stream,
-                audience_mode="private_dm",
-                known_audience_ids=(owner_person_id,),
-            )
-        return self.world_state.get_situation(dm_stream)
+        return ensure_private_dm_situation(self.world_state, dm_stream, owner_person_id)
 
     @staticmethod
     def _owner_scoped_observation_label(
@@ -3079,64 +2162,6 @@ class CognitiveEngine:
     ) -> InformationLabel:
         """Compatibility delegate for `context_assembler.owner_scoped_observation_label` (C5)."""
         return owner_scoped_observation_label(base_label, owner_person_id)
-
-    async def _emit_out_of_band_private_watches(
-        self,
-        *,
-        percept: Percept,
-        event_id: str,
-        is_ephemeral: bool,
-        percept_label: InformationLabel,
-        private_by_owner: dict[str, list[WatchItem]],
-    ) -> None:
-        """
-        Deliver concise out-of-band private DM nudge(s) per distinct owner when a direct
-        addressed turn (or public watch) also matched private_dm_only WatchItem(s) (A1 / M1).
-        """
-        for owner_pid, owner_watches in private_by_owner.items():
-            dm_stream = f"dm:{owner_pid}"
-            dm_sit = self._ensure_private_dm_situation(dm_stream, owner_pid)
-            dm_allowed_scopes = await self._allowed_scopes_for_stream(dm_sit)
-            owner_vis = f"private:{owner_pid}"
-            obs_label = self._owner_scoped_observation_label(percept_label, owner_pid)
-            if not label_permitted_for_audience(obs_label, dm_allowed_scopes):
-                continue
-            watch_labels = [label_from_watch_item(w) for w in owner_watches]
-            nudge_label = combine_labels([obs_label, *watch_labels], retention_class="derived")
-            dm_ephemeral = (
-                is_ephemeral
-                or dm_sit.capture_policy == CapturePolicy.NO_STORE
-                or not label_permits_persistence(nudge_label)
-            )
-            owner_watch_src_ids = [
-                str(w.source_event_id) for w in owner_watches if w.source_event_id is not None
-            ]
-            owner_source_ids = list(
-                dict.fromkeys([event_id, *owner_watch_src_ids, *nudge_label.source_ids])
-            )
-            if self.privacy.any_parent_fenced(owner_source_ids):
-                continue
-            nudge_goal_id = (
-                next((w.source_goal_id for w in owner_watches if w.source_goal_id is not None), None)
-                or uuid4()
-            )
-            watch_summary = "; ".join(w.description for w in owner_watches)
-            nudge_text = f"Private heads-up (from {percept.stream_id}): {watch_summary}"
-            await self.output.emit(
-                trace_id=percept.trace_id,
-                goal_id=nudge_goal_id,
-                target_stream_id=dm_stream,
-                text=nudge_text,
-                source_event_ids=owner_source_ids,
-                visibility_scope=owner_vis,
-                persist_efference=(not dm_ephemeral),
-                label=nudge_label,
-                expected_audience_revision=dm_sit.audience_revision,
-                delivery_kind="nudge",
-                retention_expires_at=nudge_label.content_expires_at,
-                allowed_scopes=dm_allowed_scopes,
-                now=percept.timestamp,
-            )
 
     async def _handle_ambient_private_watches(
         self,
@@ -3155,225 +2180,22 @@ class CognitiveEngine:
         parsed: FullParseLLMOutput,
         turn_abort: asyncio.Event,
     ) -> OutgoingAction | None:
-        """
-        Build a fresh owner-authorized ContextBundle per matched owner and deliver isolated
-        private DM nudges to `dm:<owner>` while staying completely silent in the shared room (A1, P12).
-        """
-        exec_role = self.config.models.current_profile.roles["executive"]
-        budget = select_thinking_budget(parsed, exec_role)
-        last_emitted: OutgoingAction | None = None
-
-        for owner_pid, owner_watches in private_by_owner.items():
-            dm_stream = f"dm:{owner_pid}"
-            dm_sit = self._ensure_private_dm_situation(dm_stream, owner_pid)
-            dm_allowed_scopes = await self._allowed_scopes_for_stream(dm_sit)
-            owner_vis = f"private:{owner_pid}"
-
-            owner_person = await self.store.get_person(owner_pid)
-            owner_tier = (
-                owner_person.permission_tier if owner_person is not None else PermissionTier.HOUSEHOLD
-            )
-
-            def _can_read_for_owner(entity_id: str, _tier: PermissionTier = owner_tier, _pid: str = owner_pid) -> bool:
-                return self.policy.can_read_resource(
-                    entity_id,
-                    permission_tier=_tier,
-                    speaker_person_id=_pid,
-                )
-
-            snapshot = self.world_state.format_present_snapshot(
-                percept.stream_id,
-                now=percept.timestamp,
-                entity_filter=_can_read_for_owner,
-            )
-
-            # Build fresh owner-authorized ContextBundle from room observation + matched watches ONLY (CRITICAL-2)
-            obs_label = self._owner_scoped_observation_label(percept_label, owner_pid)
-            if not label_permitted_for_audience(obs_label, dm_allowed_scopes):
-                continue
-            obs_frag = ContextFragment(
-                fragment_id=event_id,
-                kind="current_request",
-                content=f"{ident.display_name}: {percept.content}",
-                label=obs_label,
-            )
-            owner_window_frags: list[ContextFragment] = []
-            for t in recent_admitted:
-                if any(
-                    not sc
-                    or sc == FAIL_CLOSED_SCOPE
-                    or (sc.startswith("private:") and sc != owner_vis)
-                    for sc in t.effective_label.visibility_constraints
-                ):
-                    continue
-                scoped_turn_label = self._owner_scoped_observation_label(
-                    t.effective_label, owner_pid
-                )
-                if not label_permitted_for_audience(scoped_turn_label, dm_allowed_scopes):
-                    continue
-                owner_window_frags.append(
-                    ContextFragment(
-                        fragment_id=t.event_id,
-                        kind="window_turn",
-                        content=f"{t.speaker_label}: {t.content}",
-                        label=scoped_turn_label,
-                    )
-                )
-            owner_watch_frags = [
-                ContextFragment(
-                    fragment_id=str(w.watch_id),
-                    kind="watch_item",
-                    content=w.description,
-                    label=label_from_watch_item(w),
-                )
-                for w in owner_watches
-            ]
-            # R-IF1: the DM prompt's goal / confirmation text is labelled context.
-            dm_goal_frags = self.goals.context_fragments(
-                dm_stream, allowed_scopes=dm_allowed_scopes, now=percept.timestamp
-            )
-            dm_bundle, _ = assemble_context_bundle(
-                purpose="private_watch_nudge",
-                situation=dm_sit,
-                allowed_scopes=dm_allowed_scopes,
-                fragments=[obs_frag, *owner_window_frags, *owner_watch_frags, *dm_goal_frags],
-                allow_no_store=True,
-                now=percept.timestamp,
-            )
-            dm_handle_map, dm_goals_block, dm_conf_block = self._render_goal_context(
-                dm_stream,
-                bundle=dm_bundle,
-                allowed_scopes=dm_allowed_scopes,
-                now=percept.timestamp,
-            )
-
-            dm_ephemeral = (
-                is_ephemeral
-                or dm_sit.capture_policy == CapturePolicy.NO_STORE
-                or not label_permits_persistence(dm_bundle.effective_label)
-            )
-            owner_watch_src_ids = [
-                str(w.source_event_id) for w in owner_watches if w.source_event_id is not None
-            ]
-            owner_source_ids = list(
-                dict.fromkeys([event_id, *owner_watch_src_ids, *dm_bundle.effective_label.source_ids])
-            )
-            if self.privacy.any_parent_fenced(owner_source_ids):
-                continue
-
-            context_tainted, taint_sources = compute_turn_taint(
-                recent_turns=recent_before_raw,
-                speaker_permission=ident.permission_tier,
-                identity_confidence=ident.identity_confidence,
-                has_untrusted_memory=dm_bundle.effective_label.context_tainted,
-            )
-
-            dm_trace_ctx_ids = list(
-                dict.fromkeys(
-                    [
-                        *owner_source_ids,
-                        *(str(gid) for gid in dm_handle_map.values()),
-                    ]
-                )
-            )
-            watch_summary = "; ".join(w.description for w in owner_watches)
-            extra_note = (
-                f"A private WatchItem for {owner_pid} matched in {percept.stream_id}: "
-                f"[{watch_summary}]. Compose a concise private nudge to be sent to {dm_stream}; "
-                f"stay silent in {percept.stream_id}."
-            )
-            dm_history = tuple(
-                f.content for f in dm_bundle.fragments if f.kind == "window_turn"
-            )
-            exec_res = await self._deliberate_with_optional_stream(
-                stream_target=dm_stream,
-                target_sit=dm_sit,
-                target_allowed_scopes=dm_allowed_scopes,
-                stream_label=dm_bundle.effective_label,
-                source_event_ids=owner_source_ids,
-                present_snapshot=snapshot,
-                active_goals_block=dm_goals_block,
-                recent_history=dm_history,
-                recalled_snippets=(),
-                speaker_header=f"{ident.display_name} ({ident.permission_tier.value})",
-                utterance=percept.content,
-                thinking_budget=budget,
-                context_tainted=context_tainted,
-                taint_sources=taint_sources,
-                pending_confirmations_block=dm_conf_block,
-                extra_note=extra_note,
-                owner_person_id=owner_pid,
-                turn_abort=turn_abort,
-                now=percept.timestamp,
-            )
-            if exec_res.aborted or self.privacy.any_parent_fenced(owner_source_ids):
-                continue
-
-            trace_cap = CapturePolicy.NO_STORE if dm_ephemeral else effective_capture
-            await self.store.record_trace(
-                trace_id=percept.trace_id,
-                event_id=event_id,
-                context_event_ids=dm_trace_ctx_ids,
-                stage="executive_plan",
-                payload={
-                    "output": exec_res.output.model_dump(mode="json"),
-                    "context_tainted": context_tainted,
-                    "taint_sources": list(taint_sources),
-                    "ungrounded_claim": exec_res.ungrounded_claim_detected,
-                    "streamed_chars": exec_res.streamed_chars,
-                    "input_trimmed": exec_res.input_trimmed,
-                    "wall_ms": round(exec_res.wall_ms, 1),
-                },
-                capture_policy=trace_cap,
-            )
-
-            out = exec_res.output
-            if isinstance(out, ObserveOnlyOutput):
-                continue
-
-            reply_text = self._grounded_reply_text(out, exec_res)
-            if not reply_text:
-                continue
-
-            # Bind nudge goal cleanly to triggering percept + matched watch sources (NOT arbitrary room history!)
-            dm_goal_parents = tuple(dict.fromkeys(owner_watch_src_ids))
-            dm_goal = await self.goals.create_goal(
-                stream_id=dm_stream,
-                owner_person_id=owner_pid,
-                visibility_scope=owner_vis,
-                visibility_constraints=dm_bundle.effective_label.visibility_constraints,
-                audience_revision=dm_sit.audience_revision,
-                label=dm_bundle.effective_label,
-                summary=getattr(out, "goal_summary", None) or watch_summary[:120] or "Private nudge",
-                source_event_id=event_id,
-                extra_parent_event_ids=dm_goal_parents,
-                ephemeral=dm_ephemeral,
-            )
-            if self.privacy.any_parent_fenced([*owner_source_ids, str(dm_goal.goal_id)]) or (
-                not dm_ephemeral and self.goals.get_goal(dm_goal.goal_id) is None
-            ):
-                continue
-            if isinstance(out, RespondOutput):
-                await self._update_goal_status(dm_goal.goal_id, "completed")
-
-            emitted = await self.output.emit(
-                trace_id=percept.trace_id,
-                goal_id=dm_goal.goal_id,
-                target_stream_id=dm_stream,
-                text=reply_text,
-                source_event_ids=owner_source_ids,
-                visibility_scope=owner_vis,
-                persist_efference=(not dm_ephemeral),
-                label=dm_bundle.effective_label,
-                expected_audience_revision=dm_sit.audience_revision,
-                delivery_kind="nudge",
-                retention_expires_at=dm_bundle.effective_label.content_expires_at,
-                allowed_scopes=dm_allowed_scopes,
-                now=percept.timestamp,
-            )
-            if emitted is not None:
-                last_emitted = emitted
-        return last_emitted
+        """Compatibility delegate for `PrivateWatchLane.handle_ambient` (C9)."""
+        return await self._watch_lane.handle_ambient(
+            percept=percept,
+            sit=sit,
+            ident=ident,
+            event_id=event_id,
+            effective_capture=effective_capture,
+            is_ephemeral=is_ephemeral,
+            percept_label=percept_label,
+            private_by_owner=private_by_owner,
+            recent_admitted=recent_admitted,
+            recent_before_raw=recent_before_raw,
+            allowed_scopes=allowed_scopes,
+            parsed=parsed,
+            turn_abort=turn_abort,
+        )
 
     async def _allowed_scopes_for_stream(
         self,
@@ -3497,7 +2319,7 @@ class CognitiveEngine:
             + len(worker_result_block or "")
             + len(receipts) * 160
         )
-        est_prompt_tokens = _estimate_prompt_tokens(prompt_chars)
+        est_prompt_tokens = estimate_prompt_tokens(prompt_chars)
         max_allowed_prompt = max(
             min(self.inference_queue.per_slot_limit, self.inference_queue.ctx_size)
             - exec_role.max_tokens
@@ -3554,7 +2376,7 @@ class CognitiveEngine:
                 if label_permits_persistence(stream_label):
                     self.inference_queue.set_release_hint(
                         slot_res,
-                        resident_tokens=_estimate_prompt_tokens(
+                        resident_tokens=estimate_prompt_tokens(
                             len(self.executive.static_system_prefix)
                         ),
                     )
@@ -3921,20 +2743,6 @@ class CognitiveEngine:
 
     async def _on_percept(self, percept: Percept) -> None:
         await self.handle_percept(percept)
-
-    async def _on_control_signal(self, signal: SpeechStopSignal | CancelGoalSignal) -> None:
-        if isinstance(signal, SpeechStopSignal):
-            self._turns.abort_stream_turns(signal.stream_id)
-            self.output.handle_speech_stop(signal.stream_id)
-        elif isinstance(signal, CancelGoalSignal):
-            for gid in signal.target_goal_ids:
-                self._turns.abort_goal_turns(gid)
-            async with self._turns.arbiter_lock:
-                await self.goals.cancel_goals(signal.target_goal_ids, actions=self.actions)
-                for gid in signal.target_goal_ids:
-                    self._turns.abort_goal_turns(gid)
-                    await self.workers.cancel_goal_jobs(gid)
-                    self._goal_handoff_confidence.pop(gid, None)
 
     async def _on_internal_event(self, event: InternalEvent) -> None:
         if event.cause == "worker_completed":
@@ -5129,289 +3937,6 @@ class CognitiveEngine:
             [base_label, *(f.label for f in goal_bundle.fragments)], retention_class="derived"
         )
         return handle_map, goals_block, label, goal_bundle.fragments
-
-    async def _emit_ambiguous_confirmation_prompt(
-        self,
-        *,
-        percept: Percept,
-        sit: SituationalState,
-        ident: ResolvedIdentity,
-        vis_scope: str,
-        allowed_scopes: tuple[str, ...],
-        source_event_id: str,
-        percept_label: InformationLabel,
-    ) -> OutgoingAction | None:
-        """
-        Emit an ephemeral disambiguation prompt listing ONLY pending confirmations where
-        `ident.person_id` is a required approver AND the parent goal's visibility constraints
-        are permitted for `allowed_scopes` (HIGH-7). Never persists efference!
-        """
-        stream_confs = self.goals.pending_confirmations_for_stream(
-            percept.stream_id, now=percept.timestamp
-        )
-        visible_confs = []
-        prompt_source_ids: list[str] = [source_event_id]
-        for c in stream_confs:
-            if ident.person_id is None or ident.person_id not in c.required_approver_ids:
-                continue
-            parent_goal = self.goals.get_goal(c.goal_id) or await self.store.get_goal(c.goal_id)
-            if parent_goal is None or not goal_visible_to_audience(
-                parent_goal, allowed_scopes
-            ):
-                continue
-            visible_confs.append(c)
-            conf_src = self.goals.source_event_for_confirmation(c.confirmation_id)
-            if conf_src:
-                prompt_source_ids.append(conf_src)
-            prompt_source_ids.extend(self.goals.source_events_for_goal(c.goal_id))
-
-        dedup_sources = list(dict.fromkeys(s for s in prompt_source_ids if s))
-        if visible_confs:
-            listed = "; ".join(c.action_summary for c in visible_confs)
-            prompt_text = (
-                "Multiple confirmations are pending in this stream—please specify which "
-                f"action you are approving ({listed})."
-            )
-            prompt_goal_id = visible_confs[0].goal_id
-        else:
-            prompt_text = (
-                "You have multiple pending confirmations; please specify which one you mean."
-            )
-            prompt_goal_id = uuid4()
-
-        prompt_label = percept_label.model_copy(
-            update={
-                "capture_policy": CapturePolicy.NO_STORE,
-                "retention_class": "derived",
-                "source_ids": tuple(dedup_sources),
-            }
-        )
-        return await self.output.emit(
-            trace_id=percept.trace_id,
-            goal_id=prompt_goal_id,
-            target_stream_id=percept.stream_id,
-            text=prompt_text,
-            source_event_ids=dedup_sources,
-            visibility_scope=vis_scope,
-            persist_efference=False,
-            label=prompt_label,
-            expected_audience_revision=sit.audience_revision,
-            allowed_scopes=allowed_scopes,
-            now=percept.timestamp,
-        )
-
-    async def _handle_cancel_shortcut(
-        self,
-        *,
-        percept: Percept,
-        sit: SituationalState,
-        ident: ResolvedIdentity,
-        goal_ids: tuple[UUID, ...],
-        vis_scope: str,
-        allowed_scopes: tuple[str, ...],
-        source_event_id: str,
-        percept_label: InformationLabel,
-        persist_efference: bool = True,
-    ) -> OutgoingAction | None:
-        # Snapshot goals & lineage BEFORE cancellation so permitted summaries preserve P4 erasure
-        # while non-permitted goals (e.g. private:alice after guest join) NEVER declassify (CRITICAL-3)!
-        pre_cancel_goals: dict[UUID, GoalRecord] = {}
-        pre_cancel_sources: dict[UUID, list[str]] = {}
-        for gid in goal_ids:
-            existing_g = self.goals.get_goal(gid) or await self.store.get_goal(gid)
-            if existing_g is not None:
-                pre_cancel_goals[gid] = existing_g
-            g_sources: list[str] = []
-            g_sources.extend(self.goals.source_events_for_goal(gid))
-            g_sources.extend(await self.store.list_parent_events_for_node(str(gid)))
-            g_sources.append(str(gid))
-            pre_cancel_sources[gid] = g_sources
-
-        for gid in goal_ids:
-            self._turns.abort_goal_turns(gid)
-        cancelled = await self.goals.cancel_goals(
-            goal_ids, actions=self.actions, now=percept.timestamp
-        )
-        for gid in goal_ids:
-            self._turns.abort_goal_turns(gid)
-            await self.workers.cancel_goal_jobs(gid)
-            self._goal_handoff_confidence.pop(gid, None)
-
-        # If speaker spoke in a PRIVATE_ONLY room where vis_scope is private:<speaker>, route ack to DM
-        target_stream = percept.stream_id
-        target_sit = sit
-        target_allowed_scopes = allowed_scopes
-        if (
-            vis_scope.startswith("private:")
-            and vis_scope not in allowed_scopes
-            and ident.person_id is not None
-            and vis_scope == f"private:{ident.person_id}"
-        ):
-            target_stream = f"dm:{ident.person_id}"
-            target_sit = self._ensure_private_dm_situation(target_stream, ident.person_id)
-            target_allowed_scopes = await self._allowed_scopes_for_stream(target_sit)
-
-        cancel_source_ids: list[str] = [source_event_id]
-        cancel_labels: list[InformationLabel] = [percept_label]
-        notes: list[str] = []
-        for g in cancelled:
-            ref_g = pre_cancel_goals.get(g.goal_id, g)
-            if not goal_visible_to_audience(ref_g, target_allowed_scopes):
-                # CRITICAL-3: Withhold private/restricted goal summary & action details from shared stream!
-                continue
-            if ref_g.label is not None:
-                cancel_labels.append(ref_g.label)
-            cancel_source_ids.extend(pre_cancel_sources.get(g.goal_id, ()))
-            acts = await self.actions.list_for_goal(g.goal_id)
-            done = [a for a in acts if a.state == ActionState.SUCCEEDED]
-            in_prog = [a for a in acts if a.state == ActionState.EXECUTING]
-            unknown = [a for a in acts if a.state == ActionState.OUTCOME_UNKNOWN]
-            if done:
-                names = ", ".join(a.tool_name for a in done)
-                notes.append(f"Already executed on '{g.summary}': {names}.")
-            if in_prog:
-                names = ", ".join(a.tool_name for a in in_prog)
-                notes.append(f"Still in progress on '{g.summary}': {names} (outcome uncertain).")
-            if unknown:
-                names = ", ".join(a.tool_name for a in unknown)
-                notes.append(f"Outcome uncertain on '{g.summary}': {names}.")
-        msg = f"Cancelled {len(cancelled)} goal(s)."
-        if notes:
-            msg += " " + " ".join(notes)
-
-        dedup_sources = list(dict.fromkeys(s for s in cancel_source_ids if s))
-        combined_cancel_label = combine_labels(cancel_labels, retention_class="derived")
-        combined_cancel_label = combined_cancel_label.model_copy(
-            update={"source_ids": tuple(dict.fromkeys([*combined_cancel_label.source_ids, *dedup_sources]))}
-        )
-        return await self.output.emit(
-            trace_id=percept.trace_id,
-            goal_id=goal_ids[0],
-            target_stream_id=target_stream,
-            text=msg,
-            source_event_ids=dedup_sources,
-            visibility_scope=vis_scope,
-            persist_efference=(persist_efference and label_permits_persistence(combined_cancel_label)),
-            label=combined_cancel_label,
-            expected_audience_revision=target_sit.audience_revision,
-            retention_expires_at=combined_cancel_label.content_expires_at,
-            allowed_scopes=target_allowed_scopes,
-            now=percept.timestamp,
-        )
-
-    async def _handle_confirmation_shortcut(
-        self,
-        *,
-        percept: Percept,
-        sit: SituationalState,
-        ident: ResolvedIdentity,
-        confirmation_id: UUID,
-        vis_scope: str,
-        allowed_scopes: tuple[str, ...],
-        source_event_id: str,
-        percept_label: InformationLabel,
-        persist_efference: bool = True,
-    ) -> OutgoingAction | None:
-        # P6-CRIT-1: Verify parent goal visibility against current stream audience BEFORE
-        # approving/executing, AND combine parent goal label into the confirmation receipt!
-        pending_conf = self.goals.get_confirmation(confirmation_id)
-        parent_goal: GoalRecord | None = None
-        if pending_conf is not None:
-            parent_goal = (
-                self.goals.get_goal(pending_conf.goal_id)
-                if self.goals.is_ephemeral(pending_conf.goal_id)
-                else await self.goals.refresh_goal_from_store(pending_conf.goal_id)
-            )
-            if parent_goal is None or not goal_visible_to_audience(
-                parent_goal, allowed_scopes
-            ):
-                return await self.output.emit(
-                    trace_id=percept.trace_id,
-                    goal_id=uuid4(),
-                    target_stream_id=percept.stream_id,
-                    text=(
-                        "That confirmation cannot be approved in the current stream audience; "
-                        "please confirm in an authorized private context."
-                    ),
-                    source_event_ids=[source_event_id],
-                    visibility_scope=vis_scope,
-                    persist_efference=False,
-                    label=percept_label,
-                    expected_audience_revision=sit.audience_revision,
-                    allowed_scopes=allowed_scopes,
-                    now=percept.timestamp,
-                )
-
-        outcome = await self.mcp.execute_approved_confirmation(
-            confirmation_id,
-            approver_person_id=ident.person_id,
-            approver_is_owner=(ident.permission_tier == PermissionTier.OWNER),
-            approver_confidence=ident.identity_confidence,
-            approver_permission=ident.permission_tier,
-            allowed_scopes=allowed_scopes,
-            expected_audience_revision=sit.audience_revision,
-            effective_label=percept_label,
-            bus=self.bus,
-            now=percept.timestamp,
-        )
-        if outcome is None:
-            return await self.output.emit(
-                trace_id=percept.trace_id,
-                goal_id=uuid4(),
-                target_stream_id=percept.stream_id,
-                text="That confirmation is no longer valid or you aren't verified as an approver.",
-                source_event_ids=[source_event_id],
-                visibility_scope=vis_scope,
-                persist_efference=False,
-                label=percept_label,
-                expected_audience_revision=sit.audience_revision,
-                allowed_scopes=allowed_scopes,
-                now=percept.timestamp,
-            )
-        if outcome.action.state == ActionState.SUCCEEDED:
-            text = f"Confirmed and completed: {outcome.action.tool_name} ({outcome.action.receipt_summary})."
-            if not self.goals.has_open_confirmations(outcome.action.goal_id, now=percept.timestamp):
-                await self._update_goal_status(outcome.action.goal_id, "completed")
-        elif outcome.action.state == ActionState.OUTCOME_UNKNOWN:
-            rec = (
-                f" Reconciled state: {outcome.reconciled_entity.state}."
-                if outcome.reconciled_entity
-                else ""
-            )
-            text = f"Confirmed, but {outcome.action.tool_name} timed out (outcome unknown).{rec}"
-        else:
-            text = f"Confirmed, but {outcome.action.tool_name} failed: {outcome.action.receipt_summary}."
-
-        conf_sources = list(dict.fromkeys([*outcome.source_event_ids, source_event_id]))
-        label_inputs: list[InformationLabel] = [percept_label]
-        if parent_goal is not None:
-            if parent_goal.label is not None:
-                label_inputs.append(parent_goal.label)
-            else:
-                # C3: an unclassifiable (legacy) parent goal counts as tainted, never clean.
-                label_inputs.append(
-                    unclassified_goal_label(
-                        parent_goal, source_ids=tuple(outcome.source_event_ids)
-                    )
-                )
-        conf_label = combine_labels(label_inputs, retention_class="derived").model_copy(
-            update={"source_ids": tuple(conf_sources)}
-        )
-        return await self.output.emit(
-            trace_id=percept.trace_id,
-            goal_id=outcome.action.goal_id,
-            target_stream_id=percept.stream_id,
-            text=text,
-            action_ids=(outcome.action.action_id,),
-            source_event_ids=conf_sources,
-            visibility_scope=vis_scope,
-            persist_efference=(persist_efference and label_permits_persistence(conf_label)),
-            label=conf_label,
-            expected_audience_revision=sit.audience_revision,
-            retention_expires_at=conf_label.content_expires_at,
-            allowed_scopes=allowed_scopes,
-            now=percept.timestamp,
-        )
 
     async def _apply_cancel_handles(
         self,

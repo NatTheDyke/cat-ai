@@ -128,6 +128,14 @@ Since C8, the three post-deliberation copies share `_fg_resolve_stance`, and the
 
 Identity, admission and job lifecycle stay separate.
 
+Since C9, `handle_percept` is a front door over three lanes:
+
+- `PerceptionTurn` (`runtime/perception_turn.py`): admission, capture, and the perception phase.
+- `ControlLane` (`runtime/control_lane.py`): Stage 0 evaluation, fast-path classification, the shortcuts, and the control-signal callback.
+- `PrivateWatchLane` (`runtime/private_watch_lane.py`): owner-authorized DM nudges.
+
+Each lane is constructed by the engine. It receives its components and the engine operations it uses explicitly, and it never imports the engine.
+
 - **Startup (`CognitiveEngine.start()`):**
   1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 5`.
   2. Bootstraps static personas (`config/security.yaml`) into `persons` / `person_identities`.
