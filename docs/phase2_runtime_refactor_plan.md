@@ -715,7 +715,8 @@ Complete §8. Do not tag or push Phase 2 until the required evidence and user's 
   - **Re-run 7 (another fresh agent, read-only, at `71f0817`): `HOLD`** ([OUTSTANDING_ISSUES.md §7.8](OUTSTANDING_ISSUES.md#78-pass-4-re-run-7--december-20-2026)). No Critical or High; one invariant-touching Medium (P4H-1).
   - **P4H-1 (invariant-touching Medium): fixed.** The private watch lane uses only the watches the owner's DM may show, for the DM prompt, nudge text, goal summary and lineage. Regressions: `tests/test_p4h_1_dropped_watch_text.py`, 3 tests; all fail on the pre-fix code. Mutations: 3 of 3 caught. Commit: `cb3e952`.
   - **Re-run 8 (another fresh agent, read-only, at `cb3e952`): `HOLD`** ([OUTSTANDING_ISSUES.md §7.9](OUTSTANDING_ISSUES.md#79-pass-4-re-run-8--december-20-2026)). No Critical or High; one invariant-touching Medium (P4I-1).
-  - **P4I-1 (invariant-touching Medium): fixed.** Stage 1/2 traces are linked to every watch shown; a parse is stored on the request's row only when nothing else was in view; a new goal's default summary is the request when watches were shown. Regressions: `tests/test_p4i_1_perception_watch_lineage.py`, 3 tests. Mutations: 3 of 3 caught. The C7 frame pin for `PerceptionResult` is now 6 fields.
+  - **P4I-1 (invariant-touching Medium): fixed.** Stage 1/2 traces are linked to every watch shown; a parse is stored on the request's row only when nothing else was in view; a new goal's default summary is the request when watches were shown. Regressions: `tests/test_p4i_1_perception_watch_lineage.py`, 3 tests. Mutations: 3 of 3 caught. The C7 frame pin for `PerceptionResult` is now 6 fields. Commit: `a94b7c5`.
+  - **Re-run 9 (another fresh agent, read-only, at `a94b7c5`): `EXIT RECOMMENDED`** ([OUTSTANDING_ISSUES.md §7.10](OUTSTANDING_ISSUES.md#710-pass-4-re-run-9--december-20-2026)). No Critical, High or Medium; one Low (P4J-1, backlog). §8 item 4 is met.
   - **API additions (additive; the facade and its pinned contract are unchanged):**
     - P4-1: `StoredReminder.label`, `PersonalMcpServer.invoke(label=)`, `PersonalMcpServer.get_reminder_label`, `ToolExecutionOutcome.result_label`, `compute_efference(result_labels=)`, `executive/tool_outcomes.fold_result_labels` and `mcp/registry.WITHHELD_REMINDER_TEXT`.
     - P4-2: `WorkerRunner.set_drop_listener` and `WorkerReentry.handle_dropped`.
@@ -726,7 +727,7 @@ Complete §8. Do not tag or push Phase 2 until the required evidence and user's 
     - P4E-1: `security/commitment_labels.label_narrows` (removed again by P4F-2).
     - P4I-1: `runtime/turn_types.PerceptionResult.agenda_rendered`.
     - P4E-2: `security/commitment_labels.commitment_storage_label` (added as `reminder_storage_label`; renamed when it was applied to watch items too).
-  - **Still to do:** a further fresh Pass 4 re-run.
+  - **Still to do:** merge to `main` on the architect's go-ahead.
 
 ## 7. Minimum acceptance matrix
 
