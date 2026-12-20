@@ -358,6 +358,26 @@ Do not change intentional branch differences just to reduce duplication. Any add
 
 What differs between them is passed in as parameters: budget, snippet cap (8 / 14), the "deeper pass" note, and trace stage. An argument-substituted AST diff against each pre-merge copy differs only in where the fence list is built and in returning the result directly. Nothing mutates the fence list. Two pins were added to `tests/test_c8_stance_resolution.py` (one per escalation, plus a thinking-then-recall case): they check that each pass keeps its cap, note and stage. A mutation run catches all 6 seeded faults, including the snippet cap, which no test covered before.
 
+**C8 progress (part 4, mechanical).** Narrow helpers are now shared by the foreground turn and worker re-entry:
+
+- `executive/tool_outcomes.classify_tool_batch` (pure). Each call site keeps its own goal policy (decision 4).
+- `security/policy.add_label_taint` (five sites).
+- `_receipt_reply_text` (two receipt sites).
+- `_grounded_reply_text` (four tool-free sites).
+
+Identity, admission and job lifecycle stay separate. `tests/test_c8_shared_helpers.py` (14 tests) checks both goal policies against the pre-C8 rules over all 969 batches of up to three calls. It also pins, at the call sites, the all-failed policies and the receipt label-taint folds (by injecting a tainted label). All 14 pass on the pre-helper engine.
+
+A mutation run catches every non-equivalent fault. The equivalent ones are the label-taint folds after the first and recall passes, and the worker `worker_output_tainted` fold. In each, the label's taint already reaches `compute_turn_taint` through `has_untrusted_memory`, so the fold is a backstop. Across the whole suite no label-taint site ever changed a turn's taint.
+
+**C8 close-out.** The exit criteria are met:
+
+- **Matrix:** the stance and second-pass matrix is covered by the C0 stance, audience and worker matrices, `test_c8_stance_resolution.py` and `test_c8_decisions.py`.
+- **Prompts:** golden prompts are unchanged, except the decision-3 rename and the new `observe_only_without_verbatim` key.
+- **Behaviour changes:** the only ones are the approved decisions 1, 2, 3, 5a and 6. There are no new grants.
+- **Coverage:** the foreground and worker cases both pass.
+
+`engine.py` goes from 5,629 lines (after part 1) to 5,627: the parts 2–4 additions roughly offset the removed copies, and the outcome classification moved to `executive/`.
+
 ### C9–C11 — Move phases into runtime modules [mechanical series]
 
 - **C9:** extract control, perception and private watch lanes. Maintain verified control priority, audience separation and private-only inference boundaries.

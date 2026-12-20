@@ -120,6 +120,14 @@ Since refactor C6:
 
 Since refactor C7, the foreground turn runs as five phase methods on the engine: perception, first executive pass, commitment resolution, optional second pass and dispatch (`_fg_*`). Worker re-entry runs as four: validation, re-entry context, deliberation and dispatch (`_wk_*`). The turn-state types in `runtime/turn_types.py` carry values across phase boundaries. Phase results are frozen; the slotted `TurnState` holds only what later phases replace.
 
+Since C8, the three post-deliberation copies share `_fg_resolve_stance`, and the thinking and recall escalations share `_fg_second_pass_deliberation` after each prepares its context. The foreground and worker re-entry share these narrow helpers:
+
+- `executive/tool_outcomes.classify_tool_batch`, the pure outcome classification. Each path keeps its own goal policy.
+- `security/policy.add_label_taint`.
+- The grounded reply-text helpers.
+
+Identity, admission and job lifecycle stay separate.
+
 - **Startup (`CognitiveEngine.start()`):**
   1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 5`.
   2. Bootstraps static personas (`config/security.yaml`) into `persons` / `person_identities`.

@@ -248,8 +248,11 @@ An argument-substituted AST diff of the helper against each pre-merge copy shows
 
 Tests: `tests/test_c8_decisions.py` (7). All fail on the pre-decision engine. A mutation run catches all 7 seeded reversals: no explicit check, no taint fields, observe-only dropping the block, observe-only with a block left `active`, no settle on a stopped receipt, no settle after a batch abort, settle after a purge.
 
-### 8.7 Mechanical merges (C8 part 3)
+### 8.7 Mechanical merges (C8 parts 3–4)
 
 | Shared code | Call sites | Parameters / kept apart | Equivalence evidence |
 |---|---|---|---|
 | `_fg_second_pass_deliberation` | Thinking escalation (B1), recall escalation (B2) | Budget, snippet cap 8/14, "deeper pass" note vs. none, trace stage. The prefixes stay at the call sites: thinking keeps its audience check; recall keeps its recall, rebuild, audience check, fence check and taint. | Argument-substituted AST diff against `engine_pre_c8c`. Pins on each pass's arguments. 6/6 mutants caught. |
+| `classify_tool_batch` | `_fg_settle_goal_after_tools`, `_wk_dispatch` | Goal policy stays at the call sites (decision 4). | The pre-C8 rules as oracles over all 969 batches of up to three calls. Call-site pins on the all-failed policy. |
+| `add_label_taint` | First pass, recall pass, foreground receipt, worker resume, worker receipt | Source name (`labelled_context_taint` / `worker_output_tainted`). | The receipt folds are pinned by injecting a tainted label. The first-pass, recall-pass and worker-resume folds are backstops (equivalent mutants): the label's taint already reaches `compute_turn_taint`. |
+| `_receipt_reply_text` / `_grounded_reply_text` | Two receipt sites / four tool-free sites | Receipt fallback uses the batch outcomes and replaces a missing reply. Tool-free uses no outcomes and keeps `None`. | Existing ungrounded-claim and audience-matrix tests catch both mutants. |

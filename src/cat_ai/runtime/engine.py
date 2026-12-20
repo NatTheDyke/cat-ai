@@ -51,6 +51,7 @@ from cat_ai.executive.planner import (
     ExecutiveFunction,
     build_receipt_grounded_fallback,
 )
+from cat_ai.executive.tool_outcomes import classify_tool_batch
 from cat_ai.mcp.builtin_servers.personal import PersonalMcpServer, ReminderEntry
 from cat_ai.mcp.builtin_servers.virtual_home import VirtualHomeMcpServer
 from cat_ai.mcp.registry import MCPRegistry, ToolExecutionOutcome
@@ -154,6 +155,7 @@ from cat_ai.security.context_assembler import (
 from cat_ai.security.efference_labels import compute_efference, compute_efference_label
 from cat_ai.security.policy import (
     SecurityPolicyEngine,
+    add_label_taint,
     audience_capped_read_tier,
     can_issue_stream_control,
     compute_turn_taint,
@@ -1893,9 +1895,12 @@ class CognitiveEngine:
                 st.has_untrusted_mem or st.broad_bundle.effective_label.context_tainted
             ),
         )
-        if st.broad_bundle.effective_label.context_tainted and not st.context_tainted:
-            st.context_tainted = True
-            st.taint_sources = (*st.taint_sources, "labelled_context_taint")
+        st.context_tainted, st.taint_sources = add_label_taint(
+            st.context_tainted,
+            st.taint_sources,
+            label_tainted=st.broad_bundle.effective_label.context_tainted,
+            source="labelled_context_taint",
+        )
 
         exec_role = self.config.models.current_profile.roles["executive"]
         budget = select_thinking_budget(perc.public_parsed, exec_role)
@@ -2289,9 +2294,12 @@ class CognitiveEngine:
                 identity_confidence=ctx.ident.identity_confidence,
                 has_untrusted_memory=st.has_untrusted_mem,
             )
-            if st.broad_bundle.effective_label.context_tainted and not st.context_tainted:
-                st.context_tainted = True
-                st.taint_sources = (*st.taint_sources, "labelled_context_taint")
+            st.context_tainted, st.taint_sources = add_label_taint(
+                st.context_tainted,
+                st.taint_sources,
+                label_tainted=st.broad_bundle.effective_label.context_tainted,
+                source="labelled_context_taint",
+            )
 
             reentry_budget = select_thinking_budget(perc.public_parsed, ex.exec_role, is_reentry=True)
             if (
@@ -2504,10 +2512,12 @@ class CognitiveEngine:
                 dict.fromkeys([ctx.event_id, *receipt_label.source_ids])
             )
             receipt_ephemeral = ctx.is_ephemeral or not label_permits_persistence(receipt_label)
-            receipt_tainted, receipt_taint_sources = st.context_tainted, st.taint_sources
-            if receipt_label.context_tainted and not receipt_tainted:
-                receipt_tainted = True
-                receipt_taint_sources = (*st.taint_sources, "labelled_context_taint")
+            receipt_tainted, receipt_taint_sources = add_label_taint(
+                st.context_tainted,
+                st.taint_sources,
+                label_tainted=receipt_label.context_tainted,
+                source="labelled_context_taint",
+            )
             final_res = await self._deliberate_with_optional_stream(
                 stream_target=ex.stream_target,
                 target_sit=ex.output_sit,
@@ -2570,9 +2580,7 @@ class CognitiveEngine:
             )
 
             # M3 / P11: Replace any hallucinated or missing action-receipt claim deterministically
-            reply_text = self._extract_streamable_reply(final_res.output)
-            if final_res.ungrounded_claim_detected is not None or reply_text is None:
-                reply_text = build_receipt_grounded_fallback(outcomes)
+            reply_text = self._receipt_reply_text(final_res, outcomes)
 
             await self._fg_settle_goal_after_tools(ctx, st, outcomes)
 
@@ -2658,9 +2666,7 @@ class CognitiveEngine:
             self._goal_handoff_confidence[st.active_goal.goal_id] = ctx.ident.identity_confidence
 
             ack_action: OutgoingAction | None = None
-            reply_text = self._extract_streamable_reply(st.out)
-            if reply_text is not None and st.exec_res.ungrounded_claim_detected is not None:
-                reply_text = build_receipt_grounded_fallback(())
+            reply_text = self._grounded_reply_text(st.out, st.exec_res)
             if reply_text:
                 eff_label, eff_restrictions = self._efference_for_reply(
                     reply_text=reply_text,
@@ -2744,9 +2750,7 @@ class CognitiveEngine:
             return ack_action
 
         # Tool-free streamable stances (RespondOutput / ClarifyOutput / AskConfirmOutput)
-        reply_text = self._extract_streamable_reply(st.out)
-        if reply_text is not None and st.exec_res.ungrounded_claim_detected is not None:
-            reply_text = build_receipt_grounded_fallback(())
+        reply_text = self._grounded_reply_text(st.out, st.exec_res)
         if isinstance(st.out, RespondOutput) and not self.goals.has_open_confirmations(
             st.active_goal.goal_id, now=ctx.percept.timestamp
         ):
@@ -2807,27 +2811,12 @@ class CognitiveEngine:
         """
         if st.active_goal is None:
             return
-        has_open_confs = self.goals.has_open_confirmations(
-            st.active_goal.goal_id, now=ctx.percept.timestamp
-        )
-        if (
-            outcomes
-            and all(o.pending_confirmation is None for o in outcomes)
-            and not has_open_confs
-            and any(o.action.state == ActionState.SUCCEEDED for o in outcomes)
-            and all(o.action.state != ActionState.OUTCOME_UNKNOWN for o in outcomes)
-        ):
+        if self.goals.has_open_confirmations(st.active_goal.goal_id, now=ctx.percept.timestamp):
+            return
+        verdict = classify_tool_batch(outcomes)
+        if verdict == "succeeded":
             await self._update_goal_status(st.active_goal.goal_id, "completed")
-        elif (
-            st.goal_created_here
-            and outcomes
-            and not has_open_confs
-            and all(o.pending_confirmation is None for o in outcomes)
-            and all(
-                o.action.state in (ActionState.DENIED, ActionState.FAILED, ActionState.CANCELLED)
-                for o in outcomes
-            )
-        ):
+        elif verdict == "all_unsuccessful" and st.goal_created_here:
             await self._update_goal_status(st.active_goal.goal_id, "cancelled")
 
     def _fg_bind_goal_abort(self, ctx: TurnContext, goal_obj: GoalRecord) -> None:
@@ -3342,9 +3331,7 @@ class CognitiveEngine:
             if isinstance(out, ObserveOnlyOutput):
                 continue
 
-            reply_text = self._extract_streamable_reply(out)
-            if reply_text is not None and exec_res.ungrounded_claim_detected is not None:
-                reply_text = build_receipt_grounded_fallback(())
+            reply_text = self._grounded_reply_text(out, exec_res)
             if not reply_text:
                 continue
 
@@ -4543,9 +4530,12 @@ class CognitiveEngine:
             ),
             has_untrusted_memory=resume_bundle.effective_label.context_tainted,
         )
-        if adm.effective_label.context_tainted and not context_tainted:
-            context_tainted = True
-            taint_sources = (*taint_sources, "worker_output_tainted")
+        context_tainted, taint_sources = add_label_taint(
+            context_tainted,
+            taint_sources,
+            label_tainted=adm.effective_label.context_tainted,
+            source="worker_output_tainted",
+        )
 
         owner_ident = ResolvedIdentity(
             person_id=adm.owner_person_id,
@@ -4863,16 +4853,12 @@ class CognitiveEngine:
                 now=wctx.now,
                 allow_no_store=wrc.goal_allows_no_store,
             )
-            worker_receipt_tainted, worker_receipt_taint_sources = (
+            worker_receipt_tainted, worker_receipt_taint_sources = add_label_taint(
                 wrc.context_tainted,
                 wrc.taint_sources,
+                label_tainted=worker_receipt_label.context_tainted,
+                source="labelled_context_taint",
             )
-            if worker_receipt_label.context_tainted and not worker_receipt_tainted:
-                worker_receipt_tainted = True
-                worker_receipt_taint_sources = (
-                    *wrc.taint_sources,
-                    "labelled_context_taint",
-                )
             worker_receipt_source_ids = list(
                 dict.fromkeys([*wrc.fence_check_ids, *worker_receipt_label.source_ids])
             )
@@ -4940,15 +4926,12 @@ class CognitiveEngine:
                 ephemeral_source_anchor=wrc.worker_trace_anchor,
             )
 
-            reply_text = self._extract_streamable_reply(final_res.output)
-            if final_res.ungrounded_claim_detected is not None or reply_text is None:
-                reply_text = build_receipt_grounded_fallback(outcomes)
+            reply_text = self._receipt_reply_text(final_res, outcomes)
 
             # M3: Verify CAS status transition succeeds (non-None) or goal stays live before emitting!
+            verdict = classify_tool_batch(outcomes)
             has_open_confs = self.goals.has_open_confirmations(wctx.goal_id, now=wctx.now)
-            if has_open_confs or any(
-                o.pending_confirmation is not None for o in outcomes
-            ):
+            if has_open_confs or verdict == "pending_confirmation":
                 status_updated = await self._update_goal_status(
                     wctx.goal_id,
                     "awaiting_confirmation",
@@ -4958,23 +4941,14 @@ class CognitiveEngine:
                 if status_updated is None:
                     return
             elif not remaining_jobs:
-                next_tool_status: Literal["completed", "cancelled", "active"]
-                if (
-                    outcomes
-                    and any(o.action.state == ActionState.SUCCEEDED for o in outcomes)
-                    and all(
-                        o.action.state != ActionState.OUTCOME_UNKNOWN for o in outcomes
-                    )
-                ):
-                    next_tool_status = "completed"
-                elif outcomes and all(
-                    o.action.state
-                    in (ActionState.DENIED, ActionState.FAILED, ActionState.CANCELLED)
-                    for o in outcomes
-                ):
-                    next_tool_status = "cancelled"
-                else:
-                    next_tool_status = "active"
+                # Re-entry acts on the goal that dispatched it, so it always settles it.
+                next_tool_status: Literal["completed", "cancelled", "active"] = (
+                    "completed"
+                    if verdict == "succeeded"
+                    else "cancelled"
+                    if verdict == "all_unsuccessful"
+                    else "active"
+                )
                 status_updated = await self._update_goal_status(
                     wctx.goal_id,
                     next_tool_status,
@@ -5025,9 +4999,7 @@ class CognitiveEngine:
 
         # Tool-free worker re-entry reply (RespondOutput / ClarifyOutput / AskConfirmOutput, and
         # ObserveOnlyOutput carrying a verbatim block)
-        reply_text = self._extract_streamable_reply(wd.out)
-        if reply_text is not None and wd.exec_res.ungrounded_claim_detected is not None:
-            reply_text = build_receipt_grounded_fallback(())
+        reply_text = self._grounded_reply_text(wd.out, wd.exec_res)
         if reply_text is None and wctx.verbatim_block is None and wctx.summary:
             reply_text = wctx.summary
 
@@ -5627,6 +5599,28 @@ class CognitiveEngine:
         if isinstance(out, (RespondOutput, ClarifyOutput, AckAndWorkOutput, AskConfirmOutput)):
             return out.streamable_reply
         return None
+
+    def _grounded_reply_text(self, out: object, res: ExecutiveCallResult) -> str | None:
+        """
+        A tool-free stance's reply text, or None when it has none. A reply with an
+        ungrounded action claim is replaced by the no-action fallback (M3 / P11).
+        """
+        reply_text = self._extract_streamable_reply(out)
+        if reply_text is not None and res.ungrounded_claim_detected is not None:
+            reply_text = build_receipt_grounded_fallback(())
+        return reply_text
+
+    def _receipt_reply_text(
+        self, res: ExecutiveCallResult, outcomes: Sequence[ToolExecutionOutcome]
+    ) -> str:
+        """
+        The reply after a tool batch. A missing reply, or one with an ungrounded action
+        claim, is replaced by the fallback built from the batch's receipts (M3 / P11).
+        """
+        reply_text = self._extract_streamable_reply(res.output)
+        if res.ungrounded_claim_detected is not None or reply_text is None:
+            reply_text = build_receipt_grounded_fallback(outcomes)
+        return reply_text
 
     @staticmethod
     def _fallback_receipt_summary(outcomes: Sequence[ToolExecutionOutcome]) -> str:

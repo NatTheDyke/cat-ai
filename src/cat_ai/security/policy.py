@@ -800,3 +800,19 @@ class SecurityPolicyEngine:
             required_approver_ids=approvers,
             confirmation_ttl_sec=self._cfg.confirmation.default_ttl_sec,
         )
+
+
+def add_label_taint(
+    tainted: bool,
+    taint_sources: tuple[str, ...],
+    *,
+    label_tainted: bool,
+    source: str,
+) -> tuple[bool, tuple[str, ...]]:
+    """
+    Fold a context label's taint into a turn's taint: when the label is tainted and the turn
+    is not yet, mark it tainted and record `source`. An already tainted turn is unchanged.
+    """
+    if label_tainted and not tainted:
+        return True, (*taint_sources, source)
+    return tainted, taint_sources
