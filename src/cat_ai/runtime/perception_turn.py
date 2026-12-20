@@ -17,7 +17,6 @@ construction.
 from __future__ import annotations
 
 import logging
-import math
 import re
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
@@ -43,6 +42,7 @@ from cat_ai.runtime.inference_queue import (
     InferenceQueue,
     InferenceQueueError,
     ReservationAbortedError,
+    estimate_prompt_tokens,
 )
 from cat_ai.runtime.private_watch_lane import PrivateWatchLane
 from cat_ai.runtime.turn_types import AdmittedPercept, CapturedTurn, PerceptionResult, TurnContext
@@ -77,12 +77,6 @@ _FORGET_CANDIDATE_RE = re.compile(
 def is_forget_candidate(text: str) -> bool:
     """Return True if `text` is a deterministic forget/erase command candidate (HIGH-2)."""
     return bool(text and _FORGET_CANDIDATE_RE.search(text))
-
-
-def estimate_prompt_tokens(chars: int, *, chars_per_token: float = 2.8) -> int:
-    if chars <= 0:
-        return 1
-    return max(math.ceil(chars / chars_per_token), 1)
 
 
 class PerceptionTurn:

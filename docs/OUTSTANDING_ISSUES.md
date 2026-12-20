@@ -103,7 +103,7 @@ Under the Phase 2 objective exit rule (`0 Critical · 0 High`, `0` invariant-tou
 
 ### 3.4 `[LOW]` `R-EXC1` — Exception in Foreground Dispatch Leaves the Goal `active`
 
-- **Location:** `CognitiveEngine._fg_dispatch` and `_handle_perception_and_executive` (since C7).
+- **Location:** `StanceHandlers.dispatch` and its three handlers in `runtime/stance_handlers.py` (since C10; `CognitiveEngine._fg_dispatch` in C7–C9), called from `CognitiveEngine._handle_perception_and_executive`.
 - **Detail:** An unexpected exception raised after goal binding (for example while building or emitting the reply) propagates out of `handle_percept`. Turn and goal abort registrations are released in its `finally`, but the goal created or continued this turn stays `active` with no reply, and keeps appearing in `active_goals_block`. Worker re-entry is not affected: its outer `finally` releases the goal (R-WK1). Pinned as baseline by `tests/test_c7_turn_phases.py::test_exception_in_each_foreground_phase_propagates_and_releases_the_turn[dispatch]`.
 - **Disposition:** Recorded in C8 (decision 5) and not fixed in the refactor; it is a crash path with no known producer. A fix would settle or release the goal from a turn-level `finally`: cancel a goal created this turn that has no outcomes, and leave a continued goal as it was.
 

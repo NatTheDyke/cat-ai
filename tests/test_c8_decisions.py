@@ -26,6 +26,7 @@ import pytest
 
 from cat_ai.bus.event_bus import CancelGoalSignal, SpeechStopSignal
 from cat_ai.runtime.engine import CognitiveEngine
+from cat_ai.runtime.stance_handlers import StanceHandlers
 from test_c0_foreground_guard_characterization import ROOM as GROOM
 from test_c0_foreground_guard_characterization import _GuardRig
 from test_c0_turn_characterization import _ESC, _RESPOND, _TOGGLE, ROOM, _TurnRig
@@ -187,17 +188,17 @@ async def test_purge_during_receipt_ends_turn_without_settling(tmp_path: Path) -
 
 
 async def _run_with_settle_spy(rig: _TurnRig, settled: list[object]) -> tuple[Any, dict[str, Any]]:
-    original = CognitiveEngine._fg_settle_goal_after_tools
+    original = StanceHandlers.settle_goal_after_tools
 
-    async def _spy(self: CognitiveEngine, *args: Any) -> None:
+    async def _spy(self: StanceHandlers, *args: Any) -> None:
         settled.append(args)
         await original(self, *args)
 
-    CognitiveEngine._fg_settle_goal_after_tools = _spy  # type: ignore[method-assign]
+    StanceHandlers.settle_goal_after_tools = _spy  # type: ignore[method-assign]
     try:
         return await rig.run()
     finally:
-        CognitiveEngine._fg_settle_goal_after_tools = original  # type: ignore[method-assign]
+        StanceHandlers.settle_goal_after_tools = original  # type: ignore[method-assign]
 
 
 async def test_stop_after_batch_before_receipt_settles_goal(tmp_path: Path) -> None:

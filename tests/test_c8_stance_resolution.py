@@ -1,6 +1,7 @@
 """
 C8: the post-deliberation stance resolution shared by the first pass and both second passes
-(`_fg_resolve_stance`; block A of docs/phase2_refactor_c0_branch_inventory.md).
+(`ExecutiveTurn.resolve_stance` since C10, formerly `_fg_resolve_stance`; block A of
+docs/phase2_refactor_c0_branch_inventory.md).
 
 The C0 turn characterization pins the stance and second-pass effects. These tests pin what the
 shared helper must keep per call site and what the effects alone cannot show:
@@ -79,13 +80,13 @@ async def test_second_pass_that_ends_the_turn_never_reaches_dispatch(
     dispatched: list[object] = []
 
     def _spy(engine: CognitiveEngine) -> None:
-        original = engine._fg_dispatch
+        original = engine._stances.dispatch
 
         async def _dispatch(*args: Any) -> Any:
             dispatched.append(args[3].out)
             return await original(*args)
 
-        engine._fg_dispatch = _dispatch  # type: ignore[method-assign]
+        engine._stances.dispatch = _dispatch  # type: ignore[method-assign]
 
     result, effects, _ = await _run_turn(tmp_path, script, _spy)
     assert len(dispatched) == (1 if reaches_dispatch else 0)
@@ -109,8 +110,8 @@ async def test_restricted_pass_reuses_the_active_pass_budget(tmp_path: Path, sce
     deliberation_budgets: list[int] = []
 
     def _spy(engine: CognitiveEngine) -> None:
-        isolate = engine._isolate_durable_commitment_if_needed
-        deliberate = engine._deliberate_with_optional_stream
+        isolate = engine._executive_turn._isolate_durable_commitment_if_needed
+        deliberate = engine._deliberation.deliberate
 
         async def _isolate(**kwargs: Any) -> Any:
             budgets.append(kwargs["budget"])
@@ -120,8 +121,8 @@ async def test_restricted_pass_reuses_the_active_pass_budget(tmp_path: Path, sce
             deliberation_budgets.append(kwargs["thinking_budget"])
             return await deliberate(**kwargs)
 
-        engine._isolate_durable_commitment_if_needed = _isolate  # type: ignore[method-assign]
-        engine._deliberate_with_optional_stream = _deliberate  # type: ignore[method-assign]
+        engine._executive_turn._isolate_durable_commitment_if_needed = _isolate  # type: ignore[method-assign]
+        engine._deliberation.deliberate = _deliberate  # type: ignore[method-assign]
 
     _, effects, rig = await _run_turn(tmp_path, script, _spy)
     assert effects["goals"] == [(ROOM, "completed", "C0 topic", "alice")]
@@ -238,7 +239,7 @@ async def test_second_passes_keep_their_own_caps_notes_and_trace_stages(
     seen: list[tuple[int, bool, str]] = []
 
     def _spy(engine: CognitiveEngine) -> None:
-        original = engine._fg_second_pass_deliberation
+        original = engine._executive_turn.second_pass_deliberation
 
         async def _tail(*args: Any, **kwargs: Any) -> Any:
             note = kwargs["extra_note"]
@@ -246,7 +247,7 @@ async def test_second_passes_keep_their_own_caps_notes_and_trace_stages(
             seen.append((kwargs["snippet_cap"], deeper, kwargs["trace_stage"]))
             return await original(*args, **kwargs)
 
-        engine._fg_second_pass_deliberation = _tail  # type: ignore[method-assign]
+        engine._executive_turn.second_pass_deliberation = _tail  # type: ignore[method-assign]
 
     _, effects, _ = await _run_turn(tmp_path, script, _spy)
     assert seen == expected

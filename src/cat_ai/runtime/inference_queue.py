@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -31,6 +32,13 @@ PRIORITY_PERCEPTION: int = 10
 PRIORITY_EXECUTIVE: int = 20
 PRIORITY_WORKER: int = 30
 PRIORITY_CONSOLIDATION: int = 40
+
+
+def estimate_prompt_tokens(chars: int, *, chars_per_token: float = 2.8) -> int:
+    """A conservative prompt-token estimate for a reservation, from a character count."""
+    if chars <= 0:
+        return 1
+    return max(math.ceil(chars / chars_per_token), 1)
 
 SlotReleaseChecker = Callable[[int], Awaitable[bool | tuple[bool, float]]]
 

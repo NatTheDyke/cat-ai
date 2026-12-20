@@ -71,7 +71,7 @@ def _pre_c8_foreground(outcomes: Any, created_here: bool, has_open: bool) -> str
 
 
 def _foreground(outcomes: Any, created_here: bool, has_open: bool) -> str | None:
-    # Mirrors CognitiveEngine._fg_settle_goal_after_tools.
+    # Mirrors StanceHandlers.settle_goal_after_tools.
     if has_open:
         return None
     verdict = classify_tool_batch(outcomes)
@@ -202,9 +202,9 @@ async def test_worker_reentry_all_failed_batch_cancels_its_goal(tmp_path: Path) 
 
 
 def _taint_goal_context_label_for(engine: CognitiveEngine, caller: str) -> None:
-    """Make `_goal_context_with_label` return a tainted label when `caller` calls it, as if a
+    """Make `goal_context_with_label` return a tainted label when `caller` calls it, as if a
     goal in the block had become tainted after the turn's taint was computed."""
-    original = engine._goal_context_with_label
+    original = engine._goal_context.goal_context_with_label
 
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
         handle_map, block, label, frags = original(*args, **kwargs)
@@ -212,7 +212,7 @@ def _taint_goal_context_label_for(engine: CognitiveEngine, caller: str) -> None:
             label = label.model_copy(update={"context_tainted": True})
         return handle_map, block, label, frags
 
-    engine._goal_context_with_label = _wrapped  # type: ignore[method-assign]
+    engine._goal_context.goal_context_with_label = _wrapped  # type: ignore[method-assign]
 
 
 def _slot1_prompts(harness: Any) -> list[str]:
@@ -225,7 +225,7 @@ async def test_foreground_receipt_folds_in_its_label_taint(tmp_path: Path) -> No
 
     async def _install() -> None:
         assert rig.engine is not None
-        _taint_goal_context_label_for(rig.engine, "_fg_dispatch")
+        _taint_goal_context_label_for(rig.engine, "execute_tools_and_reply")
 
     rig.script.extend(
         [

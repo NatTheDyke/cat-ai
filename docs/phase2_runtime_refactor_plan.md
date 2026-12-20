@@ -424,6 +424,62 @@ A mutation run catches every non-equivalent fault. The equivalent ones are the l
   - A mutation run catches all 9 seeded faults in the orchestration. Five of them were caught by no test before C9.
 - **Remaining private access in the engine** (not new): `configure_stream` and `update_stream_config` still read `world_state._situations`.
 
+**C10 close-out.** The executive turn and the stance handlers are extracted, with the Slot 1 deliberation and goal-context rendering as shared services. `engine.py` goes from 4,152 to 2,528 lines. The change is mechanical.
+
+- **`runtime/executive_turn.py` (`ExecutiveTurn`).**
+  - Phases: `first_pass`, `resolve_commitment` and `second_pass`.
+  - Shared tails: `resolve_stance` and `second_pass_deliberation` (C8).
+  - Commitment isolation and its label (`resolve_commitment_label`, `_isolate_durable_commitment_if_needed`), the eligible goal summary, the restricted-pass observe path, goal-abort binding and watch-proposal registration.
+- **`runtime/stance_handlers.py` (`StanceHandlers`).**
+  - `dispatch` keeps `_fg_dispatch`'s guard and routes each stance to one handler:
+    - `execute_tools_and_reply`: the direct tool batch and its receipt re-entry;
+    - `hand_off_to_workers`: the Slot 2 hand-off;
+    - `reply_without_tools`.
+  - Each handler body is the original branch unchanged. Its opening `assert` only restates the router's precondition, for type narrowing.
+  - The module also holds `settle_goal_after_tools` and the reply's efference label. The reply-text helpers are module functions (`extract_streamable_reply`, `grounded_reply_text`, `receipt_reply_text`) because they need no state. Worker re-entry and the private watch lane call them too.
+- **`runtime/deliberation.py` (`ExecutiveDeliberation`).**
+  - What was `_deliberate_with_optional_stream`: the one Slot 1 Executive call for the foreground passes, the receipt pass, the watch lane and worker re-entry.
+  - Its body is unchanged, so the fixed prompt prefixes and the existing inference-queue calls are unchanged. The golden prompts confirm it.
+- **`runtime/goal_context.py` (`GoalContextRenderer`).** `render_goal_context`, `goal_context_with_label` and `goal_context_fragments_of` (R-IF1).
+- **`estimate_prompt_tokens`** moves from `perception_turn` to `inference_queue`. It is the estimate for queue reservations, and both perception and deliberation use it.
+- **Explicit services.** Each class receives what it uses at construction:
+  - authorization: `SecurityPolicyEngine` and the engine's scope resolution;
+  - commitment resolution: `security/commitment_labels`, through `ExecutiveTurn`;
+  - claims: the grounded reply helpers;
+  - output: `OutputCoordinator`;
+  - plus the shared `TurnControl`, the hand-off confidence map, and the two services above.
+
+  The goal-operation bridge, cancel handles, goal transitions and stranded-goal release move in C11. Until then they are passed in as bound engine methods.
+- **Engine.**
+  - `_handle_perception_and_executive` now only sequences `PerceptionTurn.run`, the three `ExecutiveTurn` phases and `StanceHandlers.dispatch`.
+  - The pinned `_resolve_commitment_label` delegates to `ExecutiveTurn`, and `_compute_efference_label` is unchanged.
+  - The `_fg_perception` delegate is gone; the C7 test now stubs the lane objects.
+  - Three methods with no caller are removed: `_format_recalled_hits`, `_visibility_scope_for` and `_fallback_receipt_summary`.
+- **Tests retargeted** to the new owners, with expectations unchanged:
+  - the C7 phase stubs and failure injection, where a phase now in a module function is patched on the module;
+  - the C8 dispatch, isolation, deliberation, second-pass and settle spies;
+  - the goal-context taint wrapper, which now matches the caller frame `execute_tools_and_reply`.
+- **Verification.**
+  - AST comparison against the pre-C10 engine:
+    - all 18 moved methods, the three reply helpers, `goal_context_fragments_of` and `estimate_prompt_tokens` match after the declared renames (0 differing lines);
+    - `_fg_dispatch`'s guard and three branches match the router and handlers exactly;
+    - the orchestrator differs only in its phase targets;
+    - of the other engine methods, only `_wk_build_reentry_context`, `_wk_deliberate` and `_wk_dispatch` change, and only in their call targets.
+  - Golden prompts are unchanged.
+  - `tests/test_c10_executive_turn.py` (15 tests) pins:
+    - dispatch routing for each stance, and no handler once the turn is aborted or has no goal;
+    - one instance each of the turn-control registry, hand-off confidence map, deliberation service and goal-context renderer for every holder;
+    - the engine callbacks are the engine's bound methods;
+    - the watch lane grounds its nudge (an ungrounded claim sends the fallback);
+    - the token estimate;
+    - the module boundaries.
+  - A mutation run seeded 9 wiring faults, and all 9 are caught. Four are caught only by the new pins:
+    - the deliberation or the stance handlers given their own `TurnControl`;
+    - the watch lane's reply not grounded (an existing gap since C9);
+    - a changed token estimate.
+
+    The deliberation fault is equivalent in current behaviour, because every deliberation caller also passes a turn abort it has already registered. The identity pin keeps that defence in depth.
+
 ### C12 — Extract retention sweep planning and application [mechanical after C3]
 
 The goal/commitment filtering phase may already have been extracted as C12a (see C3). C12 extracts the remaining phases and must not reorder or change C12a's behavior.

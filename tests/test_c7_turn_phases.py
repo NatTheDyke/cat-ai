@@ -26,13 +26,14 @@ import dataclasses
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
 
 from c0_effects import capture_effects
 from cat_ai.bus.event_bus import SpeechStopSignal
-from cat_ai.runtime import turn_types
+from cat_ai.runtime import stance_handlers, turn_types
 from cat_ai.runtime.engine import CognitiveEngine
 from cat_ai.runtime.turn_types import (
     CONTINUE_TURN,
@@ -56,12 +57,13 @@ from test_phase2_acceptance import _gate, _percept, _SlotRoutedMockHarness, _sta
 pytestmark = pytest.mark.asyncio
 
 BASE = ["stage0_pre_gate", "stage2_full_parse"]
+# The foreground phases in order, as (engine attribute holding the phase, method) (C9/C10).
 _PHASES = (
-    "_fg_perception",
-    "_fg_first_pass",
-    "_fg_resolve_commitment",
-    "_fg_second_pass",
-    "_fg_dispatch",
+    ("_perception", "run"),
+    ("_executive_turn", "first_pass"),
+    ("_executive_turn", "resolve_commitment"),
+    ("_executive_turn", "second_pass"),
+    ("_stances", "dispatch"),
 )
 _FRAMES: dict[type[Any], int] = {
     TurnContext: 21,
@@ -154,8 +156,8 @@ async def test_foreground_phases_run_in_order_and_an_ending_phase_stops_the_turn
 
         return _phase
 
-    for i, name in enumerate(_PHASES):
-        setattr(engine, name, _stub(i))
+    for i, (owner, name) in enumerate(_PHASES):
+        setattr(getattr(engine, owner), name, _stub(i))
     kwargs = _foreground_kwargs()
     result = await engine._handle_perception_and_executive(**kwargs)
 
@@ -166,7 +168,7 @@ async def test_foreground_phases_run_in_order_and_an_ending_phase_stops_the_turn
     assert all(getattr(ctx, k) is v for k, v in kwargs.items())
     # One context and one state reach every phase; each result is handed on unchanged.
     assert all(args[0] is ctx for _, args in calls)
-    states = [args[2 if name == "_fg_first_pass" else 3] for name, args in calls[1:]]
+    states = [args[2 if name == _PHASES[1] else 3] for name, args in calls[1:]]
     assert all(isinstance(st, TurnState) and st is states[0] for st in states)
     for _, args in calls[1:]:
         assert args[1] is perc
@@ -400,8 +402,18 @@ async def test_stop_signal_during_restricted_commitment_pass(tmp_path: Path) -> 
 # Exceptions inside each phase (pins observed identically on the pre-C7 engine)
 # ---------------------------------------------------------------------------
 
-# phase -> (executive script, (engine attribute or None, method), expected effects)
-FOREGROUND_FAILURES: dict[str, tuple[list[dict[str, Any]], tuple[str | None, str], dict[str, Any]]] = {
+_Target = str | ModuleType | None
+
+
+def _patch_target(engine: CognitiveEngine, owner: _Target) -> object:
+    if owner is None:
+        return engine
+    return getattr(engine, owner) if isinstance(owner, str) else owner
+
+
+# phase -> (executive script, (patch target, method), expected effects). A target is an engine
+# attribute (None for the engine itself) or a module whose function the phase calls (C10).
+FOREGROUND_FAILURES: dict[str, tuple[list[dict[str, Any]], tuple[_Target, str], dict[str, Any]]] = {
     "first_pass": (
         [_CREATE],
         ("memory_merger", "recall"),
@@ -409,7 +421,7 @@ FOREGROUND_FAILURES: dict[str, tuple[list[dict[str, Any]], tuple[str | None, str
     ),
     "commitment": (
         [_CREATE],
-        (None, "_apply_goal_ops"),
+        ("_executive_turn", "_apply_goal_ops"),
         _effects(calls=1, traces=[*BASE, "executive_plan:respond"]),
     ),
     "second_pass": (
@@ -420,7 +432,7 @@ FOREGROUND_FAILURES: dict[str, tuple[list[dict[str, Any]], tuple[str | None, str
     # The goal was created and bound before dispatch failed; it is left active, unreplied.
     "dispatch": (
         [_CREATE],
-        (None, "_extract_streamable_reply"),
+        (stance_handlers, "extract_streamable_reply"),
         _effects(
             calls=1,
             traces=[*BASE, "executive_plan:respond"],
@@ -437,7 +449,7 @@ def _boom(*_: Any, **__: Any) -> Any:
 
 @pytest.mark.parametrize("phase", sorted(FOREGROUND_FAILURES))
 async def test_exception_in_each_foreground_phase_propagates_and_releases_the_turn(
-    tmp_path: Path, phase: str
+    tmp_path: Path, phase: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script, (owner, method), expected = FOREGROUND_FAILURES[phase]
     rig = _TurnRig(tmp_path, [{"json": j} for j in script])
@@ -450,7 +462,7 @@ async def test_exception_in_each_foreground_phase_propagates_and_releases_the_tu
         engine.configure_stream(
             ROOM, audience_mode="complete_member_list", known_audience_ids=("alice",)
         )
-        setattr(engine if owner is None else getattr(engine, owner), method, _boom)
+        monkeypatch.setattr(_patch_target(engine, owner), method, _boom)
         with pytest.raises(RuntimeError, match="c7 phase failure"):
             await engine.handle_percept(rig.percept)
         await engine.wait_idle()
@@ -463,18 +475,18 @@ async def test_exception_in_each_foreground_phase_propagates_and_releases_the_tu
     assert effects == expected
 
 
-# phase -> (engine attribute or None, method); the result is dropped and the goal released.
-WORKER_FAILURES: dict[str, tuple[str | None, str, int]] = {
+# phase -> (patch target, method, executive calls); the result is dropped and the goal released.
+WORKER_FAILURES: dict[str, tuple[_Target, str, int]] = {
     "validate": (None, "_allowed_scopes_for_stream", 1),
     "context": ("world_state", "format_present_snapshot", 1),
-    "deliberate": (None, "_deliberate_with_optional_stream", 1),
-    "dispatch": (None, "_extract_streamable_reply", 2),
+    "deliberate": ("_deliberation", "deliberate", 1),
+    "dispatch": (stance_handlers, "extract_streamable_reply", 2),
 }
 
 
 @pytest.mark.parametrize("phase", sorted(WORKER_FAILURES))
 async def test_exception_in_each_worker_phase_still_releases_job_goal_and_turn(
-    tmp_path: Path, phase: str
+    tmp_path: Path, phase: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner, method, calls = WORKER_FAILURES[phase]
     rig = _WorkerRig(tmp_path, _LATE)
@@ -485,7 +497,7 @@ async def test_exception_in_each_worker_phase_still_releases_job_goal_and_turn(
         assert engine is not None
         (goal,) = engine.goals.active_goals_for_stream(WROOM)
         seen["version"] = goal.goal_version
-        setattr(engine if owner is None else getattr(engine, owner), method, _boom)
+        monkeypatch.setattr(_patch_target(engine, owner), method, _boom)
         with pytest.raises(RuntimeError, match="c7 phase failure"):
             await handler(event)
         seen["released"] = True

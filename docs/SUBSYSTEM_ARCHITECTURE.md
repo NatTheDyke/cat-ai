@@ -136,6 +136,15 @@ Since C9, `handle_percept` is a front door over three lanes:
 
 Each lane is constructed by the engine. It receives its components and the engine operations it uses explicitly, and it never imports the engine.
 
+Since C10, the engine's `_handle_perception_and_executive` only sequences the foreground phases, which live in their own modules:
+
+- `ExecutiveTurn` (`runtime/executive_turn.py`) runs the first pass, commitment resolution and the bounded second pass. It also holds the shared stance resolution (`resolve_stance`), restricted-commitment isolation and the commitment label (A2 / P2 / P3).
+- `StanceHandlers` (`runtime/stance_handlers.py`) runs dispatch. `dispatch` sends each stance to one narrow handler: the direct tool batch with its receipt re-entry, the worker hand-off, or the tool-free reply. The module also holds the reply-text helpers (`grounded_reply_text`, `receipt_reply_text`) that worker re-entry and the private watch lane use.
+- `ExecutiveDeliberation` (`runtime/deliberation.py`) is the one Slot 1 Executive call. The foreground passes, the receipt pass, the private watch lane and worker re-entry all use it. It takes the inference-queue reservation, applies the turn-token, audience-revision and label checks, and owns streaming and abort handling.
+- `GoalContextRenderer` (`runtime/goal_context.py`) renders goal and confirmation blocks from admitted fragments only (R-IF1).
+
+The goal-operation bridge, cancel handles, goal transitions and stranded-goal release stay on the engine until C11. They are passed in as bound engine methods.
+
 - **Startup (`CognitiveEngine.start()`):**
   1. Opens `SqliteCognitiveStore` (`WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA secure_delete = ON`, `sqlite-vec` loaded on both write and `query_only=ON` read connections with `enable_load_extension(False)` locked down immediately afterward) and runs idempotent migrations to `SCHEMA_VERSION = 5`.
   2. Bootstraps static personas (`config/security.yaml`) into `persons` / `person_identities`.
