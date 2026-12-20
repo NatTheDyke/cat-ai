@@ -77,7 +77,8 @@ flowchart TB
         STORE["memory/sqlite_store.py (Single WAL Store + CAS + vec0 + FTS5)"]
         MERG["memory/merger.py (Adaptive RRF Recall + 1-Step Bounded Escalation)"]
         CONS["memory/consolidator.py (Slot 2 Priority 40 Trust-Partitioned Sleep)"]
-        PRIV["memory/privacy.py (Fixed-Point Purge + Retention Sweep + Anchors + Stubs)"]
+        PRIV["memory/privacy.py (Fixed-Point Purge + Retention Sweep Entry + Purge Fence + Stubs)"]
+        SWEEP["memory/retention_sweep.py (Sweep Planner + Applier + Anchors)"]
     end
 
     subgraph InfOut["Inference Scheduler, Embeddings & Output"]
@@ -107,6 +108,7 @@ flowchart TB
     ENG --> CONS --> STORE
     CONS --> EMB
     ENG --> PRIV --> STORE
+    PRIV --> SWEEP --> STORE
     ENG --> OUT --> STORE
     ENG --> TR --> STORE
     MIC & FULL & PLAN & WRUN & CONS --> QUEUE --> LLAMA
@@ -445,10 +447,12 @@ All durable state lives in **one** transactional SQLite WAL database (`16` relat
 - **Trust-Bucket Partitioning (`D2` Defense):** Partitions unconsolidated non-`NO_STORE` STM events by `(stream_id, visibility_constraints, capture_policy, trust_bucket)` (`clean`, `tainted_trusted`, `tainted_guest`, `tainted_untrusted`) and computes `derived_label`, Decision 1 `content_expires_at`, and `DERIVATION_EDGES` conservatively across **all** events in the batch + transitive multi-hop BFS ancestors (`_list_lineage_ancestors`)—defeating forged LLM `source_indices`.
 - **Decision 1 Clocks & Competing Beliefs:** Anchors LTM deadlines strictly to original `source_event_time` (`OWNER` indefinite, `HOUSEHOLD` `365d` default, `GUEST` `<= 7d`, `UNTRUSTED` / `external_untrusted` `<= 1d`). Clean temporal updates set `valid_until = new_valid_from` (`superseded`); same-time corrections set `invalidated_at = now`; contradictions or tainted updates mark beliefs `contested` and emit local-only `InternalEvent(cause="belief_conflict_detected")` after `commit_consolidation_batch` succeeds. Static RBAC/ACL tables are strictly untouchable.
 
-### 9.5 `PrivacyManager` — Ephemeral Forget, Fixed-Point Purge & Retention Sweeps (`memory/privacy.py`, `2,759` lines)
+### 9.5 `PrivacyManager` — Ephemeral Forget, Fixed-Point Purge & Retention Sweeps (`memory/privacy.py`, `1,288` lines; `memory/retention_sweep.py`, `2,397` lines)
 - **Always-Ephemeral Forget Ingress:** `FORGET_REQUEST` utterances stay in RAM during resolution and are RAM-evicted on every branch (matched, unmatched, low-confidence, denied), never writing raw forget-command secrets to SQLite.
 - **Direct-Authorship Root Authorization & Fixed-Point Closure:** `authorize_forget_roots` checks direct `speaker_person_id` / `author_person_id` / `owner_person_id` (never transitive ancestry). `purge_events` installs in-RAM **Purge Fences**, computes fixed-point closure across `derivation_edges` and FK relations (`<= 500` SQL parameter chunking), wipes/tombstones STM, FTS5, `belief_assertions`, `ltm_episodes`, `ltm_episodes_fts`, `belief_assertions_vec`, `ltm_episodes_vec`, goals, watches, reminders, confirmations, and exposed `cognitive_traces` (`trace_context_events`), converts executed allowlisted actions into content-free **Decision 2 safety stubs** (`redacted_reason="erased_source"`, exact `safe_stub_verified_resources` only when `state != FAILED`), deletes obsolete edges + orphan `source_anchors`, and verifies **`PRAGMA wal_checkpoint(TRUNCATE)` (`busy == 0`)**—leaving `0` leaked text or float32 vector bytes in `.db`, `.db-wal`, and `.db-shm`.
 - **Retention Expiration (`sweep_expired_retention`):** Expires raw STM on tier clocks while preserving authorized surviving LTM + content-free `source_anchors`; cascades expiring LTM into derived STM efference copies (`H3`); sweeps ephemeral worker trace anchors (`R8`) and unexecuted untrusted proposals/confirmations (`M2-P2`). Since Phase 2 refactor C3 (`H1-P3`), goals descending from an expiring untrusted, tainted or guest root are wiped regardless of the owner's tier, or redacted in place while an independent clean commitment still refers to them; reminders and watch items descending from such a root are wiped whoever owns them; `awaiting_confirmation` goals left without confirmations are cancelled. Expired anchors of untrusted authors are processed even when their only descendants are commitments (the v5 migration marks pre-fix leftovers expired once).
+- **Sweep structure (Phase 2 refactor C12):** `sweep_expired_retention` stays the public entry and runs one sweep in one `BEGIN IMMEDIATE` transaction. In `memory/retention_sweep.py`, `RetentionSweepPlanner` collects the expired roots (`SweepRoots`) and then the dependency closure and dispositions (`SweepPlan`). Planning only reads. The plan holds IDs and dispositions, plus the author, scope, timestamps and expiry that content-free anchors are written from, but no row content. It is bound to its transaction by a `SweepTransaction`. The manager then fences the plan's wiped IDs, except surviving anchors. `RetentionSweepApplier` checks that the plan belongs to this open transaction and has not been applied, then makes every write in the original order: tightened LTM expiries, lineage anchors and edges, cleared source IDs and watch labels, then the wipes, redactions, stubs, edge cleanup and orphan-anchor GC. The manager fences the GC'd anchors. After the commit, it evicts RAM, resyncs changed goals and checkpoints the WAL. Each of those steps runs even if an earlier one failed, and the first failure is re-raised (R-PC1). A busy checkpoint is reported as `incomplete_checkpoint`.
+- **Purge-fence ownership (R-FN1):** `purge_events` and the sweep each hold a `_FenceClaim` on the provisional fence entries they install. `_fence_claims` counts the in-flight flows that rely on each entry, so a rollback removes an entry only when no other in-flight flow claims it. A commit, or a RAM-only `add_to_purge_fence`, makes entries permanent.
 
 ---
 
