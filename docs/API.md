@@ -1,0 +1,961 @@
+# `cat-ai` API & SDK Reference
+
+Reference for the `cat-ai` (`v0.1.0`) Python runtime SDK, policy-gated Executive MCP tools, isolated Slot 2 Worker MCP toolsets, and CLI entry points.
+
+---
+
+## 1. Authentication & Initialization
+
+`cat-ai` runs in-process without external HTTP bearer tokens. Caller authentication and authorization are enforced deterministically per `Percept` and per tool call:
+
+- **Speaker Identity & Stream Admission:** Callers attach a `SourceHint(channel, external_id, display_name, biometric_ref, confidence)` to each `Percept`. `IdentityResolver` resolves `external_id` / aliases against `config/security.yaml` (`PermissionTier`: `owner`, `household`, `guest`, `untrusted`). Closed streams (`audience_mode` in `{"private_dm", "complete_member_list"}`) require `identity_confidence >= 0.80` and `person_id in known_audience_ids`; unadmitted turns are silently quarantined with zero writes.
+- **Tool Authorization:** `MCPRegistry` evaluates `identity_confidence_floors` (`read_only: 0.50`, `low_impact_write: 0.75`, `medium_impact_write: 0.80`, `high_risk_write: 0.90`), static glob `resource_acls` on Python-derived `target_resource` values, taint status, and one-shot `PreApprovedAction` grants inside an atomic `BEGIN IMMEDIATE` SQLite transaction.
+- **Inference Server & Environment Variables:**
+  - Local `llama-server` endpoint defaults to `http://127.0.0.1:8080` (`config/models.yaml`, no HTTP auth headers required on loopback; pass an `httpx.MockTransport`-backed `LlamaServerClient` for offline tests).
+  - `TZ` *(optional env var)*: IANA timezone name (e.g., `America/Los_Angeles`) read by `detect_local_timezone()` in `src/cat_ai/mcp/builtin_servers/personal.py` for wall-clock reminder parsing; falls back to `/etc/localtime` or system local timezone.
+
+```python
+import asyncio
+from pathlib import Path
+from cat_ai.config import load_config
+from cat_ai.main import build_engine
+from cat_ai.schemas.common import Modality, utc_now
+from cat_ai.schemas.executive import OutgoingAction
+from cat_ai.schemas.perception import AttentionSignals, Percept, SourceHint
+
+
+async def main() -> None:
+    cfg = load_config(Path("config"))
+    engine = build_engine(
+        db_path=Path("data/cat_ai.db"),
+        config=cfg,
+        enable_background_consolidation=False,
+    )
+
+    async def on_output(action: OutgoingAction) -> None:
+        print(f"[{action.target_stream_id}] {action.text}")
+
+    async with engine:
+        engine.register_output_sink(on_output)
+        await engine.update_stream_config(
+            "dm:alice",
+            audience_mode="private_dm",
+            known_audience_ids=("alice",),
+        )
+        task = await engine.submit_percept(
+            Percept(
+                timestamp=utc_now(),
+                stream_id="dm:alice",
+                modality=Modality.TEXT,
+                source=SourceHint(
+                    channel="sdk",
+                    external_id="alice",
+                    display_name="Alice",
+                    confidence=0.98,
+                ),
+                content="@cat what reminders do I have?",
+                signals=AttentionSignals(direct_mention=True, is_private_channel=True),
+            )
+        )
+        await task
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+---
+
+## 2. Endpoint / Method Index
+
+| Symbol / Tool / CLI | Surface | Purpose | Auth / Policy Requirement |
+| :--- | :--- | :--- | :--- |
+| `load_config` | Python (`cat_ai.config`) | Load and validate YAML configs into frozen `AppConfig`. | Local filesystem read (`config/`). |
+| `build_engine` | Python (`cat_ai.main`) | Construct a wired `CognitiveEngine` without starting I/O. | Trusted host process. |
+| `run_runtime` | Python (`cat_ai.main`) | Start `CognitiveEngine`, bind `SIGINT`/`SIGTERM`, and close on exit. | Trusted host process. |
+| `CognitiveEngine` (`start` / `close` / `wait_idle`) | Python (`cat_ai.runtime.engine`) | Open/close SQLite v7, bootstrap RBAC, recover state, and drain tasks. | Trusted host process. |
+| `CognitiveEngine.submit_percept` | Python (`cat_ai.runtime.engine`) | Non-blocking concurrent ingress routing Stage 0 interrupts ahead of stream locks. | Verified stream admission (`>= 0.80` on closed streams). |
+| `CognitiveEngine.handle_percept` | Python (`cat_ai.runtime.engine`) | Execute one full admission -> perception -> Executive -> output turn. | Verified stream admission + per-stage `InformationLabel` checks. |
+| `CognitiveEngine.configure_stream` / `update_stream_config` | Python (`cat_ai.runtime.engine`) | Configure stream audience/capture policy and bump `audience_revision`. | Trusted host / adapter admin. |
+| `CognitiveEngine.register_output_sink` / `register_text_sink` / `register_stream_sink` | Python (`cat_ai.runtime.engine`) | Attach output action, SpeechStop-eligible text, and SSE delta callbacks. | Trusted host / adapter admin; sinks gated by `DeliveryAuthorization`. |
+| `CognitiveEngine.resume_stream_playback` | Python (`cat_ai.runtime.engine`) | Clear `SpeechStop` on a stream and flush deferred `due` reminders. | Trusted host / adapter admin. |
+| `CognitiveEngine.forget_last_in_stream` | Python (`cat_ai.runtime.engine`) | Atomically purge the most recent `count` non-efference events in a stream. | Trusted host / adapter admin (bypasses speaker root filter). |
+| `AttentionAgendaManager.add_watch_item` | Python (`cat_ai.state.attention_agenda`) | Register a priority-ranked `WatchItem` (`<= 12` cap) steering Stage 1. | Explicit `InformationLabel` required to avoid unclassified taint. |
+| `MemoryMerger.recall` / `escalate_recall` | Python (`cat_ai.memory.merger`) | Bi-temporal lexical + 384-dim vector RRF recall and 1-step escalation. | Audience `allowed_scopes`, purge fence, and `label_not_expired` filter. |
+| `ConsolidationDaemon.run_once` | Python (`cat_ai.memory.consolidator`) | Run preemptible Slot 2 trust-partitioned STM -> LTM consolidation batches. | Partitioned by stream, visibility, `CapturePolicy`, and trust bucket. |
+| `PrivacyManager.purge_events` / `sweep_expired_retention` | Python (`cat_ai.memory.privacy`) | Fixed-point cascading erasure (`BEGIN IMMEDIATE` + WAL truncate) and TTL sweep. | Direct-authorship / `owner` root check (`authorize_forget_roots`) or host call. |
+| `InferenceQueue.slot_session` | Python (`cat_ai.runtime.inference_queue`) | Reserve a pinned `llama-server` slot within unified/per-slot KV caps. | Priority arbitration (`0`..`40`) + `/slots` release verification. |
+| `LlamaServerClient.chat_complete` / `chat_complete_with_thinking_cap` | Python (`cat_ai.runtime.llama_client`) | Execute single-pass or 2-pass thinking-capped constrained `llama-server` calls. | Local `llama-server` HTTP access. |
+| `MCPRegistry.execute_call` | Python (`cat_ai.mcp.registry`) | Policy-verify, claim (`BEGIN IMMEDIATE`), and dispatch a fast Executive tool. | 3-question policy + durable side-effect gate + CAS grant claim. |
+| `personal.create_reminder` | Fast MCP (`personal`) | Persist and schedule an audience-scoped reminder. | `low_impact_write` (`conf >= 0.75`), `household`+ (`owner_scoped=True`). |
+| `personal.list_reminders` | Fast MCP (`personal`) | List caller-visible active reminders. | `read_only` (`conf >= 0.50`), `household`+ (`owner_scoped=True`) + `allowed_scopes`. |
+| `personal.delete_reminder` | Fast MCP (`personal`) | Cancel and remove an existing reminder by ID. | `low_impact_write` (`conf >= 0.75`), `household`+ (`owner_scoped=True`). |
+| `home.get_thermostat` / `home.get_lights` | Fast MCP (`home`) | Read simulated thermostat or light state and update `ObservedEntityState`. | `read_only` (`conf >= 0.50`); `bedroom` thermostat requires `household`+, others `guest`+. |
+| `home.toggle_light` | Fast MCP (`home`) | Toggle room light power and brightness. | `low_impact_write` (`conf >= 0.75`), `household`+ write ACL. |
+| `home.set_thermostat` | Fast MCP (`home`) | Set room thermostat target temperature (`target_f`). | `medium_impact_write` (`conf >= 0.80`); `bedroom` requires `owner`, others `household`+. |
+| `home.unlock_door` / `home.disarm_alarm` | Fast MCP (`home`) | Unlock `front`/`back` door or disarm `main` alarm. | `high_risk_write` (`conf >= 0.90`), `owner` only, **always** `CONFIRM_REQUIRED` (60s TTL). |
+| `web_research.fetch_page` / `web_research.search_fixtures` | Worker MCP (`web_research`, Slot 2) | SSRF-guarded readability page fetch or offline fixture search. | Quarantined to `ResearchWorker`; outputs tagged `external_untrusted` + `context_tainted=True`. |
+| `dev_tools.list_files` / `dev_tools.read_file` / `dev_tools.search_code` | Worker MCP (`dev_tools`, Slot 2) | Read-only workspace-jailed file listing, bounded read, and `google-re2` search. | Quarantined to `CodingWorker`; requires `dev_root_dir` configured. |
+| `python -m cat_ai.main` / `cat-ai-sim` / `cat-ai-eval` / `cat-ai-probes` | CLI | Headless daemon, multi-speaker simulator, eval replay harness, and GPU probes. | Local shell / GPU host access. |
+
+---
+
+## 3. Detailed Reference
+
+### 3.1 Configuration & Runtime Bootstrap (`cat_ai.config`, `cat_ai.main`)
+
+#### `load_config`
+
+```python
+def load_config(config_dir: Path | str = "config") -> AppConfig
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `config_dir` | `Path \| str` | No | `"config"` | Directory containing `models.yaml`, `salience.yaml`, `security.yaml`, and optional `mcp_servers.yaml`, `embeddings.yaml`, `consolidation.yaml`, `worker_sandbox.yaml`. |
+
+- **Returns:** Frozen `AppConfig` containing validated `models`, `salience`, `security`, `mcp_servers`, `embeddings`, `consolidation`, and `worker_sandbox` sub-models.
+- **Exceptions:** `FileNotFoundError` (missing required YAML), `TypeError` (non-mapping YAML root), `pydantic.ValidationError` / `ValueError` (schema violation or cross-mounted Executive/Worker toolsets).
+
+```python
+from cat_ai.config import load_config
+
+cfg = load_config("config")
+cmd = cfg.models.current_profile.server.build_command("./models/Qwen3-30B-A3B-Q4_K_M.gguf")
+```
+
+---
+
+#### `build_engine` & `run_runtime`
+
+```python
+def build_engine(
+    *,
+    db_path: Path | str = Path("data/cat_ai.db"),
+    config: AppConfig | None = None,
+    config_dir: Path | str = Path("config"),
+    llama_client: LlamaServerClient | None = None,
+    embedder: EmbeddingProvider | None = None,
+    research_toolset: WorkerToolset | None = None,
+    coding_toolset: WorkerToolset | None = None,
+    enable_background_consolidation: bool | None = None,
+    output_sinks: tuple[OutputSink, ...] = (),
+    stream_sinks: tuple[StreamDeltaSink, ...] = (),
+) -> CognitiveEngine
+
+async def run_runtime(
+    *,
+    db_path: Path | str = Path("data/cat_ai.db"),
+    config: AppConfig | None = None,
+    config_dir: Path | str = Path("config"),
+    llama_client: LlamaServerClient | None = None,
+    embedder: EmbeddingProvider | None = None,
+    research_toolset: WorkerToolset | None = None,
+    coding_toolset: WorkerToolset | None = None,
+    enable_background_consolidation: bool | None = None,
+    output_sinks: tuple[OutputSink, ...] = (),
+    stream_sinks: tuple[StreamDeltaSink, ...] = (),
+    stop_event: asyncio.Event | None = None,
+    on_ready: Callable[[CognitiveEngine], Awaitable[None] | None] | None = None,
+    install_signal_handlers: bool = True,
+) -> None
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `db_path` | `Path \| str` | No | `Path("data/cat_ai.db")` | Filesystem SQLite database path (parent directories created automatically; avoid `":memory:"` because `SqliteCognitiveStore` opens separate WAL write and `query_only` read connections). |
+| `config` | `AppConfig \| None` | No | `None` | Pre-loaded `AppConfig`; loads from `config_dir` when `None`. |
+| `config_dir` | `Path \| str` | No | `Path("config")` | Configuration directory used when `config` is `None`. |
+| `llama_client` | `LlamaServerClient \| None` | No | `None` | Custom or `httpx.MockTransport`-backed inference client. |
+| `embedder` | `EmbeddingProvider \| None` | No | `None` | Custom embedding provider; defaults to `HashMockEmbedder` under `MockTransport` or CPU `FastEmbedProvider` otherwise. |
+| `research_toolset` | `WorkerToolset \| None` | No | `None` | Override `ReadabilityFetchToolset` for `ResearchWorker`. |
+| `coding_toolset` | `WorkerToolset \| None` | No | `None` | Override `DevReadonlyToolset` for `CodingWorker`. |
+| `enable_background_consolidation` | `bool \| None` | No | `None` | Force-enable/disable `ConsolidationDaemon` (`None` disables under `MockTransport`, otherwise follows `config.consolidation.enabled`). |
+| `output_sinks` | `tuple[OutputSink, ...]` | No | `()` | Async `OutgoingAction` delivery callbacks registered at construction. |
+| `stream_sinks` | `tuple[StreamDeltaSink, ...]` | No | `()` | Async `(stream_id, delta_text)` streaming callbacks registered at construction. |
+| `stop_event` | `asyncio.Event \| None` | No | `None` | (`run_runtime` only) External event that triggers clean shutdown when set. |
+| `on_ready` | `Callable[[CognitiveEngine], Awaitable[None] \| None] \| None` | No | `None` | (`run_runtime` only) Hook invoked immediately after `await engine.start()`. |
+| `install_signal_handlers` | `bool` | No | `True` | (`run_runtime` only) Install `SIGINT`/`SIGTERM` handlers on the running event loop. |
+
+- **Returns:** `build_engine` returns an unstarted `CognitiveEngine`; `run_runtime` returns `None` after `await engine.close()` completes.
+- **Exceptions:** `pydantic.ValidationError`, `ValueError`, `aiosqlite.Error` (during `start()` in `run_runtime`).
+
+```python
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from cat_ai.main import run_runtime
+
+stop = asyncio.Event()
+with TemporaryDirectory() as tmp:
+    asyncio.run(
+        run_runtime(
+            db_path=Path(tmp) / "runtime.db",
+            enable_background_consolidation=False,
+            stop_event=stop,
+            on_ready=lambda _eng: stop.set(),
+            install_signal_handlers=False,
+        )
+    )
+```
+
+---
+
+### 3.2 `CognitiveEngine` Facade (`cat_ai.runtime.engine`)
+
+#### `CognitiveEngine.__init__`, `start`, `close` & `wait_idle`
+
+```python
+class CognitiveEngine:
+    def __init__(
+        self,
+        *,
+        db_path: Path | str,
+        config: AppConfig | None = None,
+        config_dir: Path | str = "config",
+        llama_client: LlamaServerClient | None = None,
+        output_sinks: tuple[OutputSink, ...] = (),
+        stream_sinks: tuple[StreamDeltaSink, ...] = (),
+        slot_release_checker: SlotReleaseChecker | None = None,
+        use_monotonic_latch: bool = True,
+        embedder: EmbeddingProvider | None = None,
+        memory_merger: MemoryMerger | None = None,
+        research_toolset: WorkerToolset | None = None,
+        coding_toolset: WorkerToolset | None = None,
+        web_research_toolset: WorkerToolset | None = None,
+        dev_tools_toolset: WorkerToolset | None = None,
+        workers: WorkerRunner | None = None,
+        consolidator: ConsolidationDaemon | None = None,
+        enable_background_consolidation: bool | None = None,
+    ) -> None
+
+    async def start(self) -> None
+    async def close(self) -> None
+    async def wait_idle(self) -> None
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `db_path` | `Path \| str` | Yes | — | Filesystem path to the SQLite WAL store (dual write + `query_only` read connections require a file path rather than `":memory:"`). |
+| `slot_release_checker` | `SlotReleaseChecker \| None` | No | `None` | Custom `async (id_slot: int) -> tuple[bool, float]` slot-idle verifier for `InferenceQueue`. |
+| `use_monotonic_latch` | `bool` | No | `True` | Track multi-speaker conversational latch with `time.monotonic()` (`False` uses event timestamps in replay tests). |
+| `memory_merger` | `MemoryMerger \| None` | No | `None` | Custom `MemoryMerger` override. |
+| `web_research_toolset` / `dev_tools_toolset` | `WorkerToolset \| None` | No | `None` | Aliases for `research_toolset` / `coding_toolset` (passing both with distinct objects raises `ValueError`). |
+| `workers` / `consolidator` | `WorkerRunner \| None` / `ConsolidationDaemon \| None` | No | `None` | Optional injected worker runner or consolidation daemon. |
+| *(other params)* | — | No | — | Identical to `build_engine` (§3.1). |
+
+- **Returns:** `None`. Also supports `async with CognitiveEngine(...) as engine:` (`__aenter__` calls `start()`, `__aexit__` calls `close()`).
+- **Exceptions:** `ValueError` (conflicting toolset kwargs or invalid worker toolset), `sqlite3.Error` / `aiosqlite.Error` (database open/migration failure).
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import httpx
+from cat_ai.runtime.engine import CognitiveEngine
+from cat_ai.runtime.llama_client import LlamaServerClient
+
+mock_client = LlamaServerClient(
+    base_url="http://mock.local",
+    transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+)
+with TemporaryDirectory() as tmp:
+    async with CognitiveEngine(
+        db_path=Path(tmp) / "engine.db",
+        llama_client=mock_client,
+    ) as engine:
+        await engine.wait_idle()
+```
+
+---
+
+#### `CognitiveEngine.submit_percept` & `handle_percept`
+
+```python
+async def submit_percept(self, percept: Percept) -> asyncio.Task[OutgoingAction | None]
+async def handle_percept(self, percept: Percept) -> OutgoingAction | None
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `percept` | `Percept` | Yes | — | Frozen sensory envelope (`timestamp: AwareDatetime`, `stream_id: str`, `modality: Modality`, `source: SourceHint`, `content: str`, `structured_payload: dict[str, Any]`, `signals: AttentionSignals`). |
+
+- **Returns:**
+  - `submit_percept`: Tracked `asyncio.Task[OutgoingAction | None]`. Verified Stage 0 fast controls (`speech_stop`, `cancel_goal`, unique exact `confirmation_reply`) run immediately without waiting behind `stream_lock(stream_id)`, while normal turns serialize per stream.
+  - `handle_percept`: `OutgoingAction` when a reply/acknowledgment/prompt is emitted, or `None` when quarantined, silenced (`S`/`N`), `observe_only`, or aborted.
+- **Exceptions:** `pydantic.ValidationError` (if constructing `Percept` with naive `timestamp` or invalid `confidence`), `httpx.HTTPError` (unhandled upstream `llama-server` failure on Executive pass; Slot 0 queue errors degrade cleanly to `None`, and failed turns settle created goals via `settle_goal_after_failed_turn` before re-raising).
+
+```python
+from cat_ai.schemas.common import Modality, utc_now
+from cat_ai.schemas.perception import Percept, SourceHint
+
+percept = Percept(
+    timestamp=utc_now(),
+    stream_id="room:living_room",
+    modality=Modality.TEXT,
+    source=SourceHint(channel="cli", external_id="alice", display_name="Alice", confidence=0.95),
+    content="@cat quiet",
+)
+task = await engine.submit_percept(percept)
+outcome = await task
+```
+
+---
+
+#### `CognitiveEngine.configure_stream` & `update_stream_config`
+
+```python
+def configure_stream(
+    self,
+    stream_id: str,
+    *,
+    audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] | None = None,
+    known_audience_ids: tuple[str, ...] | None = None,
+    capture_policy: CapturePolicy | None = None,
+) -> SituationalState
+
+async def update_stream_config(
+    self,
+    stream_id: str,
+    *,
+    audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] | None = None,
+    known_audience_ids: tuple[str, ...] | None = None,
+    capture_policy: CapturePolicy | None = None,
+) -> SituationalState
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `stream_id` | `str` | Yes | — | Logical stream identifier (e.g., `"room:living_room"`, `"dm:alice"`). |
+| `audience_mode` | `Literal["private_dm", "complete_member_list", "partial_unknown"] \| None` | No | `None` | Stream membership model; changing it increments `audience_revision`. |
+| `known_audience_ids` | `tuple[str, ...] \| None` | No | `None` | Verified member `person_id`s present on the stream. |
+| `capture_policy` | `CapturePolicy \| None` | No | `None` | `CapturePolicy.NORMAL`, `PRIVATE_ONLY`, or `NO_STORE`. |
+
+- **Returns:** Updated frozen `SituationalState`. Whenever `audience_revision` increments on an existing stream, in-flight turns on `stream_id` are aborted, active streams are invalidated, incompatible RAM turns are evicted, and resident KV caches are cleared. `update_stream_config` additionally awaits stream invalidation and SQLite checkpointing.
+- **Exceptions:** `aiosqlite.Error` (if SQLite persistence fails in `update_stream_config`).
+
+```python
+from cat_ai.schemas.common import CapturePolicy
+
+sit = await engine.update_stream_config(
+    "room:living_room",
+    audience_mode="complete_member_list",
+    known_audience_ids=("alice", "bob"),
+    capture_policy=CapturePolicy.NORMAL,
+)
+```
+
+---
+
+#### `CognitiveEngine.register_output_sink`, `register_text_sink`, `register_stream_sink`, `resume_stream_playback` & `forget_last_in_stream`
+
+```python
+def register_output_sink(self, sink: OutputSink) -> None
+def register_text_sink(self, sink: OutputSink) -> None
+def register_stream_sink(
+    self,
+    sink: StreamDeltaSink,
+    *,
+    on_end: StreamEndSink | None = None,
+) -> None
+async def resume_stream_playback(self, stream_id: str) -> int
+async def forget_last_in_stream(self, stream_id: str, count: int = 1) -> PurgeReport
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sink` (`register_output_sink` / `register_text_sink`) | `Callable[[OutgoingAction], Awaitable[None]]` | Yes | — | Final `OutgoingAction` handler (`register_text_sink` marks a non-audio sink eligible to receive due reminders even while `SpeechStop` is active). |
+| `sink` (`register_stream_sink`) | `Callable[[str, str], Awaitable[None]]` | Yes | — | Incremental `(target_stream_id, delta_text)` callback invoked on tool-free stances. |
+| `on_end` | `Callable[[str, bool], Awaitable[None]] \| None` | No | `None` | Optional `(target_stream_id, was_aborted)` stream-completion callback. |
+| `stream_id` | `str` | Yes | — | Target stream identifier for `resume_stream_playback` or `forget_last_in_stream`. |
+| `count` | `int` | No | `1` | Number of most-recent non-efference events to purge in `forget_last_in_stream`. |
+
+- **Returns:**
+  - `register_*`: `None` (registering an output/text sink immediately flushes any overdue reminders awaiting a sink).
+  - `resume_stream_playback`: `int` count of deferred `due` reminders delivered upon clearing `SpeechStop`.
+  - `forget_last_in_stream`: `PurgeReport` summarizing purged SQLite rows, redacted action stubs, tombstoned traces, and `wal_truncated` status.
+- **Exceptions:** `aiosqlite.Error` (on database write/checkpoint failure).
+
+```python
+async def on_delta(sid: str, delta: str) -> None:
+    print(delta, end="")
+
+
+async def on_end(sid: str, aborted: bool) -> None:
+    if aborted:
+        print(" [aborted]")
+
+
+engine.register_stream_sink(on_delta, on_end=on_end)
+delivered = await engine.resume_stream_playback("room:living_room")
+report = await engine.forget_last_in_stream("room:living_room", count=1)
+```
+
+---
+
+### 3.3 State, Hybrid Memory, Consolidation & Privacy (`cat_ai.state`, `cat_ai.memory`)
+
+#### `AttentionAgendaManager.add_watch_item`
+
+```python
+async def add_watch_item(
+    self,
+    item: WatchItem,
+    *,
+    now: datetime | None = None,
+) -> WatchItem | None
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `item` | `WatchItem` | Yes | — | Frozen watch commitment (`owner_person_id`, `visibility_scope`, `delivery_policy`, `description`, `match_hints`, `priority`, `on_match`, `cooldown_sec`, `expires_at`, `label`). |
+| `now` | `datetime \| None` | No | `None` | Reference timezone-aware UTC timestamp (`utc_now()` when `None`). |
+
+- **Returns:** Persisted `WatchItem`, or `None` if fenced, `CapturePolicy.NO_STORE`-blocked, or lower priority than all `12` currently active items (`high` items are never evicted by `normal`/`low` items).
+- **Exceptions:** `ValueError` (naive datetime).
+
+```python
+from cat_ai.schemas.common import CapturePolicy, InformationLabel
+from cat_ai.schemas.state import WatchItem
+
+watch = await engine.agenda.add_watch_item(
+    WatchItem(
+        owner_person_id="alice",
+        visibility_scope="private:alice",
+        delivery_policy="private_dm_only",
+        description="Alert Alice if plans conflict with Wednesday paper deadline",
+        match_hints=("wednesday", "paper"),
+        priority="high",
+        label=InformationLabel(
+            visibility_constraints=("private:alice",),
+            capture_policy=CapturePolicy.PRIVATE_ONLY,
+            provenance="user_stated",
+            retention_class="derived",
+        ),
+    )
+)
+```
+
+---
+
+#### `MemoryMerger.recall` & `escalate_recall`
+
+```python
+async def recall(self, ctx: MemoryQueryContext) -> MergedMemoryPacket
+
+async def escalate_recall(
+    self,
+    extra_memory_query: str,
+    *,
+    base_ctx: MemoryQueryContext,
+    previous_packet: MergedMemoryPacket | None = None,
+    max_additional_fragments: int = 6,
+) -> MergedMemoryPacket
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `ctx` / `base_ctx` | `MemoryQueryContext` | Yes | — | Query specification (`queries`, `allowed_scopes`, `stream_id`, `world_time_utc`, `belief_time_utc`, `now`, `intent`, `profile_override`, `max_fragments=8`, `max_chars=3200`, `skip_ids`). |
+| `extra_memory_query` | `str` | Yes | — | Follow-up query requested by `RequestMoreMemoryOutput`. |
+| `previous_packet` | `MergedMemoryPacket \| None` | No | `None` | First-pass packet; if `previous_packet.escalation_used` is `True`, escalation is capped and returns `previous_packet` unchanged. |
+| `max_additional_fragments` | `int` | No | `6` | Maximum new fragments merged during the single escalation step. |
+
+- **Returns:** `MergedMemoryPacket` (`fragments: tuple[ContextFragment, ...]`, `profile`, `stm_count`, `belief_count`, `episode_count`, `has_untrusted`, `context_tainted`, `escalation_used`, `recalled_ids`). Untrusted or tainted hits are automatically wrapped in `<untrusted_external_data>...</untrusted_external_data>`.
+- **Exceptions:** `ValueError` (if `now`, `world_time_utc`, or `belief_time_utc` is naive).
+
+```python
+from cat_ai.memory.merger import MemoryQueryContext
+
+packet = await engine.memory_merger.recall(
+    MemoryQueryContext(
+        queries=("living room thermostat preference",),
+        allowed_scopes=("public", "household", "private:alice"),
+        stream_id="dm:alice",
+    )
+)
+```
+
+---
+
+#### `ConsolidationDaemon.run_once`
+
+```python
+async def run_once(
+    self,
+    *,
+    now: datetime | None = None,
+    force: bool = False,
+    max_batches: int = 1,
+    abort_event: asyncio.Event | None = None,
+) -> ConsolidationReport
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `now` | `datetime \| None` | No | `None` | Timezone-aware UTC reference time (`utc_now()` if `None`). |
+| `force` | `bool` | No | `False` | Bypass `enabled`, `idle_timeout_sec`, and `min_batch_size` (`5`), consolidating batches of `1..max_batch_size` (`10`). |
+| `max_batches` | `int` | No | `1` | Maximum trust-partitioned micro-batches to attempt in this call. |
+| `abort_event` | `asyncio.Event \| None` | No | `None` | Preemption handle; setting it aborts Slot 2 SSE decoding with zero partial writes. |
+
+- **Returns:** `ConsolidationReport` (`batches_attempted`, `batches_committed`, `batches_aborted`, `events_consolidated`, `beliefs_written`, `beliefs_superseded`, `beliefs_contested`, `episodes_written`, `conflicts_emitted`, `skipped_no_store`, `aborted_by_preemption`, `fenced_aborted`).
+- **Exceptions:** `ValueError` (if `now` is a naive datetime).
+
+```python
+report = await engine.consolidator.run_once(force=True, max_batches=5)
+```
+
+---
+
+#### `PrivacyManager.purge_events` & `sweep_expired_retention`
+
+```python
+async def purge_events(
+    self,
+    event_ids: Sequence[str],
+    *,
+    preserve_safety_stubs: bool = True,
+    now: datetime | None = None,
+) -> PurgeReport
+
+async def sweep_expired_retention(
+    self,
+    *,
+    now: datetime | None = None,
+) -> PurgeReport
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `event_ids` | `Sequence[str]` | Yes | — | Root `event_id`s (or `source_anchor` / `goal_id`s) to erase transitively across `derivation_edges`. |
+| `preserve_safety_stubs` | `bool` | No | `True` | Retain redacted audit stubs for already-executed actions matching `safe_stub_tool_allowlist` and `safe_stub_verified_resources`. |
+| `now` | `datetime \| None` | No | `None` | Timezone-aware UTC timestamp used for tombstones, WAL truncation, and retention cutoffs. |
+
+- **Returns:** `PurgeReport` detailing counts across STM, FTS5, `sqlite-vec` vectors, goals, actions, safety stubs, confirmations, watches, reminders, beliefs, episodes, tombstoned traces, anchors, edges, and `wal_truncated`.
+- **Exceptions:** `ValueError` (naive `now`), `aiosqlite.Error` (transaction failure; provisional `_FenceClaim` entries roll back automatically).
+
+```python
+sweep_report = await engine.privacy.sweep_expired_retention()
+purge_report = await engine.privacy.purge_events(["00000000-0000-0000-0000-000000000001"])
+```
+
+---
+
+### 3.4 Inference Queue & `llama-server` Client (`cat_ai.runtime`)
+
+#### `InferenceQueue.slot_session`
+
+```python
+@asynccontextmanager
+async def slot_session(
+    self,
+    *,
+    id_slot: int,
+    priority: int,
+    prompt_tokens: int,
+    output_tokens: int,
+    thinking_tokens: int = 0,
+    template_overhead: int = 128,
+    prefix_key: str | None = None,
+    shared_prefix_tokens: int = 0,
+    abort_event: asyncio.Event | None = None,
+    preempt_lower_priority: bool = True,
+    timeout_sec: float | None = None,
+    resident_tokens_on_release: int = 0,
+) -> AsyncIterator[SlotReservation]
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id_slot` | `int` | Yes | — | Pinned `llama-server` slot index (`0` perception, `1` executive, `2` worker/consolidation). |
+| `priority` | `int` | Yes | — | Lower number wins (`PRIORITY_CONTROL=0`, `PRIORITY_PERCEPTION=10`, `PRIORITY_EXECUTIVE=20`, `PRIORITY_WORKER=30`, `PRIORITY_CONSOLIDATION=40`). |
+| `prompt_tokens` / `output_tokens` | `int` | Yes | — | Non-negative prompt and generation token budgets. |
+| `thinking_tokens` / `template_overhead` | `int` | No | `0` / `128` | Thinking budget headroom and chat-template overhead tokens. |
+| `prefix_key` / `shared_prefix_tokens` | `str \| None` / `int` | No | `None` / `0` | Cache-prefix identifier and shared prefix size for non-double-counted KV accounting. |
+| `abort_event` | `asyncio.Event \| None` | No | `None` | External cancellation signal bridged into `SlotReservation.abort_event`. |
+| `preempt_lower_priority` | `bool` | No | `True` | Signal active lower-priority holders (e.g., Slot 2 consolidation) to abort and release. |
+| `timeout_sec` | `float \| None` | No | `None` | Maximum wait time before raising `TimeoutError`. |
+| `resident_tokens_on_release` | `int` | No | `0` | Resident KV cache tokens retained on normal (non-aborted) exit. |
+
+- **Returns:** Async context manager yielding `SlotReservation` (`reservation_id`, `endpoint`, `id_slot`, `priority`, `reserved_tokens`, `prefix_key`, `abort_event`, `acquired_at_mono`). On exit after an abort, awaits server-confirmed `/slots` idle status before admitting the next waiter.
+- **Exceptions:** `ValueError` (negative token counts or invalid `id_slot`), `ContextBudgetExceededError` (exceeds `per_slot_limit` or `ctx_size`), `SlotQuarantinedError` (slot failed server release verification), `QueueFullError`, `ReservationAbortedError`, `TimeoutError`.
+
+```python
+from cat_ai.runtime.inference_queue import PRIORITY_PERCEPTION, InferenceQueue
+
+queue = InferenceQueue(parallel_slots=3, ctx_size=24576, per_slot_limit=16384)
+async with queue.slot_session(
+    id_slot=0,
+    priority=PRIORITY_PERCEPTION,
+    prompt_tokens=512,
+    output_tokens=1,
+) as res:
+    assert res.id_slot == 0
+```
+
+---
+
+#### `LlamaServerClient.chat_complete` & `chat_complete_with_thinking_cap`
+
+```python
+async def chat_complete(
+    self,
+    *,
+    messages: list[dict[str, Any]],
+    model: str = "qwen3-30b-a3b",
+    id_slot: int | None = None,
+    max_tokens: int = 256,
+    temperature: float = 0.2,
+    enable_thinking: bool | None = None,
+    logprobs: bool = False,
+    top_logprobs: int | None = None,
+    response_format: dict[str, Any] | None = None,
+    grammar: str | None = None,
+    reasoning_budget: int | None = None,
+    cache_prompt: bool = True,
+    abort_event: asyncio.Event | None = None,
+    timeout_sec: float | None = None,
+    extra_params: dict[str, Any] | None = None,
+) -> CompletionResult
+
+async def chat_complete_with_thinking_cap(
+    self,
+    *,
+    messages: list[dict[str, Any]],
+    thinking_cap_tokens: int,
+    model: str = "qwen3-30b-a3b",
+    id_slot: int | None = None,
+    max_tokens: int = 1024,
+    temperature: float = 0.3,
+    response_format: dict[str, Any] | None = None,
+    grammar: str | None = None,
+    abort_event: asyncio.Event | None = None,
+    timeout_sec: float | None = None,
+    on_content_delta: Callable[[str], Awaitable[None]] | None = None,
+) -> CompletionResult
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `messages` | `list[dict[str, Any]]` | Yes | — | OpenAI-compatible `[{"role": ..., "content": ...}]` message array. |
+| `thinking_cap_tokens` | `int` | Yes *(2-pass)* | — | Maximum Pass 1 `<think>` tokens (`<= 0` runs a single non-thinking pass; `> 0` runs Pass 1 reasoning + Pass 2 `/apply-template` assistant `<think>` prefill + `/completion`). |
+| `model` | `str` | No | `"qwen3-30b-a3b"` | Model alias configured on `llama-server`. |
+| `id_slot` | `int \| None` | No | `None` | Pinned `llama-server` KV slot (`0`, `1`, or `2`). |
+| `max_tokens` | `int` | No | `256` / `1024` | Answer generation token cap. |
+| `temperature` | `float` | No | `0.2` / `0.3` | Sampling temperature (`1.0` for Stage 1 calibrated pre-sampling logprobs). |
+| `logprobs` / `top_logprobs` | `bool` / `int \| None` | No | `False` / `None` | (`chat_complete` only) Request first-token pre-sampling top logprobs. |
+| `response_format` / `grammar` | `dict[str, Any] \| None` / `str \| None` | No | `None` | JSON Schema (`{"type": "json_object", "schema": ...}`) or raw GBNF grammar enforced during answer generation. |
+| `abort_event` | `asyncio.Event \| None` | No | `None` | Setting this aborts in-flight HTTP / SSE requests immediately (`CompletionResult.aborted == True`). |
+| `timeout_sec` | `float \| None` | No | `None` | Per-call timeout overriding `default_timeout` (`60.0s`). |
+| `on_content_delta` | `Callable[[str], Awaitable[None]] \| None` | No | `None` | (`chat_complete_with_thinking_cap` only) Callback receiving raw Pass 2 JSON chunks for `SafeReplyStreamer`. |
+
+- **Returns:** `CompletionResult` (`content: str`, `reasoning_content: str | None`, `finish_reason: str | None`, `id_slot: int | None`, `timings: LlamaTimings`, `first_token_top_logprobs: tuple[TokenLogprob, ...]`, `raw_usage: dict[str, Any]`, `aborted: bool`).
+- **Exceptions:** `httpx.HTTPStatusError` (non-2xx `llama-server` response), `httpx.RequestError` / `httpx.TimeoutException`.
+
+```python
+from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.schemas.executive import executive_output_json_schema, parse_executive_output_json
+
+async with LlamaServerClient("http://127.0.0.1:8080") as client:
+    res = await client.chat_complete_with_thinking_cap(
+        messages=[{"role": "user", "content": "Say hello to Alice."}],
+        thinking_cap_tokens=256,
+        id_slot=1,
+        response_format={"type": "json_object", "schema": executive_output_json_schema()},
+    )
+    parsed = parse_executive_output_json(res.content)
+```
+
+---
+
+### 3.5 Built-In Fast Executive MCP Tools (`MCPRegistry.execute_call`, `personal`, `home`)
+
+All fast Executive tools are invoked through `MCPRegistry.execute_call` (`src/cat_ai/mcp/registry.py`), which canonicalizes arguments, derives `target_resource` in Python, enforces the 3-question security gate, and claims write actions atomically via `SqliteCognitiveStore.claim_action_for_execution`.
+
+#### `MCPRegistry.execute_call`
+
+```python
+async def execute_call(
+    self,
+    *,
+    call: DirectToolCallSpec,
+    goal: GoalRecord,
+    speaker_person_id: str | None,
+    speaker_permission: PermissionTier,
+    identity_confidence: float,
+    context_tainted: bool,
+    allowed_scopes: tuple[str, ...] | None = None,
+    source_event_id: str | None = None,
+    extra_source_ids: Sequence[str] = (),
+    ephemeral: bool = False,
+    effective_label: InformationLabel | None = None,
+    expected_audience_revision: int | None = None,
+    is_internal_goal_resume: bool = False,
+    now: datetime | None = None,
+) -> ToolExecutionOutcome
+```
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `call` | `DirectToolCallSpec` | Yes | — | Frozen tool spec (`toolset: Literal["home", "personal"]`, `tool_name: str`, `arguments: dict[str, Any]`). Any LLM-supplied `target_resource` is overwritten by `derive_target_resource(...)`. |
+| `goal` | `GoalRecord` | Yes | — | Active versioned goal owning the action (`goal_id`, `goal_version`, `stream_id`). |
+| `speaker_person_id` / `speaker_permission` / `identity_confidence` | `str \| None` / `PermissionTier` / `float` | Yes | — | Caller identity re-verified against live SQLite RBAC tiers and `identity_confidence_floors`. |
+| `context_tainted` | `bool` | Yes | — | Whether untrusted worker output, tainted memory, guest speech, or low-confidence input tainted the turn. |
+| `allowed_scopes` | `tuple[str, ...] \| None` | No | `None` | Audience visibility scopes (recomputed fail-closed from stream situation when `None`). |
+| `source_event_id` / `extra_source_ids` | `str \| None` / `Sequence[str]` | No | `None` / `()` | Lineage parent IDs checked against purge fences and recorded in `derivation_edges`. |
+| `ephemeral` | `bool` | No | `False` | When `True` (or `effective_label.capture_policy == NO_STORE`), the durable side-effect gate blocks all write tools (`PolicyDecision.DENY`). |
+| `effective_label` | `InformationLabel \| None` | No | `None` | Context label inherited by stored tool outputs (e.g., created reminders or pending confirmations). |
+| `expected_audience_revision` | `int \| None` | No | `None` | Stream `audience_revision` snapshot that must remain unchanged at claim time. |
+| `is_internal_goal_resume` | `bool` | No | `False` | Marks worker/timer re-entry using the goal owner's hand-off authority. |
+| `now` | `datetime \| None` | No | `None` | Reference UTC timestamp. |
+
+- **Returns:** `ToolExecutionOutcome` (`action: ActionRecord`, `decision: PolicyDecision`, `reason: str`, `result_payload: dict[str, Any] | None`, `pending_confirmation: PendingConfirmation | None`, `reconciled_entity: ObservedEntityState | None`, `source_event_ids: tuple[str, ...]`, `result_label: InformationLabel | None`).
+- **Exceptions:** Policy denials, purge fences, CAS mismatches, and MCP timeouts do **not** raise out of `execute_call`; they transition `ActionRecord.state` to `DENIED`, `CANCELLED`, `FAILED`, or `OUTCOME_UNKNOWN` (triggering read-back reconciliation when `reconciliation_hint` is configured) and return a structured `ToolExecutionOutcome`.
+
+```python
+from cat_ai.schemas.common import PermissionTier
+from cat_ai.schemas.executive import DirectToolCallSpec
+
+goal = await engine.goals.create_goal(
+    stream_id="dm:alice",
+    owner_person_id="alice",
+    visibility_scope="private:alice",
+    summary="Check living room temperature",
+)
+outcome = await engine.mcp.execute_call(
+    call=DirectToolCallSpec(
+        toolset="home",
+        tool_name="home.get_thermostat",
+        arguments={"room": "living_room"},
+    ),
+    goal=goal,
+    speaker_person_id="alice",
+    speaker_permission=PermissionTier.OWNER,
+    identity_confidence=0.95,
+    context_tainted=False,
+)
+```
+
+---
+
+#### `personal` Toolset (`personal.create_reminder`, `personal.list_reminders`, `personal.delete_reminder`)
+
+- **`personal.create_reminder`** (`low_impact_write`, confidence `>= 0.75`, ACL `personal.reminder:*` `household`+ `owner_scoped=True`)
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `text` | `str` | Yes | `""` | Reminder message body. |
+| `at` | `str \| None` | No | `None` | Bounded (`<= 128` chars) ISO-8601 timestamp, $O(n)$ relative duration (`"in 15 minutes"`, `"1h30m"`), or wall-clock time (`"6pm"`, `"tomorrow at 9am"`). |
+| `delay_sec` | `float \| None` | No | `None` | Optional finite numeric delay (`0 <= delay_sec <= 3.1536e9`, booleans rejected) overriding `at`. |
+
+  - **Response Schema (`result_payload`):** `{"ok": True, "reminder_id": "rem_...", "delivery_id": "<uuid>", "text": str, "due_at": str, "scheduled": bool, "owner": str, "visibility_scope": str}`.
+  - **Errors:** `{"ok": False, "reason": "purged_by_privacy_fence"}` if fenced mid-creation; `PolicyDecision.DENY` on `NO_STORE` turns or insufficient tier/confidence; `PolicyDecision.CONFIRM_REQUIRED` if `context_tainted=True` without a matching `PreApprovedAction` grant.
+
+- **`personal.list_reminders`** (`read_only`, confidence `>= 0.50`, ACL `household`+ `owner_scoped=True`)
+  - **Arguments:** `{}` (no arguments).
+  - **Response Schema (`result_payload`):** `{"ok": True, "reminders": [{"reminder_id": str, "text": str, "due_at": str, "visibility_scope": str}, ...]}`. Legacy unlabelled reminders substitute `WITHHELD_REMINDER_TEXT`, and `ToolExecutionOutcome.result_label` folds the combined `InformationLabel` of all returned reminders.
+  - **Errors:** `PolicyDecision.DENY` if caller confidence `< 0.50` or tier `< household`.
+
+- **`personal.delete_reminder`** (`low_impact_write`, confidence `>= 0.75`, ACL `household`+ `owner_scoped=True`)
+
+| Name | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `reminder_id` | `str` | Yes | — | Target `rem_...` identifier to cancel. |
+
+  - **Response Schema (`result_payload`):** `{"ok": True, "deleted_id": str}` or `{"ok": False, "deleted_id": None, "reason": "not_found" | "permission_denied: ..."}`.
+  - **Errors:** Cross-owner deletion by non-`owner` callers is blocked at `derive_target_resource` (`PolicyDecision.DENY`) and inside `PersonalMcpServer.invoke`.
+
+```python
+create_out = await engine.mcp.execute_call(
+    call=DirectToolCallSpec(
+        toolset="personal",
+        tool_name="personal.create_reminder",
+        arguments={"text": "Drip outdoor faucets", "at": "in 30 minutes"},
+    ),
+    goal=goal,
+    speaker_person_id="alice",
+    speaker_permission=PermissionTier.OWNER,
+    identity_confidence=0.95,
+    context_tainted=False,
+)
+```
+
+---
+
+#### `home` Toolset (`home.get_thermostat`, `home.set_thermostat`, `home.get_lights`, `home.toggle_light`, `home.unlock_door`, `home.disarm_alarm`)
+
+| Tool Name | Arguments (`Name: Type = Default`) | Risk Tier & ACL | Response Schema (`result_payload`) | Errors / Policy Behavior |
+| :--- | :--- | :--- | :--- | :--- |
+| `home.get_thermostat` | `room: str = "living_room"` (`"living_room"` \| `"bedroom"`) | `read_only` (`>= 0.50`); `bedroom` read=`household`, others=`guest` | `{"ok": True, "room": str, "temp_f": int, "target_f": int, "mode": str}` | `KeyError` -> `ActionState.FAILED` on unknown room; `DENY` if guest reads `bedroom`. |
+| `home.set_thermostat` | `room: str = "living_room"`, `target_f: int` *(required)* | `medium_impact_write` (`>= 0.80`); `bedroom` write=`owner`, others=`household` | `{"ok": True, "room": str, "temp_f": int, "target_f": int, "mode": str}` | `TimeoutError` -> `OUTCOME_UNKNOWN` + `read_back:home.get_thermostat` reconciliation; `CONFIRM_REQUIRED` when tainted without grant. |
+| `home.get_lights` | `room: str \| None = None` (`"living_room"` \| `"kitchen"` \| `"porch"` or `None` for all) | `read_only` (`>= 0.50`), read=`guest` | Single room: `{"ok": True, "room": str, "on": bool, "brightness_pct": int}`; all: `{"ok": True, "lights": dict}` | `KeyError` -> `ActionState.FAILED` on unknown room. |
+| `home.toggle_light` | `room: str = "living_room"`, `on: bool = True`, `brightness_pct: int \| None` *(optional)* | `low_impact_write` (`>= 0.75`), write=`household` | `{"ok": True, "room": str, "on": bool, "brightness_pct": int}` | `TimeoutError` -> `OUTCOME_UNKNOWN` + `read_back:home.get_lights` reconciliation. |
+| `home.unlock_door` | `door: str = "front"` (`"front"` \| `"back"`) | `high_risk_write` (`>= 0.90`), write=`owner` | `{"ok": True, "door": str, "locked": False}` | **Always** returns `PolicyDecision.CONFIRM_REQUIRED` (`PendingConfirmation`, 60s TTL) until approved by `owner`. |
+| `home.disarm_alarm` | `{}` (no arguments) | `high_risk_write` (`>= 0.90`), write=`owner` | `{"ok": True, "armed": False}` | **Always** returns `PolicyDecision.CONFIRM_REQUIRED` (`PendingConfirmation`, 60s TTL) until approved by `owner`. |
+
+```python
+set_out = await engine.mcp.execute_call(
+    call=DirectToolCallSpec(
+        toolset="home",
+        tool_name="home.set_thermostat",
+        arguments={"room": "living_room", "target_f": 70},
+    ),
+    goal=goal,
+    speaker_person_id="alice",
+    speaker_permission=PermissionTier.OWNER,
+    identity_confidence=0.95,
+    context_tainted=False,
+)
+```
+
+---
+
+### 3.6 Quarantined Slot 2 Worker MCP Tools (`web_research`, `dev_tools`)
+
+Worker toolsets implement `WorkerToolset.invoke(tool_name: str, arguments: dict[str, Any], *, job_id: str | None = None) -> dict[str, Any]` and must never be mounted on the Executive.
+
+#### `ReadabilityFetchToolset` (`web_research.fetch_page`, `web_research.search_fixtures`)
+
+```python
+async def invoke(
+    self,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    job_id: str | None = None,
+) -> dict[str, Any]
+```
+
+| Tool Name | Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `web_research.fetch_page` | `url` | `str` | Yes | — | Public `http`/`https` URL (`<= 4096` chars) validated against SSRF rules before fixture lookup or pinned-IP fetch. |
+| `web_research.search_fixtures` | `query` | `str` | Yes | — | Keyword query matched against registered offline fixtures (`register_fixture(url, content)`). |
+| `web_research.search_fixtures` | `limit` | `int` | No | `5` | Maximum matching fixtures returned (`1..20`). |
+| *(method kwarg)* | `job_id` | `str \| None` | No | `None` | Job key tracking cumulative `research_max_ingestion_tokens` (`12,000` default). |
+
+- **Response Schema:**
+  - `fetch_page`: `{"ok": True, "url": str, "title": str, "content": str, "source": "fixture" | "live", "truncated": bool, "tokens_estimated": int, "tokens_used": int, "tokens_remaining": int, "max_tokens_per_page": int, "max_ingestion_tokens": int, "provenance": "external_untrusted", "context_tainted": True}`.
+  - `search_fixtures`: `{"ok": True, "query": str, "results": [{"url": str, "title": str, "snippet": str, "score": float}, ...], "truncated": bool, "tokens_estimated": int, "tokens_used": int, "tokens_remaining": int, "max_ingestion_tokens": int, "provenance": "external_untrusted", "context_tainted": True}`.
+- **Error Codes / Exceptions:** Unknown `tool_name` raises `ValueError`. All runtime failures return `{"ok": False, "error": <code>, "provenance": "external_untrusted", "context_tainted": True}` where `<code>` includes `invalid_url:*`, `ssrf_blocked:*` (blocks `localhost`, `.local`, `.internal`, RFC1918, loopback, link-local, CGNAT, NAT64, Teredo, 6to4, non-canonical IPs, and redirect hops to private DNS), `live_network_disabled` (default `allow_live_network=False`), `ingestion_budget_exceeded`, `unsupported_content_type:*`, or `http_error:*`.
+
+```python
+from cat_ai.mcp.builtin_servers.readability_fetch import ReadabilityFetchToolset
+
+toolset = ReadabilityFetchToolset(
+    fixtures={"https://weather.example/tonight": "<html><title>Forecast</title><p>Low 27F.</p></html>"}
+)
+page = await toolset.invoke(
+    "web_research.fetch_page",
+    {"url": "https://weather.example/tonight"},
+    job_id="job-1",
+)
+```
+
+---
+
+#### `DevReadonlyToolset` (`dev_tools.list_files`, `dev_tools.read_file`, `dev_tools.search_code`)
+
+```python
+async def invoke(
+    self,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    job_id: str | None = None,
+) -> dict[str, Any]
+```
+
+| Tool Name | Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `dev_tools.list_files` | `path` / `glob` / `limit` | `str` / `str \| None` / `int \| None` | No | `"."` / `None` / `dev_max_results` (`50`) | List regular files inside jailed `dev_root_dir`, skipping symlinks, `.git`, `.venv`, `__pycache__`, `node_modules`, and restricted secrets (`.env*`, `*.db*`, `*.sqlite*`, `*.pem`, `*.key`). |
+| `dev_tools.read_file` | `path` | `str` | Yes | — | Relative UTF-8 text file path inside `dev_root_dir`. |
+| `dev_tools.read_file` | `start_line` / `end_line` | `int` / `int \| None` | No | `1` / `None` | 1-based inclusive line bounds (`<= 400` lines and `<= dev_max_file_bytes` (`65,536` B) per call). |
+| `dev_tools.search_code` | `pattern` | `str` | Yes | — | Substring or linear-time `google-re2` regex (`<= 256` chars; 8 MiB RE2 program cap; 2.0s shared walk+scan deadline). |
+| `dev_tools.search_code` | `path` / `literal` / `limit` | `str` / `bool` / `int \| None` | No | `"."` / `True` / `dev_max_results` (`50`) | Relative target directory/file, literal vs. RE2 regex toggle, and match cap. |
+
+- **Response Schema:**
+  - `list_files`: `{"ok": True, "root": str, "files": list[str], "truncated": bool, "read_only": True}`
+  - `read_file`: `{"ok": True, "path": str, "content": str, "start_line": int, "end_line": int, "total_lines": int, "truncated": bool, "read_only": True}`
+  - `search_code`: `{"ok": True, "pattern": str, "matches": [{"path": str, "line": int, "text": str}, ...], "truncated": bool, "read_only": True}`
+- **Error Codes / Exceptions:** Unknown `tool_name` raises `ValueError`. Sandbox rejections return `{"ok": False, "error": <code>, "read_only": True}` with `<code>` in `{"dev_root_dir_not_configured", "path_outside_workspace_root", "restricted_path_blocked", "ignored_directory_blocked", "binary_file_not_supported", "invalid_path", "invalid_line_range", "invalid_pattern", "pattern_too_long", "invalid_regex:..."}`.
+
+```python
+from cat_ai.config import WorkerSandboxConfig
+from cat_ai.mcp.builtin_servers.dev_readonly import DevReadonlyToolset
+
+dev = DevReadonlyToolset(sandbox_config=WorkerSandboxConfig(dev_root_dir="src/cat_ai"))
+hits = await dev.invoke(
+    "dev_tools.search_code",
+    {"pattern": r"class\s+CognitiveEngine", "literal": False, "limit": 5},
+)
+```
+
+---
+
+### 3.7 CLI Reference
+
+#### `python -m cat_ai.main` & `cat-ai-sim`
+
+```bash
+.venv/bin/python -m cat_ai.main [--db PATH] [--config-dir DIR] [--no-consolidation] [--sim] [--log-level {DEBUG,INFO,WARNING,ERROR}]
+.venv/bin/cat-ai-sim [--db PATH] [--config-dir DIR]
+```
+
+| Flag | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--db` | `Path` | No | `data/cat_ai.db` (`data/cat_ai_sim.db` in `cat-ai-sim`) | SQLite database path. |
+| `--config-dir` | `Path` | No | `config` | YAML configuration directory. |
+| `--no-consolidation` | `flag` | No | `False` | (`cat_ai.main` only) Disable background idle Slot 2 consolidation loop. |
+| `--sim` | `flag` | No | `False` | (`cat_ai.main` only) Launch interactive multi-speaker simulator (`/dm`, `/room`, `/capture`, `/watch`, `/sleep`, `/forget`, `/resume`, `/state`, `/goals`, `/quit`). |
+| `--log-level` | `str` | No | `INFO` | (`cat_ai.main` only) `DEBUG`, `INFO`, `WARNING`, or `ERROR`. |
+
+- **Output / Exit Codes:** Runs until `SIGINT`/`SIGTERM` (or `/quit` / EOF in simulator), closes SQLite and worker tasks cleanly, and exits `0` (`2` on invalid CLI flags).
+
+```bash
+.venv/bin/python -m cat_ai.main --sim --db data/review_sim.db --config-dir config
+```
+
+---
+
+#### `cat-ai-eval`
+
+```bash
+.venv/bin/cat-ai-eval [--runner {mock,micro_gate,baseline,both}] [--split {calibration,test}] [--mode {closed_loop,teacher_forced}] [--dataset-dir DIR] [--config-dir DIR] [--base-url URL] [--model NAME] [--show-errors] [--allow-test-error-inspection] [--json-out PATH]
+```
+
+| Flag | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--runner` | `str` | No | `mock` | `mock` (offline heuristic), `micro_gate` (Stage 0+1), `baseline` (single-MoE), or `both`. |
+| `--split` | `str` | No | `test` | Dataset split under `--dataset-dir` (`calibration` or `test`). |
+| `--mode` | `str` | No | `closed_loop` | `closed_loop` (predicted `E` mutates latch/history) or `teacher_forced`. |
+| `--dataset-dir` / `--config-dir` | `Path` | No | `tests/eval_conversations` / `config` | Evaluation JSONL root and config directory. |
+| `--base-url` / `--model` | `str` | No | `http://127.0.0.1:8080` / `qwen3-30b-a3b` | Live `llama-server` URL and model alias (used when `--runner != mock`). |
+| `--show-errors` | `flag` | No | `False` | Print per-turn false-interrupt / missed-engage table. |
+| `--allow-test-error-inspection` | `flag` | No | `False` | Required guard to allow `--show-errors` or JSON `error_records` export on `--split test`. |
+| `--json-out` | `Path \| None` | No | `None` | Optional path to write serialized `list[EvalReport]` JSON. |
+
+- **Output / Errors:** Prints Rich summary table with `fp_per_100_ambient`, `fn_rate` Wilson 95% CIs, latency percentiles, and Cohen's kappa. Raises `SystemExit` (non-zero) if `--show-errors` is combined with `--split test` without `--allow-test-error-inspection`.
+
+```bash
+.venv/bin/cat-ai-eval --runner mock --split calibration --mode closed_loop --show-errors
+```
+
+---
+
+#### `cat-ai-probes`
+
+```bash
+.venv/bin/cat-ai-probes [--config-dir DIR] [--base-url URL] [--model NAME] [--probe {all,vram,logprobs,prefix,thinking,contention,kv_pool,slot2_contention} ...] [--contention-samples INT] [--json-out PATH]
+```
+
+| Flag | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--config-dir` | `Path` | No | `config` | YAML config directory (resolves default `--base-url` and `--model`). |
+| `--base-url` / `--model` | `str \| None` | No | From `config/models.yaml` | Override `llama-server` endpoint URL or model alias. |
+| `--probe` | `list[str]` | No | `["all"]` | One or more probes: `all`, `vram`, `logprobs`, `prefix`, `thinking`, `contention`, `kv_pool`, `slot2_contention`. |
+| `--contention-samples` | `int` | No | `50` | Sample count for `contention` and `slot2_contention` latency distributions. |
+| `--json-out` | `Path \| None` | No | `None` | Write full JSON probe telemetry report to disk. |
+
+- **Output / Errors:** Prints Rich probe summary table and optional JSON report. Exits `1` (`SystemExit(1)`) if `llama-server` is unreachable or probe assertions fail, printing the exact `llama-server` launch command from `ServerLaunchConfig.build_command(...)`.
+
+```bash
+.venv/bin/cat-ai-probes --probe vram logprobs slot2_contention --json-out data/probes.json
+```
