@@ -299,6 +299,11 @@ class PersonalMcpServer:
         self._due_reminders: dict[str, ReminderEntry] = {}
         self._timer_tasks: dict[str, asyncio.Task[None]] = {}
         self._deferred_due: dict[str, ReminderEntry] = {}
+        # Reminders inside a delivery attempt (`_fire_reminder_inner` awaiting the
+        # `timer_fired` handler / output sink). Status alone cannot distinguish
+        # "in flight" from "deferred, still DUE" (P4J-1); per-attempt tokens prevent
+        # a stale `finally` from clearing a newer attempt's guard.
+        self._firing_reminders: dict[str, object] = {}
 
     def close(self) -> None:
         for task in list(self._timer_tasks.values()):
@@ -343,6 +348,7 @@ class PersonalMcpServer:
             )
         ]
         for rid in to_remove:
+            all_entries[rid].status = ReminderDeliveryState.CANCELLED.value
             self._reminders.pop(rid, None)
             self._due_reminders.pop(rid, None)
             self._deferred_due.pop(rid, None)
@@ -365,10 +371,13 @@ class PersonalMcpServer:
         ts = now or utc_now()
         pending_rows = await self._store.list_reminders(status=ReminderDeliveryState.PENDING.value)
         due_rows = await self._store.list_due_reminders_for_recovery()
+        cancelled_timer_rids = tuple(self._timer_tasks)
         self.close()
         self._reminders.clear()
         self._due_reminders.clear()
         self._deferred_due.clear()
+        for rid in cancelled_timer_rids:
+            self._firing_reminders.pop(rid, None)
 
         loaded_count = 0
         for r in pending_rows:
@@ -470,6 +479,8 @@ class PersonalMcpServer:
                     ack_at=now,
                 )
                 if ok:
+                    if entry is not None:
+                        entry.status = ReminderDeliveryState.DELIVERED.value
                     self._due_reminders.pop(reminder_id, None)
                     self._reminders.pop(reminder_id, None)
                     self._deferred_due.pop(reminder_id, None)
@@ -478,6 +489,7 @@ class PersonalMcpServer:
                 return False
             if delivery_id is not None and entry.delivery_id != delivery_id:
                 return False
+            entry.status = ReminderDeliveryState.DELIVERED.value
             self._due_reminders.pop(reminder_id, None)
             self._reminders.pop(reminder_id, None)
             self._deferred_due.pop(reminder_id, None)
@@ -515,6 +527,8 @@ class PersonalMcpServer:
                     moved.status = ReminderDeliveryState.PENDING.value
                     self._reminders[reminder_id] = moved
             else:
+                if entry is not None:
+                    entry.status = outcome.value
                 self._due_reminders.pop(reminder_id, None)
                 self._reminders.pop(reminder_id, None)
                 self._deferred_due.pop(reminder_id, None)
@@ -749,6 +763,7 @@ class PersonalMcpServer:
                     "deleted_id": None,
                     "reason": f"permission_denied: reminder {rid} belongs to {entry.owner_person_id}",
                 }
+            entry.status = ReminderDeliveryState.CANCELLED.value
             self._reminders.pop(rid, None)
             self._due_reminders.pop(rid, None)
             self._deferred_due.pop(rid, None)
@@ -788,7 +803,30 @@ class PersonalMcpServer:
         with fence and tombstone checks BEFORE publishing `InternalEvent(timer_fired)`.
         NEVER marks the reminder `delivered` here — delivery ack happens strictly after
         output adapter acknowledgement (`acknowledge_delivery(...)`) (HIGH-6 / P8).
+
+        A reminder whose attempt is already in flight is not re-fired: the claim
+        allows DUE -> DUE, so without this a resume during a slow sink would publish
+        a second `timer_fired` (same `delivery_id`) and deliver twice (P4J-1). The
+        guard is released when the attempt returns, so a deferred reminder whose
+        attempt finished still fires on resume.
         """
+        rid = entry.reminder_id
+        if rid in self._firing_reminders:
+            return False
+        token = object()
+        self._firing_reminders[rid] = token
+        try:
+            return await self._fire_reminder_inner(entry, expected_statuses=expected_statuses)
+        finally:
+            if self._firing_reminders.get(rid) is token:
+                self._firing_reminders.pop(rid, None)
+
+    async def _fire_reminder_inner(
+        self,
+        entry: ReminderEntry,
+        *,
+        expected_statuses: tuple[str, ...] | None = None,
+    ) -> bool:
         if self._store is not None and self._store.is_fenced(
             [entry.reminder_id, entry.goal_id, entry.source_event_id]
         ):
@@ -833,6 +871,14 @@ class PersonalMcpServer:
             entry.delivery_id = delivery_id
             entry.status = claimed.status
         else:
+            live = self._reminders.get(entry.reminder_id) or self._due_reminders.get(
+                entry.reminder_id
+            )
+            if live is None or live.status not in effective_expected:
+                self._reminders.pop(entry.reminder_id, None)
+                self._due_reminders.pop(entry.reminder_id, None)
+                self._deferred_due.pop(entry.reminder_id, None)
+                return False
             entry.status = ReminderDeliveryState.DUE.value
 
         self._reminders.pop(entry.reminder_id, None)

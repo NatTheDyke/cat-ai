@@ -1,8 +1,8 @@
 # `cat-ai` — Remaining Work & Phase Advancement Tracker
 
-> **Last Updated:** December 19, 2026  
-> **Current Position:** **Phase 2 Close-Out Gate.** The Pass 3 code fixes and the runtime refactor (C0–C12) are done on branch `refactor/phase2-runtime`. The C13 architect diff sign-off and the idle-GPU probe refresh (`L2-P3`) are done. `854` tests green (`-W error`), `ruff` clean. Pass 4 returned `HOLD` nine times (the first run and re-runs 1–8); every finding is fixed (§2 Step 6). Re-run 9, at `a94b7c5`, returned **`EXIT RECOMMENDED`** with one Low (`P4J-1`, backlog). Remaining: the merge to `main` on the architect's go-ahead, then Phase 3.
-> **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [SUBSYSTEM_ARCHITECTURE.md](SUBSYSTEM_ARCHITECTURE.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md)
+> **Last Updated:** December 20, 2026  
+> **Current Position:** **Phase 2 Close-Out Gate.** The Pass 3 code fixes and the runtime refactor (C0–C12) are done on branch `refactor/phase2-runtime`. The C13 architect diff sign-off and the idle-GPU probe refresh (`L2-P3`) are done. `857` tests green (`-W error`), `ruff` clean. Pass 4 returned `HOLD` nine times (the first run and re-runs 1–8); every finding is fixed (§2 Step 6). Re-run 9, at `a94b7c5`, returned **`EXIT RECOMMENDED`** with one Low (`P4J-1`, since fixed; §2 Step 6). Remaining: the merge to `main` on the architect's go-ahead, then Phase 3.
+> **Related Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [API.md](API.md) · [OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md)
 
 ---
 
@@ -24,7 +24,7 @@ flowchart LR
     S1["1. Fix H1-P3 (High)<br/>Untrusted Goal Sweep &<br/>Restart Taint Rehydration"] --> S4
     S2["2. Fix M1-P3 (Medium)<br/>Linear-Time RE2 (or AST Cap)<br/>in dev_readonly.py"] --> S4
     S3["3. Fix L1-P3 (Low)<br/>Post-Trace turn_abort Check<br/>in engine.py"] --> S4
-    S4["4. Regression Gate<br/>pytest -W error (854 green)<br/>+ ruff check clean<br/>+ C13 architect diff sign-off"] --> S5
+    S4["4. Regression Gate<br/>pytest -W error (857 green)<br/>+ ruff check clean<br/>+ C13 architect diff sign-off"] --> S5
     S5["5. Idle-GPU P2-10 Refresh (L2-P3)<br/>cat-ai-probes vram slot2_contention<br/>(when desktop VRAM < 3 GiB)"] --> S6
     S6["6. Pass 4 Fresh-Eyes Sign-Off<br/>Verdict: EXIT RECOMMENDED<br/>(0 Critical / 0 High / 0 Inv. Medium)"] --> S7
     S7["7. Commit & Push Phase 2<br/>Unlock Phase 3"]
@@ -57,7 +57,7 @@ Steps 1–3 were carried out by the Phase 2 runtime refactor ([phase2_runtime_re
   - **Required change:** Re-check `turn_abort.is_set()` and `privacy.any_parent_fenced(...)` immediately after `record_trace(stage="executive_receipt_reply")` and before `self.output.emit(...)`.
 
 - [x] **Step 4 — Automated Regression & Lint Gate**
-  - Run `.venv/bin/pytest -W error -q` -> **100% pass, 0 warnings**. *Current: `854 passed`.*
+  - Run `.venv/bin/pytest -W error -q` -> **100% pass, 0 warnings**. *Current: `857 passed`.*
   - Run `.venv/bin/ruff check src tests tools` -> **`All checks passed!`**. *Current: clean.*
   - Architect diff sign-off (`0` spec drift, `0` §14 scope creep). *Done: C13 (`3268eb1`).*
 
@@ -77,7 +77,7 @@ Steps 1–3 were carried out by the Phase 2 runtime refactor ([phase2_runtime_re
   - **Re-run 6 (December 20, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7.7](OUTSTANDING_ISSUES.md#77-pass-4-re-run-6--december-20-2026)). `P4G-2` (High) and `P4G-1` (invariant-touching Medium) are fixed (`5a69a31`); by architect decision, a watch from trusted content now outlives a trusted fact's own expiry, as a reminder does (`71f0817`).
   - **Re-run 7 (December 20, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7.8](OUTSTANDING_ISSUES.md#78-pass-4-re-run-7--december-20-2026)). No Critical or High. One invariant-touching Medium, `P4H-1`, is fixed (`cb3e952`).
   - **Re-run 8 (December 20, 2026): `HOLD`** ([OUTSTANDING_ISSUES.md §7.9](OUTSTANDING_ISSUES.md#79-pass-4-re-run-8--december-20-2026)). No Critical or High. One invariant-touching Medium, `P4I-1`, is fixed (`a94b7c5`).
-  - **Re-run 9 (December 20, 2026): `EXIT RECOMMENDED`** ([OUTSTANDING_ISSUES.md §7.10](OUTSTANDING_ISSUES.md#710-pass-4-re-run-9--december-20-2026)). `0 Critical · 0 High · 0 Medium · 1 Low`; the Low, `P4J-1` (a duplicate reminder delivery on resume), is backlog.
+  - **Re-run 9 (December 20, 2026): `EXIT RECOMMENDED`** ([OUTSTANDING_ISSUES.md §7.10](OUTSTANDING_ISSUES.md#710-pass-4-re-run-9--december-20-2026)). `0 Critical · 0 High · 0 Medium · 1 Low`; the Low, `P4J-1` (a duplicate reminder delivery on resume), is since fixed (in-flight guard in `_fire_reminder`; `tests/test_p4j_1_resume_duplicate.py`, not yet re-audited).
   - Run a read-only fresh-eyes Auditor pass verifying `H1-P3`, `M1-P3`, `L1-P3`, `L2-P3`, the refactor-found fixes (`R-ISO1`, `R-IF1`, `R-IF2`, `R-OUT1`, `R-WK1`, `R-RCP1`, `R-FN1`, `R-PC1`), the open residuals (`R-EXC1`, `R-TOP1`), and full repository non-regression.
   - **Required verdict:** **`EXIT RECOMMENDED`** (`0 Critical · 0 High`, `0` invariant-touching `Medium`s).
 
