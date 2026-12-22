@@ -12,6 +12,7 @@ Reference for the `cat-ai` (`v0.1.0`) Python runtime SDK, policy-gated Executive
 - **Tool Authorization:** `MCPRegistry` evaluates `identity_confidence_floors` (`read_only: 0.50`, `low_impact_write: 0.75`, `medium_impact_write: 0.80`, `high_risk_write: 0.90`), static glob `resource_acls` on Python-derived `target_resource` values, taint status, and one-shot `PreApprovedAction` grants inside an atomic `BEGIN IMMEDIATE` SQLite transaction.
 - **Inference Server & Environment Variables:**
   - Local `llama-server` endpoint defaults to `http://127.0.0.1:8080` (`config/models.yaml`, no HTTP auth headers required on loopback; pass an `httpx.MockTransport`-backed `LlamaServerClient` for offline tests).
+  - `CAT_AI_PROFILE` *(optional env var)*: Overrides `models.yaml`'s `active_profile` (e.g., `profile_a_4090_glimmer`) when `--profile` / `profile_override` is not passed explicitly, and automatically applies matching `salience.yaml` `profile_thresholds`.
   - `TZ` *(optional env var)*: IANA timezone name (e.g., `America/Los_Angeles`) read by `detect_local_timezone()` in `src/cat_ai/mcp/builtin_servers/personal.py` for wall-clock reminder parsing; falls back to `/etc/localtime` or system local timezone.
 
 ```python
@@ -84,8 +85,9 @@ if __name__ == "__main__":
 | `MemoryMerger.recall` / `escalate_recall` | Python (`cat_ai.memory.merger`) | Bi-temporal lexical + 384-dim vector RRF recall and 1-step escalation. | Audience `allowed_scopes`, purge fence, and `label_not_expired` filter. |
 | `ConsolidationDaemon.run_once` | Python (`cat_ai.memory.consolidator`) | Run preemptible Slot 2 trust-partitioned STM -> LTM consolidation batches. | Partitioned by stream, visibility, `CapturePolicy`, and trust bucket. |
 | `PrivacyManager.purge_events` / `sweep_expired_retention` | Python (`cat_ai.memory.privacy`) | Fixed-point cascading erasure (`BEGIN IMMEDIATE` + WAL truncate) and TTL sweep. | Direct-authorship / `owner` root check (`authorize_forget_roots`) or host call. |
-| `InferenceQueue.slot_session` | Python (`cat_ai.runtime.inference_queue`) | Reserve a pinned `llama-server` slot within unified/per-slot KV caps. | Priority arbitration (`0`..`40`) + `/slots` release verification. |
-| `LlamaServerClient.chat_complete` / `chat_complete_with_thinking_cap` | Python (`cat_ai.runtime.llama_client`) | Execute single-pass or 2-pass thinking-capped constrained `llama-server` calls. | Local `llama-server` HTTP access. |
+| `PriorityResourceAllocator` | Python (`cat_ai.runtime.resource_allocator`) | Domain-agnostic multi-pool allocator (`UnitPoolSpec`, `ScalarPoolSpec`, `ClassReserve`, `ResourceLifecycleHooks`). | Single-charge conservation, `SchedulingClass` reserves, anti-nesting, `CapturePolicy`-honoring telemetry. |
+| `InferenceQueue.slot_session` / `plan_input_budget` | Python (`cat_ai.runtime.inference_queue`) | Dynamic soft-affinity (or `legacy_pinned`) LLM slot/KV reservation and advisory budget planning over `PriorityResourceAllocator`. | Priority arbitration (`0`..`40`), 5-checkpoint `ContextValidationStamp`, `POST /slots/:id?action=erase` + `/slots` verification. |
+| `LlamaServerClient.chat_complete` / `chat_complete_with_thinking_cap` / `erase_slot` / `count_rendered_tokens_strict` | Python (`cat_ai.runtime.llama_client`) | Execute single-pass or 2-pass thinking-capped `llama-server` calls, confirmed slot erasure, and strict live rendered tokenization. | Local `llama-server` HTTP access; strict live tokenization fails closed (`TokenizationUnavailableError`). |
 | `MCPRegistry.execute_call` | Python (`cat_ai.mcp.registry`) | Policy-verify, claim (`BEGIN IMMEDIATE`), and dispatch a fast Executive tool. | 3-question policy + durable side-effect gate + CAS grant claim. |
 | `personal.create_reminder` | Fast MCP (`personal`) | Persist and schedule an audience-scoped reminder. | `low_impact_write` (`conf >= 0.75`), `household`+ (`owner_scoped=True`). |
 | `personal.list_reminders` | Fast MCP (`personal`) | List caller-visible active reminders. | `read_only` (`conf >= 0.50`), `household`+ (`owner_scoped=True`) + `allowed_scopes`. |
@@ -107,21 +109,26 @@ if __name__ == "__main__":
 #### `load_config`
 
 ```python
-def load_config(config_dir: Path | str = "config") -> AppConfig
+def load_config(
+    config_dir: Path | str = "config",
+    *,
+    profile_override: str | None = None,
+) -> AppConfig
 ```
 
 | Name | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `config_dir` | `Path \| str` | No | `"config"` | Directory containing `models.yaml`, `salience.yaml`, `security.yaml`, and optional `mcp_servers.yaml`, `embeddings.yaml`, `consolidation.yaml`, `worker_sandbox.yaml`. |
+| `profile_override` | `str \| None` | No | `None` | Explicit profile name from `models.yaml` (e.g., `"profile_a_4090_glimmer"`). Falls back to `CAT_AI_PROFILE` env var, then `models.yaml`'s `active_profile`. Automatically resolves matching `salience.stage1_micro_gate.profile_thresholds`. |
 
-- **Returns:** Frozen `AppConfig` containing validated `models`, `salience`, `security`, `mcp_servers`, `embeddings`, `consolidation`, and `worker_sandbox` sub-models.
-- **Exceptions:** `FileNotFoundError` (missing required YAML), `TypeError` (non-mapping YAML root), `pydantic.ValidationError` / `ValueError` (schema violation or cross-mounted Executive/Worker toolsets).
+- **Returns:** Frozen `AppConfig` containing validated `models` (including `SpeculativeConfig` and `ServerLaunchConfig.build_command()`), `salience`, `security`, `mcp_servers`, `embeddings`, `consolidation`, and `worker_sandbox` sub-models.
+- **Exceptions:** `FileNotFoundError` (missing required YAML), `TypeError` (non-mapping YAML root), `pydantic.ValidationError` / `ValueError` (unknown profile name, schema violation, or cross-mounted Executive/Worker toolsets).
 
 ```python
 from cat_ai.config import load_config
 
-cfg = load_config("config")
-cmd = cfg.models.current_profile.server.build_command("./models/Qwen3-30B-A3B-Q4_K_M.gguf")
+cfg = load_config("config", profile_override="profile_a_4090_glimmer")
+cmd = cfg.models.current_profile.server.build_command(alias="muse-glimmer-30b")
 ```
 
 ---
@@ -539,61 +546,141 @@ purge_report = await engine.privacy.purge_events(["00000000-0000-0000-0000-00000
 
 ---
 
-### 3.4 Inference Queue & `llama-server` Client (`cat_ai.runtime`)
+### 3.4 Generic Resource Allocator, Inference Queue & `llama-server` Client (`cat_ai.runtime`)
 
-#### `InferenceQueue.slot_session`
+#### `PriorityResourceAllocator` (`cat_ai.runtime.resource_allocator`)
+
+Domain-agnostic, in-process, multi-pool async resource allocator sitting beneath `InferenceQueue` (and reusable for future VRAM or compute pools). Enforces single-charge conservation across `Available`, `Reserved`, `Active`, `Cached`, `Evicting`, `Releasing`, and `Quarantined` unit states, whole-vector atomic admission (`UnitPoolSpec` + `N` `ScalarPoolSpec`s), disjoint `SchedulingClass` reserves, transition-peak replacement (`max(old, new)` unless cold-erased or empirically proven in-place), `ambiguous_remote_op` quarantine fencing, same-task / parent-child anti-nesting (`NestedLeaseAcquisitionError`), and `CapturePolicy`-honoring telemetry (`NO_STORE` emits zero durable rows).
+
+```python
+class PriorityResourceAllocator:
+    def __init__(
+        self,
+        *,
+        unit_pools: Sequence[UnitPoolSpec] = (),
+        scalar_pools: Sequence[ScalarPoolSpec] = (),
+        hooks: ResourceLifecycleHooks | None = None,
+        telemetry_sink: Callable[[AllocationTelemetryEvent], None] | None = None,
+        aging_step_sec: float = 2.0,
+        max_aging_boost: int = 5,
+        proven_inplace_peak_bound: bool = False,
+        max_waiters: int = 64,
+    ) -> None
+
+    async def acquire(self, request: AllocationRequest) -> ResourceLease
+    async def mark_active(self, lease_id: str) -> bool
+    async def release(
+        self,
+        lease_id: str,
+        *,
+        retain_cache: bool = False,
+        cache_identity: Any | None = None,
+        cache_key: str | None = None,
+        resident_scalar_footprint: Mapping[str, int] | None = None,
+        wipe_on_release: bool = False,
+        reported_scalar_usage: Mapping[str, int] | None = None,
+    ) -> None
+    async def invalidate_scopes(
+        self,
+        *,
+        predicate: Callable[[Any], bool],
+        cause: InterruptionCause = InterruptionCause.PRIVACY_INVALIDATION,
+        evict_cached: bool = True,
+    ) -> int
+    def quarantine_unit(self, pool_name: str, unit_id: Any, *, reason: str = "manual") -> bool
+    def clear_quarantine(self, pool_name: str, unit_id: Any) -> bool
+    async def probe_quarantined_unit(self, pool_name: str, unit_id: Any) -> bool
+    async def handle_backend_restart(self, new_backend_epoch: int | None = None) -> None
+    async def aclose(self) -> None
+```
+
+- **Key Value Types:** `SchedulingClass` (`CONTROL`, `PERCEPTION`, `EXECUTIVE`, `WORKER`, `CONSOLIDATION`), `InterruptionCause` (`PRIVACY_INVALIDATION > AUTH_REVOCATION > USER_CANCEL > SHUTDOWN > DEADLINE > SCHEDULER_PREEMPT`), `ScalarPoolSpec`, `UnitPoolSpec`, `ClassReserve`, `ScalarDemand` (`min_units`, `desired_units`, `max_units`, `preemption_preference="prefer_elastic" | "prefer_full"`), `UnitDemand` (`preferred_unit`, `pinned_unit`, `cache_identity`, `cache_key`), `AllocationRequest` (`parent_lease_id`, `track_task_ownership`, `validate_context`, `telemetry_persistable`), `ResourceLease` (`lease_id`, `backend_epoch`, `unit_grants`, `scalar_grants`, `interrupt_event`, `interruption_cause`, `preempt_event`, `abort_event`), `ResourceLifecycleHooks`, `AllocationTelemetryEvent`.
+- **Truthful Conditional Guarantees:** Reserve guarantees are conditional on healthy unquarantined pool capacity; reclamation delay from `Cached`/`Evicting`/`Releasing` units is distinct from immediately free capacity; anti-nesting covers direct same-task re-entrancy and parent-awaiting-child lease cycles (not arbitrary external lock cycles).
+
+---
+
+#### `InferenceQueue.slot_session` & Dynamic Budgeting (`cat_ai.runtime.inference_queue`)
+
+`InferenceQueue` is a thin LLM adapter delegating 100% of admission, reserve isolation, preemption, quarantine, and lifecycle state to `PriorityResourceAllocator` (zero shadow admission state). Supports `scheduler_mode: "dynamic_pooled"` (default soft-affinity pooled unified KV) and `"legacy_pinned"` (safety-preserving fixed-slot rollback running over the exact same hardened lifecycle, invalidation, and interruption engine).
 
 ```python
 @asynccontextmanager
 async def slot_session(
     self,
     *,
-    id_slot: int,
+    id_slot: int | None = None,
+    preferred_slot: int | None = None,
     priority: int,
     prompt_tokens: int,
     output_tokens: int,
     thinking_tokens: int = 0,
     template_overhead: int = 128,
+    min_prompt_tokens: int | None = None,
+    max_prompt_tokens: int | None = None,
     prefix_key: str | None = None,
     shared_prefix_tokens: int = 0,
+    cache_identity: CacheEligibilityIdentity | None = None,
+    context_stamp: ContextValidationStamp | None = None,
+    validate_context: Callable[[], InterruptionCause | None] | None = None,
+    preempt_policy: Literal["non_preemptible", "graceful_yield", "hard_abort"] = "non_preemptible",
+    preemption_preference: Literal["prefer_elastic", "prefer_full"] = "prefer_elastic",
+    drain_grace_ms: int = 0,
     abort_event: asyncio.Event | None = None,
     preempt_lower_priority: bool = True,
     timeout_sec: float | None = None,
     resident_tokens_on_release: int = 0,
+    wipe_on_release: bool = False,
+    telemetry_persistable: bool = True,
+    parent_lease_id: str | None = None,
+    track_task_ownership: bool = True,
 ) -> AsyncIterator[SlotReservation]
+
+def plan_input_budget(
+    self,
+    *,
+    priority: int,
+    role: RoleModelConfig,
+    thinking_tokens: int = 0,
+    template_overhead: int = 128,
+) -> InputBudgetPlan
 ```
 
 | Name | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `id_slot` | `int` | Yes | — | Pinned `llama-server` slot index (`0` perception, `1` executive, `2` worker/consolidation). |
-| `priority` | `int` | Yes | — | Lower number wins (`PRIORITY_CONTROL=0`, `PRIORITY_PERCEPTION=10`, `PRIORITY_EXECUTIVE=20`, `PRIORITY_WORKER=30`, `PRIORITY_CONSOLIDATION=40`). |
-| `prompt_tokens` / `output_tokens` | `int` | Yes | — | Non-negative prompt and generation token budgets. |
-| `thinking_tokens` / `template_overhead` | `int` | No | `0` / `128` | Thinking budget headroom and chat-template overhead tokens. |
-| `prefix_key` / `shared_prefix_tokens` | `str \| None` / `int` | No | `None` / `0` | Cache-prefix identifier and shared prefix size for non-double-counted KV accounting. |
-| `abort_event` | `asyncio.Event \| None` | No | `None` | External cancellation signal bridged into `SlotReservation.abort_event`. |
-| `preempt_lower_priority` | `bool` | No | `True` | Signal active lower-priority holders (e.g., Slot 2 consolidation) to abort and release. |
-| `timeout_sec` | `float \| None` | No | `None` | Maximum wait time before raising `TimeoutError`. |
-| `resident_tokens_on_release` | `int` | No | `0` | Resident KV cache tokens retained on normal (non-aborted) exit. |
+| `id_slot` / `preferred_slot` | `int \| None` | No | `None` / `None` | Explicit pin (`id_slot`, required in `legacy_pinned`) or soft cache-affinity hint (`preferred_slot` in `dynamic_pooled`, automatically failing over if busy/quarantined). |
+| `priority` | `int` | Yes | — | Lower number wins: `PRIORITY_CONTROL=0`, `PRIORITY_PERCEPTION=10`, `PRIORITY_EXECUTIVE_CONTINUATION=18`, `PRIORITY_EXECUTIVE=20`, `PRIORITY_EXECUTIVE_ASYNC=22` (all three mapped to unified `SchedulingClass.EXECUTIVE`), `PRIORITY_WORKER=30`, `PRIORITY_CONSOLIDATION=40`. |
+| `prompt_tokens` / `min_prompt_tokens` / `max_prompt_tokens` | `int` / `int \| None` | Yes / No | — / `None` | Desired prompt budget and optional elastic `[min, max]` bounds for unified-KV scaling (`plan_input_budget` returns advisory `recommended_input_tokens`, `max_input_tokens`, `degraded`). |
+| `output_tokens` / `thinking_tokens` / `template_overhead` | `int` | Yes / No | — / `0` / `128` | Non-negative generation, `<think>` cap, and chat-template overhead tokens. |
+| `cache_identity` / `prefix_key` | `CacheEligibilityIdentity \| None` / `str \| None` | No | `None` / `None` | Security/scope cache identity (`stream_id`, `audience_revision`, `allowed_scopes`, `capture_policy`, `invalidation_epoch`) and prefix hash for safe warm slot reuse. |
+| `context_stamp` / `validate_context` | `ContextValidationStamp \| None` / `Callable` | No | `None` / `None` | Immutable birth-epoch stamp and 5-checkpoint invalidation predicate checked across pre-enqueue, queued, grant, pre-dispatch/Pass 2, and release. |
+| `preempt_policy` / `preemption_preference` | `Literal[...]` | No | `"non_preemptible"` / `"prefer_elastic"` | Holder yield contract (`graceful_yield` for workers, `hard_abort` for consolidation) and waiter strategy (`prefer_elastic` avoids preempting when `>= min` fits; `prefer_full` preempts `hard_abort` victims when whole-vector feasible). |
+| `wipe_on_release` / `telemetry_persistable` | `bool` | No | `False` / `True` | Forces confirmed `POST /slots/:id?action=erase` on release (always set for `NO_STORE`/workers/consolidator); suppresses durable allocation telemetry when `False`. |
+| `abort_event` / `timeout_sec` | `asyncio.Event \| None` / `float \| None` | No | `None` / `None` | External abort signal bridged cleanly into `SlotReservation` and optional acquisition timeout. |
 
-- **Returns:** Async context manager yielding `SlotReservation` (`reservation_id`, `endpoint`, `id_slot`, `priority`, `reserved_tokens`, `prefix_key`, `abort_event`, `acquired_at_mono`). On exit after an abort, awaits server-confirmed `/slots` idle status before admitting the next waiter.
-- **Exceptions:** `ValueError` (negative token counts or invalid `id_slot`), `ContextBudgetExceededError` (exceeds `per_slot_limit` or `ctx_size`), `SlotQuarantinedError` (slot failed server release verification), `QueueFullError`, `ReservationAbortedError`, `TimeoutError`.
+- **Returns:** Async context manager yielding `SlotReservation` (`reservation_id`, `endpoint`, `id_slot`, `priority`, `reserved_tokens`, `granted_prompt_tokens`, `prefix_key`, `abort_event`, `preempt_event`, `interrupt_event`, `interruption_cause`, `acquired_at_mono`, `backend_epoch`). Call `mark_reservation_active(res)` before HTTP dispatch and `report_completion_occupancy(res, actual_tokens)` after responses (if `actual_tokens > granted`, admission halts fail-closed until reconciled). Additional lifecycle controls: `invalidate_scopes(...)`, `quarantine_slot(id_slot)`, `clear_quarantine(id_slot)`, `evict_resident_cache_async(...)`, `handle_backend_restart(...)`, and `aclose()`.
+- **Exceptions:** `ValueError`, `ContextBudgetExceededError`, `SlotQuarantinedError`, `NestedLeaseAcquisitionError`, `QueueFullError`, `ReservationAbortedError`, `TimeoutError`.
 
 ```python
 from cat_ai.runtime.inference_queue import PRIORITY_PERCEPTION, InferenceQueue
 
-queue = InferenceQueue(parallel_slots=3, ctx_size=24576, per_slot_limit=16384)
+queue = InferenceQueue(
+    parallel_slots=3,
+    ctx_size=24576,
+    per_slot_limit=24576,
+    scheduler_mode="dynamic_pooled",
+)
 async with queue.slot_session(
-    id_slot=0,
+    preferred_slot=0,
     priority=PRIORITY_PERCEPTION,
     prompt_tokens=512,
     output_tokens=1,
 ) as res:
-    assert res.id_slot == 0
+    assert res.id_slot in (0, 1, 2)
 ```
 
 ---
 
-#### `LlamaServerClient.chat_complete` & `chat_complete_with_thinking_cap`
+#### `LlamaServerClient.chat_complete`, `chat_complete_with_thinking_cap`, `erase_slot` & `count_rendered_tokens_strict`
 
 ```python
 async def chat_complete(
@@ -610,6 +697,7 @@ async def chat_complete(
     response_format: dict[str, Any] | None = None,
     grammar: str | None = None,
     reasoning_budget: int | None = None,
+    reasoning_effort: str | None = None,
     cache_prompt: bool = True,
     abort_event: asyncio.Event | None = None,
     timeout_sec: float | None = None,
@@ -627,28 +715,58 @@ async def chat_complete_with_thinking_cap(
     temperature: float = 0.3,
     response_format: dict[str, Any] | None = None,
     grammar: str | None = None,
+    reasoning_effort: str | None = None,
     abort_event: asyncio.Event | None = None,
     timeout_sec: float | None = None,
     on_content_delta: Callable[[str], Awaitable[None]] | None = None,
+    on_before_pass2: Callable[[], None] | None = None,
+    extra_params: dict[str, Any] | None = None,
 ) -> CompletionResult
+
+async def erase_slot(
+    self,
+    id_slot: int,
+    *,
+    timeout_sec: float | None = None,
+) -> tuple[bool, int, float]
+
+async def count_rendered_tokens_strict(
+    self,
+    *,
+    messages: list[dict[str, Any]] | None = None,
+    prompt: str | None = None,
+    add_generation_prompt: bool = True,
+    enable_thinking: bool = False,
+    reasoning_effort: str | None = None,
+    extra_suffix: str = "",
+    timeout_sec: float | None = None,
+    abort_event: asyncio.Event | None = None,
+    allow_mock_fallback: bool = False,
+) -> tuple[int, bool]
 ```
 
 | Name | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `messages` | `list[dict[str, Any]]` | Yes | — | OpenAI-compatible `[{"role": ..., "content": ...}]` message array. |
-| `thinking_cap_tokens` | `int` | Yes *(2-pass)* | — | Maximum Pass 1 `<think>` tokens (`<= 0` runs a single non-thinking pass; `> 0` runs Pass 1 reasoning + Pass 2 `/apply-template` assistant `<think>` prefill + `/completion`). |
+| `thinking_cap_tokens` | `int` | Yes *(2-pass)* | — | Maximum Pass 1 reasoning tokens (`<= 0` runs a single non-thinking pass; `> 0` runs Pass 1 reasoning + Pass 2 `/apply-template` + `/completion` using native `<think>...</think>\n\n` on Qwen3 or sanitized `to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>` on Muse Spark Open). |
 | `model` | `str` | No | `"qwen3-30b-a3b"` | Model alias configured on `llama-server`. |
-| `id_slot` | `int \| None` | No | `None` | Pinned `llama-server` KV slot (`0`, `1`, or `2`). |
+| `id_slot` | `int \| None` | No | `None` | Assigned `llama-server` KV slot (`slot_res.id_slot` from `InferenceQueue.slot_session`). |
 | `max_tokens` | `int` | No | `256` / `1024` | Answer generation token cap. |
 | `temperature` | `float` | No | `0.2` / `0.3` | Sampling temperature (`1.0` for Stage 1 calibrated pre-sampling logprobs). |
-| `logprobs` / `top_logprobs` | `bool` / `int \| None` | No | `False` / `None` | (`chat_complete` only) Request first-token pre-sampling top logprobs. |
-| `response_format` / `grammar` | `dict[str, Any] \| None` / `str \| None` | No | `None` | JSON Schema (`{"type": "json_object", "schema": ...}`) or raw GBNF grammar enforced during answer generation. |
+| `logprobs` / `top_logprobs` | `bool` / `int \| None` | No | `False` / `None` | (`chat_complete` only) Request first-token pre-sampling top logprobs. On Muse Spark Open (`template_family="auto"` auto-detected once per live client or `"muse_spark"`), `enable_thinking=False` uses `/v1/chat/completions` with `continue_final_message="content"` + `add_generation_prompt=False` so token 1 lands directly on `S`/`N`/`E` or JSON schema while preserving `message_spans` SWA checkpointing. |
+| `response_format` / `grammar` | `dict[str, Any] \| None` / `str \| None` | No | `None` | JSON Schema (`{"type": "json_schema", ...}`) or raw GBNF grammar enforced during answer generation. |
+| `reasoning_effort` | `str \| None` | No | `None` | Optional template reasoning-effort kwarg (e.g., `"low"`, `"medium"`, `"high"` for Muse-Glimmer). |
+| `extra_params` | `dict[str, Any] \| None` | No | `None` | Optional role-level sampling overrides (e.g., `top_k`, `top_p`, `presence_penalty` from `RoleModelConfig.sampling_extra_params()`). |
 | `abort_event` | `asyncio.Event \| None` | No | `None` | Setting this aborts in-flight HTTP / SSE requests immediately (`CompletionResult.aborted == True`). |
 | `timeout_sec` | `float \| None` | No | `None` | Per-call timeout overriding `default_timeout` (`60.0s`). |
 | `on_content_delta` | `Callable[[str], Awaitable[None]] \| None` | No | `None` | (`chat_complete_with_thinking_cap` only) Callback receiving raw Pass 2 JSON chunks for `SafeReplyStreamer`. |
+| `on_before_pass2` | `Callable[[], None] \| None` | No | `None` | (`chat_complete_with_thinking_cap` only) Inter-pass Checkpoint 4 synchronous validation hook before `/apply-template` / `/completion`. |
 
-- **Returns:** `CompletionResult` (`content: str`, `reasoning_content: str | None`, `finish_reason: str | None`, `id_slot: int | None`, `timings: LlamaTimings`, `first_token_top_logprobs: tuple[TokenLogprob, ...]`, `raw_usage: dict[str, Any]`, `aborted: bool`).
-- **Exceptions:** `httpx.HTTPStatusError` (non-2xx `llama-server` response), `httpx.RequestError` / `httpx.TimeoutException`.
+- **Returns:**
+  - `chat_complete` / `chat_complete_with_thinking_cap`: `CompletionResult` (`content`, `reasoning_content`, `finish_reason`, `id_slot`, `timings`, `first_token_top_logprobs`, `raw_usage`, `aborted`).
+  - `erase_slot`: Returns `(confirmed: bool, n_erased: int, elapsed_ms: float)`. Issues `POST /slots/{id_slot}?action=erase`; when `llama-server` explicitly returns HTTP `501` because `--slot-save-path` is intentionally disabled (RAM-only KV invariant), falls back to a serialized RAM-only wipe (`POST /completion` with `prompt="."`, `n_predict=0`, `id_slot=id_slot`, `cache_prompt=False`). Any non-`501` error, wipe failure, timeout, or transport failure fails closed returning `(False, 0, elapsed_ms)` (causing the allocator to quarantine the slot conservatively).
+  - `count_rendered_tokens_strict`: Exact rendered token count via `/apply-template` + `/tokenize` (`add_special=True, parse_special=True`); under offline `httpx.MockTransport` without `/apply-template` or `/tokenize`, uses deterministic `SyntheticMockTokenizer`, whereas live servers **fail closed** by raising `TokenizationUnavailableError`.
+- **Exceptions:** `TokenizationUnavailableError` (live `/apply-template` or `/tokenize` failure), `httpx.HTTPStatusError` (non-2xx `llama-server` response), `httpx.RequestError` / `httpx.TimeoutException`.
 
 ```python
 from cat_ai.runtime.llama_client import LlamaServerClient
@@ -895,14 +1013,15 @@ hits = await dev.invoke(
 #### `python -m cat_ai.main` & `cat-ai-sim`
 
 ```bash
-.venv/bin/python -m cat_ai.main [--db PATH] [--config-dir DIR] [--no-consolidation] [--sim] [--log-level {DEBUG,INFO,WARNING,ERROR}]
-.venv/bin/cat-ai-sim [--db PATH] [--config-dir DIR]
+.venv/bin/python -m cat_ai.main [--db PATH] [--config-dir DIR] [--profile NAME] [--no-consolidation] [--sim] [--log-level {DEBUG,INFO,WARNING,ERROR}]
+.venv/bin/cat-ai-sim [--db PATH] [--config-dir DIR] [--profile NAME]
 ```
 
 | Flag | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `--db` | `Path` | No | `data/cat_ai.db` (`data/cat_ai_sim.db` in `cat-ai-sim`) | SQLite database path. |
 | `--config-dir` | `Path` | No | `config` | YAML configuration directory. |
+| `--profile` | `str \| None` | No | `None` (`CAT_AI_PROFILE` / `active_profile`) | Model profile override from `config/models.yaml` (e.g., `profile_a_4090_glimmer`). |
 | `--no-consolidation` | `flag` | No | `False` | (`cat_ai.main` only) Disable background idle Slot 2 consolidation loop. |
 | `--sim` | `flag` | No | `False` | (`cat_ai.main` only) Launch interactive multi-speaker simulator (`/dm`, `/room`, `/capture`, `/watch`, `/sleep`, `/forget`, `/resume`, `/state`, `/goals`, `/quit`). |
 | `--log-level` | `str` | No | `INFO` | (`cat_ai.main` only) `DEBUG`, `INFO`, `WARNING`, or `ERROR`. |
@@ -910,7 +1029,7 @@ hits = await dev.invoke(
 - **Output / Exit Codes:** Runs until `SIGINT`/`SIGTERM` (or `/quit` / EOF in simulator), closes SQLite and worker tasks cleanly, and exits `0` (`2` on invalid CLI flags).
 
 ```bash
-.venv/bin/python -m cat_ai.main --sim --db data/review_sim.db --config-dir config
+.venv/bin/python -m cat_ai.main --sim --profile profile_a_4090_glimmer --db data/review_sim.db --config-dir config
 ```
 
 ---
@@ -918,7 +1037,7 @@ hits = await dev.invoke(
 #### `cat-ai-eval`
 
 ```bash
-.venv/bin/cat-ai-eval [--runner {mock,micro_gate,baseline,both}] [--split {calibration,test}] [--mode {closed_loop,teacher_forced}] [--dataset-dir DIR] [--config-dir DIR] [--base-url URL] [--model NAME] [--show-errors] [--allow-test-error-inspection] [--json-out PATH]
+.venv/bin/cat-ai-eval [--runner {mock,micro_gate,baseline,both}] [--split {calibration,test}] [--mode {closed_loop,teacher_forced}] [--dataset-dir DIR] [--config-dir DIR] [--profile NAME] [--base-url URL] [--model NAME] [--show-errors] [--allow-test-error-inspection] [--json-out PATH]
 ```
 
 | Flag | Type | Required | Default | Description |
@@ -927,7 +1046,8 @@ hits = await dev.invoke(
 | `--split` | `str` | No | `test` | Dataset split under `--dataset-dir` (`calibration` or `test`). |
 | `--mode` | `str` | No | `closed_loop` | `closed_loop` (predicted `E` mutates latch/history) or `teacher_forced`. |
 | `--dataset-dir` / `--config-dir` | `Path` | No | `tests/eval_conversations` / `config` | Evaluation JSONL root and config directory. |
-| `--base-url` / `--model` | `str` | No | `http://127.0.0.1:8080` / `qwen3-30b-a3b` | Live `llama-server` URL and model alias (used when `--runner != mock`). |
+| `--profile` | `str \| None` | No | `None` | Model profile override (resolves default `--base-url`, `--model`, and `salience.yaml` `profile_thresholds`). |
+| `--base-url` / `--model` | `str \| None` | No | From active profile | Live `llama-server` URL and model alias (used when `--runner != mock`). |
 | `--show-errors` | `flag` | No | `False` | Print per-turn false-interrupt / missed-engage table. |
 | `--allow-test-error-inspection` | `flag` | No | `False` | Required guard to allow `--show-errors` or JSON `error_records` export on `--split test`. |
 | `--json-out` | `Path \| None` | No | `None` | Optional path to write serialized `list[EvalReport]` JSON. |
@@ -943,19 +1063,20 @@ hits = await dev.invoke(
 #### `cat-ai-probes`
 
 ```bash
-.venv/bin/cat-ai-probes [--config-dir DIR] [--base-url URL] [--model NAME] [--probe {all,vram,logprobs,prefix,thinking,contention,kv_pool,slot2_contention} ...] [--contention-samples INT] [--json-out PATH]
+.venv/bin/cat-ai-probes [--config-dir DIR] [--profile NAME] [--base-url URL] [--model NAME] [--probe {all,vram,logprobs,prefix,thinking,contention,kv_pool,slot2_contention,dynamic_context} ...] [--contention-samples INT] [--json-out PATH]
 ```
 
 | Flag | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `--config-dir` | `Path` | No | `config` | YAML config directory (resolves default `--base-url` and `--model`). |
-| `--base-url` / `--model` | `str \| None` | No | From `config/models.yaml` | Override `llama-server` endpoint URL or model alias. |
-| `--probe` | `list[str]` | No | `["all"]` | One or more probes: `all`, `vram`, `logprobs`, `prefix`, `thinking`, `contention`, `kv_pool`, `slot2_contention`. |
-| `--contention-samples` | `int` | No | `50` | Sample count for `contention` and `slot2_contention` latency distributions. |
+| `--profile` | `str \| None` | No | `None` | Model profile override from `config/models.yaml` (e.g., `profile_a_4090_glimmer`). |
+| `--base-url` / `--model` | `str \| None` | No | From active profile | Override `llama-server` endpoint URL or model alias. |
+| `--probe` | `list[str]` | No | `["all"]` | One or more probes: `all`, `vram`, `logprobs`, `prefix`, `thinking`, `contention`, `kv_pool`, `slot2_contention`, `dynamic_context`. |
+| `--contention-samples` | `int` | No | `50` | Sample count for `contention`, `slot2_contention`, and `dynamic_context` latency distributions. |
 | `--json-out` | `Path \| None` | No | `None` | Write full JSON probe telemetry report to disk. |
 
-- **Output / Errors:** Prints Rich probe summary table and optional JSON report. Exits `1` (`SystemExit(1)`) if `llama-server` is unreachable or probe assertions fail, printing the exact `llama-server` launch command from `ServerLaunchConfig.build_command(...)`.
+- **Output / Errors:** Prints Rich probe summary table and optional JSON report. Exits `1` (`SystemExit(1)`) if `llama-server` is unreachable or probe assertions fail, printing the exact `llama-server` launch command from `ServerLaunchConfig.build_command(...)`. Use `tools/live_gate.sh [OUT_DIR] [PROFILE]` (with optional `PROBES=...` and `RUN_CALIBRATION_EVAL=1`) for trap-guarded live GPU verification (requires zero running `llama-server` processes and `< 3,000 MiB` baseline desktop VRAM).
 
 ```bash
-.venv/bin/cat-ai-probes --probe vram logprobs slot2_contention --json-out data/probes.json
+.venv/bin/cat-ai-probes --probe vram logprobs slot2_contention dynamic_context --json-out data/probes.json
 ```

@@ -1703,8 +1703,8 @@ async def test_m8_budgeted_prompt_preserves_receipts_and_current_input_under_ove
     tmp_path: Path,
 ) -> None:
     now = utc_now()
-    huge_snapshot = "ENTITY_STATE " * 3000
-    huge_goals = "G1: " + ("long active goal summary " * 800)
+    huge_snapshot = "ENTITY_STATE " * 14000
+    huge_goals = "G1: " + ("long active goal summary " * 2500)
     receipt = ToolExecutionOutcome(
         action=ActionRecord(
             goal_id=uuid4(),

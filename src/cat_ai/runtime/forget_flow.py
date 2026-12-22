@@ -277,7 +277,15 @@ class ForgetFlow:
 
             # Invalidate active streams and clear resident KV cache slots after purge!
             await self.output.invalidate_stream(percept.stream_id, reason="privacy_purge")
-            self.inference_queue.evict_resident_cache()
+            self.inference_queue.invalidate_scopes(
+                scope_tags={
+                    f"stream:{percept.stream_id}",
+                    *(f"src:{sid}" for sid in (*authorized_roots, *ram_evict_ids)),
+                },
+                signal_active=True,
+                cancel_queued=True,
+            )
+            await self.inference_queue.evict_resident_cache_async()
 
             ephemeral_only_count = len(ram_evict_ids - {forget_event_id} - set(authorized_roots))
             total_msgs = len(authorized_roots) + ephemeral_only_count
@@ -337,5 +345,10 @@ class ForgetFlow:
         if ram_ids:
             self._evict_ram_ids(ram_ids)
         await self.output.invalidate_stream(stream_id, reason="privacy_purge")
-        self.inference_queue.evict_resident_cache()
+        self.inference_queue.invalidate_scopes(
+            scope_tags={f"stream:{stream_id}", *(f"src:{sid}" for sid in (*targets, *ram_ids))},
+            signal_active=True,
+            cancel_queued=True,
+        )
+        await self.inference_queue.evict_resident_cache_async()
         return report

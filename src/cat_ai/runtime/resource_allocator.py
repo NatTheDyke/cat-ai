@@ -1,0 +1,3020 @@
+"""
+Generic, domain-agnostic, in-process multi-resource allocator (`cat-ai` Step 1).
+
+Implements atomic vector admission over `UnitPoolSpec` and `ScalarPoolSpec` pools with:
+- Explicit backend-confirmed asynchronous unit lifecycle (`Available`, `Reserved`, `Active`,
+  `Releasing`, `Cached`, `Evicting`, `Quarantined`) and remote-operation fencing (`C1`, `P2-C1`).
+- Conservative transition-peak cache replacement accounting and fail-closed over-grant halt (`P2-C2`).
+- Disjoint consumption-aware `SchedulingClass` reserves without double-withholding (`C2`, `P2-C3`).
+- Opaque authorization/invalidation-epoch cache eligibility and multi-state invalidation (`C3`, `P2-C4`).
+- Separated immutable `base_priority` vs. aged `effective_queue_priority` (`H2`), explicit
+  `prefer_elastic` vs. `prefer_full` preemption policies (`H3`), typed `InterruptionCause`
+  precedence (`H4`), and upfront feasibility + task/lease anti-nesting guards (`H5`).
+
+Pure runtime mechanism: zero imports of `LlamaServerClient`, `RoleModelConfig`,
+`InformationLabel`, `SqliteCognitiveStore`, `MCPRegistry`, or `security/*`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections import deque
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from enum import IntEnum
+from typing import Any, Literal, Protocol, runtime_checkable
+from uuid import uuid4
+
+ResourceId = str
+UnitId = int | str
+PreemptPolicy = Literal["non_preemptible", "graceful_yield", "hard_abort"]
+AllocationPreference = Literal["prefer_elastic", "prefer_full"]
+UnitState = Literal[
+    "available",
+    "reserved",
+    "active",
+    "releasing",
+    "cached",
+    "evicting",
+    "quarantined",
+]
+
+
+class SchedulingClass(IntEnum):
+    """Disjoint protected reserve classes (lower integer = higher protection)."""
+
+    PERCEPTION = 1
+    EXECUTIVE = 2
+    WORKER = 3
+    CONSOLIDATION = 4
+
+
+class InterruptionCause(IntEnum):
+    """Typed interruption causes ordered by deterministic precedence (lowest wins)."""
+
+    PRIVACY_INVALIDATION = 10
+    AUTH_REVOCATION = 20
+    USER_CANCEL = 30
+    DEADLINE_EXCEEDED = 40
+    BACKEND_FAILURE = 50
+    SCHEDULER_PREEMPT = 60
+
+
+class ResourceAllocatorError(RuntimeError):
+    """Base exception for generic resource allocator failures."""
+
+
+class InfeasibleResourceDemandError(ResourceAllocatorError):
+    """Raised when a request's minimum demand is invalid or can never fit pool constraints."""
+
+
+class AllocatorQueueFullError(ResourceAllocatorError):
+    """Raised when the waiter queue has reached `max_queue_depth`."""
+
+
+class UnitQuarantinedError(ResourceAllocatorError):
+    """Raised when attempting to pin a unit currently quarantined."""
+
+
+class LeaseAbortedError(ResourceAllocatorError):
+    """Raised when an acquisition is cancelled, invalidated, or aborted prior to grant."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause: InterruptionCause = InterruptionCause.USER_CANCEL,
+    ) -> None:
+        super().__init__(message)
+        self.cause = cause
+
+
+class NestedLeaseAcquisitionError(ResourceAllocatorError):
+    """Raised when a task holding an active lease attempts another blocking acquire."""
+
+
+class PoolReconciliationHaltedError(ResourceAllocatorError):
+    """Raised when an accounting/over-grant violation has halted admissions pending reconciliation."""
+
+
+@dataclass(frozen=True)
+class ClassReserve:
+    """Disjoint capacity reserve protecting `scheduling_class` from strictly lower classes."""
+
+    scheduling_class: SchedulingClass
+    reserved_units: int
+
+    def __post_init__(self) -> None:
+        if self.reserved_units < 0:
+            raise ValueError("reserved_units must be >= 0")
+
+
+@dataclass(frozen=True)
+class ScalarPoolSpec:
+    """Fungible/elastic scalar resource pool (e.g., KV tokens, future VRAM/RAM/CPU threads)."""
+
+    resource_id: ResourceId
+    capacity: int
+    unit_name: str = "units"
+    reserves: tuple[ClassReserve, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.resource_id:
+            raise ValueError("resource_id must be non-empty")
+        if self.capacity <= 0:
+            raise ValueError("capacity must be > 0")
+
+
+@runtime_checkable
+class ResourceLifecycleHooks(Protocol):
+    """Backend lifecycle confirmation and logical cache invalidation hooks for a unit pool."""
+
+    async def confirm_unit_released(
+        self,
+        unit_id: UnitId,
+        *,
+        timeout_sec: float,
+        backend_epoch: int,
+    ) -> tuple[bool, float]:
+        """Confirm backend idle state for `unit_id`; return `(confirmed, elapsed_ms)`."""
+        ...
+
+    async def evict_cached_unit(
+        self,
+        unit_id: UnitId,
+        *,
+        timeout_sec: float,
+        backend_epoch: int,
+    ) -> tuple[bool, float]:
+        """Confirm backend logical cache erasure for `unit_id`; return `(confirmed, elapsed_ms)`."""
+        ...
+
+    async def probe_quarantined_unit(
+        self,
+        unit_id: UnitId,
+        *,
+        timeout_sec: float,
+        backend_epoch: int,
+        ambiguous_remote_op: bool,
+    ) -> tuple[bool, bool]:
+        """
+        Reconcile a quarantined unit with the backend.
+        Returns `(is_idle_and_fenced, cache_cleared)`. Both must be True to return to `available`.
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class UnitPoolSpec:
+    """Discrete exclusive unit pool (e.g., execution slots) with affinity and lifecycle hooks."""
+
+    resource_id: ResourceId
+    unit_ids: tuple[UnitId, ...]
+    reserves: tuple[ClassReserve, ...] = ()
+    coupled_scalar_pool: ResourceId | None = None
+    release_timeout_sec: float = 5.0
+    hooks: ResourceLifecycleHooks | None = None
+    backend_id: str = "default"
+    proven_inplace_peak_bound: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.resource_id:
+            raise ValueError("resource_id must be non-empty")
+        if not self.unit_ids:
+            raise ValueError("unit_ids must be non-empty")
+        if len(set(self.unit_ids)) != len(self.unit_ids):
+            raise ValueError("unit_ids must be unique")
+        if self.release_timeout_sec < 0.0:
+            raise ValueError("release_timeout_sec must be >= 0")
+
+
+@dataclass(frozen=True)
+class ScalarDemand:
+    """Elastic scalar demand `[min_units, desired_units]` on a registered `ScalarPoolSpec`."""
+
+    resource_id: ResourceId
+    min_units: int
+    desired_units: int
+
+    def __post_init__(self) -> None:
+        if self.min_units <= 0:
+            raise ValueError("min_units must be > 0")
+        if self.desired_units < self.min_units:
+            raise ValueError("desired_units must be >= min_units")
+
+
+@dataclass(frozen=True)
+class UnitDemand:
+    """Exclusive discrete unit demand on a registered `UnitPoolSpec` (v1: `count == 1`)."""
+
+    resource_id: ResourceId
+    count: int = 1
+    pinned_unit: UnitId | None = None
+    preferred_unit: UnitId | None = None
+    affinity_key: str | None = None
+    reuse_eligible: Callable[[Any], bool] | None = None
+
+    def __post_init__(self) -> None:
+        if self.count != 1:
+            raise ValueError("UnitDemand.count must be 1 in v1")
+
+
+@dataclass(frozen=True)
+class AllocationRequest:
+    """Atomic multi-resource allocation request evaluated all-or-nothing."""
+
+    requester: str
+    scheduling_class: SchedulingClass
+    base_priority: int
+    scalar_demands: tuple[ScalarDemand, ...] = ()
+    unit_demands: tuple[UnitDemand, ...] = ()
+    preempt_policy: PreemptPolicy = "non_preemptible"
+    allocation_preference: AllocationPreference = "prefer_elastic"
+    preempt_lower_priority: bool = True
+    drain_grace_ms: float = 0.0
+    abort_event: asyncio.Event | None = None
+    timeout_sec: float | None = None
+    wipe_on_release: bool = False
+    birth_invalidation_epoch: int = 0
+    scope_tags: frozenset[str] = frozenset()
+    validate_context: Callable[[], InterruptionCause | None] | None = None
+    telemetry_persistable: bool = True
+    parent_lease_id: str | None = None
+    track_task_ownership: bool = True
+
+
+@dataclass(frozen=True)
+class BudgetHint:
+    """Non-authoritative point-in-time capacity snapshot for upstream prompt/batch sizing."""
+
+    resource_id: ResourceId
+    snapshot_seq: int
+    backend_epoch: int
+    pool_capacity: int
+    effective_ceiling: int
+    immediately_available: int
+    available_after_idle_eviction: int
+    available_with_hard_preempt: int
+    recommended_units: int
+    degraded: bool = False
+
+
+@dataclass(frozen=True)
+class LeaseReleaseMetrics:
+    """Backend release and invalidation telemetry separating client close vs. backend confirm."""
+
+    client_close_ms: float
+    backend_confirm_ms: float
+    backend_confirmed: bool
+    quarantined: bool
+    evicted_units: int = 0
+
+
+@dataclass(frozen=True)
+class AllocationTelemetryEvent:
+    """Privacy-safe, content-free structured resource metric (recorded only if persistable)."""
+
+    timestamp_mono: float
+    requester: str
+    scheduling_class: int
+    base_priority: int
+    preference: AllocationPreference
+    backend_epoch: int
+    requested_min: dict[ResourceId, int]
+    requested_desired: dict[ResourceId, int]
+    granted_scalars: dict[ResourceId, int]
+    assigned_units: dict[ResourceId, UnitId]
+    admission_wait_ms: float
+    outcome: Literal["granted", "released", "aborted", "preempted", "quarantined", "unknown"]
+    interruption_cause: str | None = None
+
+
+@dataclass
+class _ReleaseDisposition:
+    aborted: bool | None = None
+    cached_scalars: dict[ResourceId, int] = field(default_factory=dict)
+    affinity_key: str | None = None
+    cache_identity: Any = None
+    wipe_units: bool = False
+    client_close_ms: float = 0.0
+    reported_occupancy: dict[ResourceId, int] = field(default_factory=dict)
+    ambiguous_remote_op: bool = False
+    remote_op_id: str | None = None
+
+
+class ResourceLease:
+    """Active multi-resource entitlement with separated cancel vs. preemption signals."""
+
+    def __init__(
+        self,
+        *,
+        allocator: PriorityResourceAllocator,
+        lease_id: str,
+        requester: str,
+        scheduling_class: SchedulingClass,
+        base_priority: int,
+        preempt_policy: PreemptPolicy,
+        backend_epoch: int,
+        birth_invalidation_epoch: int,
+        scope_tags: frozenset[str],
+        granted_scalars: dict[ResourceId, int],
+        charged_scalars: dict[ResourceId, int],
+        assigned_units: dict[ResourceId, UnitId],
+        abort_event: asyncio.Event | None,
+        wipe_on_release: bool,
+        validate_context: Callable[[], InterruptionCause | None] | None,
+        telemetry_persistable: bool,
+        owner_task_id: int | None,
+        acquired_at_mono: float,
+    ) -> None:
+        self._allocator = allocator
+        self.lease_id = lease_id
+        self.requester = requester
+        self.scheduling_class = scheduling_class
+        self.base_priority = base_priority
+        self.preempt_policy = preempt_policy
+        self.backend_epoch = backend_epoch
+        self.birth_invalidation_epoch = birth_invalidation_epoch
+        self.scope_tags = scope_tags
+        self._granted_scalars = dict(granted_scalars)
+        self._charged_scalars = dict(charged_scalars)
+        self._assigned_units = dict(assigned_units)
+        self.abort_event = abort_event if abort_event is not None else asyncio.Event()
+        self.preempt_event = asyncio.Event()
+        self.interrupt_event = asyncio.Event()
+        self.wipe_on_release = wipe_on_release
+        self._validate_context = validate_context
+        self.telemetry_persistable = telemetry_persistable
+        self._owner_task_id = owner_task_id
+        self.acquired_at_mono = acquired_at_mono
+
+        self._causes: list[InterruptionCause] = []
+        self._cache_invalidated: bool = False
+        self._active: bool = False
+        self._released: bool = False
+        self._releasing: bool = False
+        self._disposition = _ReleaseDisposition(wipe_units=wipe_on_release)
+        self._bridge_task: asyncio.Task[None] | None = None
+
+        if self.abort_event.is_set():
+            self.record_interruption(InterruptionCause.USER_CANCEL)
+        else:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._bridge_task = loop.create_task(self._watch_external_abort())
+
+    async def _watch_external_abort(self) -> None:
+        try:
+            await self.abort_event.wait()
+            self.record_interruption(InterruptionCause.USER_CANCEL)
+        except asyncio.CancelledError:
+            return
+
+    async def cleanup_bridges(self) -> None:
+        """Cancel and await derived abort-bridge task so zero tasks or listeners leak."""
+        task = self._bridge_task
+        self._bridge_task = None
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    @property
+    def is_released(self) -> bool:
+        return self._released
+
+    @property
+    def cache_invalidated(self) -> bool:
+        return self._cache_invalidated
+
+    @property
+    def granted_scalars(self) -> dict[ResourceId, int]:
+        return dict(self._granted_scalars)
+
+    @property
+    def charged_scalars(self) -> dict[ResourceId, int]:
+        return dict(self._charged_scalars)
+
+    @property
+    def assigned_units(self) -> dict[ResourceId, UnitId]:
+        return dict(self._assigned_units)
+
+    def granted_scalar(self, resource_id: ResourceId) -> int:
+        return self._granted_scalars[resource_id]
+
+    def charged_scalar(self, resource_id: ResourceId) -> int:
+        return self._charged_scalars[resource_id]
+
+    def assigned_unit(self, resource_id: ResourceId) -> UnitId:
+        return self._assigned_units[resource_id]
+
+    def record_interruption(self, cause: InterruptionCause) -> None:
+        """Record a typed interruption cause and fire the appropriate event(s)."""
+        if cause not in self._causes:
+            self._causes.append(cause)
+        if cause == InterruptionCause.SCHEDULER_PREEMPT:
+            self.preempt_event.set()
+        else:
+            self.abort_event.set()
+        if cause in (
+            InterruptionCause.PRIVACY_INVALIDATION,
+            InterruptionCause.AUTH_REVOCATION,
+            InterruptionCause.BACKEND_FAILURE,
+        ):
+            self._cache_invalidated = True
+        self.interrupt_event.set()
+
+    def interruption_cause(self) -> InterruptionCause | None:
+        """Return the highest-precedence interruption cause (lowest enum value), or None."""
+        causes = list(self._causes)
+        if self.abort_event.is_set() and not any(
+            c != InterruptionCause.SCHEDULER_PREEMPT for c in causes
+        ):
+            causes.append(InterruptionCause.USER_CANCEL)
+        if self.preempt_event.is_set() and InterruptionCause.SCHEDULER_PREEMPT not in causes:
+            causes.append(InterruptionCause.SCHEDULER_PREEMPT)
+        if not causes:
+            return None
+        return min(causes)
+
+    def mark_active(self) -> None:
+        """Transition assigned units from `reserved` to `active` after pre-dispatch validation."""
+        self._allocator._mark_lease_active(self)
+
+    def shrink_scalar(
+        self,
+        resource_id: ResourceId,
+        new_units: int,
+        *,
+        min_occupied_floor: int = 1,
+    ) -> None:
+        """Monotonically release genuinely unused reserved headroom above `min_occupied_floor`."""
+        self._allocator.shrink_lease_scalar(
+            self, resource_id, new_units, min_occupied_floor=min_occupied_floor
+        )
+
+    def set_release_disposition(
+        self,
+        *,
+        aborted: bool | None = None,
+        cached_scalars: dict[ResourceId, int] | None = None,
+        affinity_key: str | None = None,
+        cache_identity: Any = None,
+        wipe_units: bool | None = None,
+        client_close_ms: float = 0.0,
+        reported_occupancy: dict[ResourceId, int] | None = None,
+        ambiguous_remote_op: bool = False,
+        remote_op_id: str | None = None,
+    ) -> None:
+        """Record release disposition consumed when `release()` / `lease()` exits."""
+        self._disposition = _ReleaseDisposition(
+            aborted=aborted,
+            cached_scalars=dict(cached_scalars) if cached_scalars is not None else {},
+            affinity_key=affinity_key,
+            cache_identity=cache_identity,
+            wipe_units=self.wipe_on_release if wipe_units is None else wipe_units,
+            client_close_ms=max(float(client_close_ms), 0.0),
+            reported_occupancy=dict(reported_occupancy) if reported_occupancy is not None else {},
+            ambiguous_remote_op=ambiguous_remote_op,
+            remote_op_id=remote_op_id,
+        )
+
+
+@dataclass
+class _UnitSlot:
+    unit_id: UnitId
+    state: UnitState = "available"
+    lease_id: str | None = None
+    reclaim_id: str | None = None
+    owner_class: SchedulingClass | None = None
+    base_priority: int | None = None
+    affinity_key: str | None = None
+    cache_identity: Any = None
+    cached_invalidation_epoch: int = 0
+    scope_tags: frozenset[str] = frozenset()
+    scalar_charge: int = 0
+    last_used_mono: float = 0.0
+    ambiguous_remote_op: bool = False
+    remote_op_id: str | None = None
+    backend_epoch: int = 1
+    previous_cached_snapshot: tuple[Any, ...] | None = None
+
+
+@dataclass
+class _ScalarPoolState:
+    spec: ScalarPoolSpec
+    reserves_by_class: dict[SchedulingClass, int]
+    # Uncoupled active scalar charges (for scalar pools not bound to a unit pool):
+    uncoupled_charges: dict[str, tuple[SchedulingClass, int]] = field(default_factory=dict)
+
+
+@dataclass
+class _UnitPoolState:
+    spec: UnitPoolSpec
+    reserves_by_class: dict[SchedulingClass, int]
+    units: dict[UnitId, _UnitSlot]
+    last_release_metrics: dict[UnitId, LeaseReleaseMetrics] = field(default_factory=dict)
+
+
+@dataclass
+class _AllocatorWaiter:
+    waiter_id: str
+    request: AllocationRequest
+    seq: int
+    enqueued_at_mono: float
+    deadline_mono: float | None
+    owner_task_id: int | None
+    ready_event: asyncio.Event
+    invalidation_event: asyncio.Event
+    lease: ResourceLease | None = None
+    error: ResourceAllocatorError | None = None
+    grace_task: asyncio.Task[None] | None = None
+    grace_armed_for_victims: frozenset[str] = frozenset()
+
+
+def _aggregate_reserves(reserves: tuple[ClassReserve, ...]) -> dict[SchedulingClass, int]:
+    out: dict[SchedulingClass, int] = {}
+    for r in reserves:
+        out[r.scheduling_class] = out.get(r.scheduling_class, 0) + r.reserved_units
+    return out
+
+
+class PriorityResourceAllocator:
+    """
+    In-process atomic multi-resource scheduler over `UnitPoolSpec` and `ScalarPoolSpec`.
+
+    Every accounting transition runs synchronously without awaiting I/O; asynchronous
+    backend confirmation and logical cache erasure run outside admission critical sections.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_queue_depth: int = 64,
+        aging_interval_sec: float = 10.0,
+        aging_step: int = 2,
+        aging_floor_by_class: dict[SchedulingClass, int] | None = None,
+        max_telemetry_events: int = 256,
+    ) -> None:
+        if max_queue_depth < 0:
+            raise ValueError("max_queue_depth must be >= 0")
+        if aging_interval_sec <= 0.0:
+            raise ValueError("aging_interval_sec must be > 0")
+        if aging_step < 0:
+            raise ValueError("aging_step must be >= 0")
+
+        self.max_queue_depth = max_queue_depth
+        self.aging_interval_sec = aging_interval_sec
+        self.aging_step = aging_step
+        self._aging_floor_by_class: dict[SchedulingClass, int] = (
+            dict(aging_floor_by_class)
+            if aging_floor_by_class is not None
+            else {
+                SchedulingClass.PERCEPTION: 10,
+                SchedulingClass.EXECUTIVE: 18,
+                SchedulingClass.WORKER: 20,
+                SchedulingClass.CONSOLIDATION: 30,
+            }
+        )
+
+        self._scalar_pools: dict[ResourceId, _ScalarPoolState] = {}
+        self._unit_pools: dict[ResourceId, _UnitPoolState] = {}
+        self._scalar_to_unit_pool: dict[ResourceId, ResourceId] = {}
+        self._active_leases: dict[str, ResourceLease] = {}
+        self._released_metrics_by_id: dict[str, LeaseReleaseMetrics] = {}
+        self._task_owned_leases: dict[int, set[str]] = {}
+        self._waiters: list[_AllocatorWaiter] = []
+        self._waiter_seq: int = 0
+        self._snapshot_seq: int = 0
+
+        self._global_invalidation_epoch: int = 0
+        self._scope_invalidation_epochs: dict[str, int] = {}
+        self._backend_epochs: dict[str, int] = {"default": 1}
+        self._backend_identities: dict[str, str] = {"default": "initial"}
+        self._halted_pools: dict[ResourceId, str] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._telemetry: deque[AllocationTelemetryEvent] = deque(maxlen=max_telemetry_events)
+        self._closed: bool = False
+
+    # ------------------------------------------------------------------
+    # Pool registration & epochs
+    # ------------------------------------------------------------------
+
+    @property
+    def global_invalidation_epoch(self) -> int:
+        return self._global_invalidation_epoch
+
+    @property
+    def queue_depth(self) -> int:
+        return len(self._waiters)
+
+    @property
+    def active_leases(self) -> dict[str, ResourceLease]:
+        return dict(self._active_leases)
+
+    @property
+    def telemetry_events(self) -> tuple[AllocationTelemetryEvent, ...]:
+        return tuple(self._telemetry)
+
+    def backend_epoch(self, backend_id: str = "default") -> int:
+        return self._backend_epochs.get(backend_id, 1)
+
+    def backend_identity(self, backend_id: str = "default") -> str:
+        return self._backend_identities.get(backend_id, "initial")
+
+    def scope_invalidation_epoch(self, scope_tags: frozenset[str] = frozenset()) -> int:
+        """Return max(global epoch, all matching scope tag epochs)."""
+        ep = self._global_invalidation_epoch
+        for tag in scope_tags:
+            tag_ep = self._scope_invalidation_epochs.get(tag, 0)
+            ep = max(ep, tag_ep)
+        return ep
+
+    def register_scalar_pool(self, spec: ScalarPoolSpec) -> None:
+        if spec.resource_id in self._scalar_pools or spec.resource_id in self._unit_pools:
+            raise ValueError(f"Resource pool {spec.resource_id!r} already registered")
+        reserves = _aggregate_reserves(spec.reserves)
+        if sum(reserves.values()) > spec.capacity:
+            raise ValueError(
+                f"Sum of class reserves ({sum(reserves.values())}) exceeds capacity ({spec.capacity})"
+            )
+        self._scalar_pools[spec.resource_id] = _ScalarPoolState(
+            spec=spec, reserves_by_class=reserves
+        )
+        self._snapshot_seq += 1
+
+    def register_unit_pool(self, spec: UnitPoolSpec) -> None:
+        if spec.resource_id in self._unit_pools or spec.resource_id in self._scalar_pools:
+            raise ValueError(f"Resource pool {spec.resource_id!r} already registered")
+        reserves = _aggregate_reserves(spec.reserves)
+        if sum(reserves.values()) > len(spec.unit_ids):
+            raise ValueError(
+                f"Sum of unit reserves ({sum(reserves.values())}) exceeds units ({len(spec.unit_ids)})"
+            )
+        if spec.coupled_scalar_pool is not None:
+            if spec.coupled_scalar_pool not in self._scalar_pools:
+                raise ValueError(
+                    f"Coupled scalar pool {spec.coupled_scalar_pool!r} must be registered first"
+                )
+            if spec.coupled_scalar_pool in self._scalar_to_unit_pool:
+                raise ValueError(
+                    f"Scalar pool {spec.coupled_scalar_pool!r} is already coupled to another unit pool"
+                )
+            self._scalar_to_unit_pool[spec.coupled_scalar_pool] = spec.resource_id
+
+        self._backend_epochs.setdefault(spec.backend_id, 1)
+        self._backend_identities.setdefault(spec.backend_id, "initial")
+        b_epoch = self._backend_epochs[spec.backend_id]
+        units = {uid: _UnitSlot(unit_id=uid, backend_epoch=b_epoch) for uid in spec.unit_ids}
+        self._unit_pools[spec.resource_id] = _UnitPoolState(
+            spec=spec, reserves_by_class=reserves, units=units
+        )
+        self._snapshot_seq += 1
+
+    def has_pool(self, resource_id: ResourceId) -> bool:
+        return resource_id in self._scalar_pools or resource_id in self._unit_pools
+
+    def halt_pool(self, resource_id: ResourceId, reason: str) -> None:
+        """Fail-closed halt of new admissions on `resource_id` after an accounting violation."""
+        self._halted_pools[resource_id] = reason
+        self._snapshot_seq += 1
+
+    def clear_pool_halt(self, resource_id: ResourceId) -> bool:
+        removed = self._halted_pools.pop(resource_id, None) is not None
+        if removed:
+            self._snapshot_seq += 1
+            self._dispatch_waiters()
+        return removed
+
+    def is_pool_halted(self, resource_id: ResourceId) -> bool:
+        return resource_id in self._halted_pools
+
+    # ------------------------------------------------------------------
+    # Accounting helpers (P2-C2, P2-C3)
+    # ------------------------------------------------------------------
+
+    def _current_task_id(self) -> int | None:
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            return None
+        return id(task) if task is not None else None
+
+    def _effective_queue_priority(self, waiter: _AllocatorWaiter, now_mono: float) -> int:
+        if self.aging_step <= 0:
+            return waiter.request.base_priority
+        elapsed = max(0.0, now_mono - waiter.enqueued_at_mono)
+        steps = int(elapsed // self.aging_interval_sec)
+        floor = self._aging_floor_by_class.get(
+            waiter.request.scheduling_class, waiter.request.base_priority
+        )
+        return max(floor, waiter.request.base_priority - steps * self.aging_step)
+
+    def _scalar_charges(self, pool_id: ResourceId) -> tuple[int, dict[SchedulingClass, int]]:
+        """
+        Return `(total_charged, protected_class_charges)` for scalar pool `pool_id`.
+
+        Single-charge conservation (`C1`, `P2-C2`): every active/reserved/cached/releasing/
+        evicting/quarantined obligation is counted once in `total_charged`.
+        `protected_class_charges[c]` credits only healthy `reserved`, `active`, or reusable
+        `cached` obligations owned by class `c` — never `quarantined`, `releasing`, or
+        `evicting` obligations (`P2-C3`).
+        """
+        sp = self._scalar_pools[pool_id]
+        total = 0
+        by_class: dict[SchedulingClass, int] = {}
+
+        coupled_up_id = self._scalar_to_unit_pool.get(pool_id)
+        if coupled_up_id is not None:
+            up = self._unit_pools[coupled_up_id]
+            for slot in up.units.values():
+                if slot.state == "available" or slot.scalar_charge <= 0:
+                    continue
+                total += slot.scalar_charge
+                if slot.owner_class is not None and slot.state in ("reserved", "active", "cached"):
+                    by_class[slot.owner_class] = (
+                        by_class.get(slot.owner_class, 0) + slot.scalar_charge
+                    )
+
+        for cls, units in sp.uncoupled_charges.values():
+            total += units
+            by_class[cls] = by_class.get(cls, 0) + units
+        return total, by_class
+
+    def _unit_charges(self, pool_id: ResourceId) -> tuple[int, dict[SchedulingClass, int]]:
+        """
+        Return `(total_non_available_units, protected_class_units)` for unit pool `pool_id`.
+        `quarantined`, `releasing`, and `evicting` units count in `total` and NOT in
+        `protected_class_units` so degraded capacity reduces lower-class availability fail-closed.
+        """
+        up = self._unit_pools[pool_id]
+        total = 0
+        by_class: dict[SchedulingClass, int] = {}
+        for slot in up.units.values():
+            if slot.state == "available":
+                continue
+            total += 1
+            if slot.owner_class is not None and slot.state in ("reserved", "active", "cached"):
+                by_class[slot.owner_class] = by_class.get(slot.owner_class, 0) + 1
+        return total, by_class
+
+    def _max_feasible_for_class(
+        self,
+        capacity: int,
+        reserves: dict[SchedulingClass, int],
+        caller_class: SchedulingClass,
+    ) -> int:
+        stricter = sum(v for b, v in reserves.items() if b < caller_class)
+        return max(capacity - stricter, 0)
+
+    def _check_post_grant_reserves(
+        self,
+        *,
+        capacity: int,
+        reserves: dict[SchedulingClass, int],
+        total_post: int,
+        class_post: dict[SchedulingClass, int],
+        caller_class: SchedulingClass,
+    ) -> bool:
+        """Exact `P2-C3` post-grant reserve formula: U'_total + sum(max(0, R_b - U'_b) for b < c) <= C."""
+        withheld = sum(
+            max(0, r_b - class_post.get(b, 0)) for b, r_b in reserves.items() if b < caller_class
+        )
+        return (total_post + withheld) <= capacity
+
+    def _max_grant_scalar_post_state(
+        self,
+        *,
+        pool_id: ResourceId,
+        caller_class: SchedulingClass,
+        base_total: int,
+        base_by_class: dict[SchedulingClass, int],
+    ) -> int:
+        """
+        Compute maximum additional scalar `delta >= 0` admissible for `caller_class` given
+        post-replacement baseline `(base_total, base_by_class)` under `P2-C3` reserves.
+        """
+        sp = self._scalar_pools[pool_id]
+        withheld = sum(
+            max(0, r_b - base_by_class.get(b, 0))
+            for b, r_b in sp.reserves_by_class.items()
+            if b < caller_class
+        )
+        return max(sp.spec.capacity - withheld - base_total, 0)
+
+    def _unit_is_cache_compatible(
+        self,
+        slot: _UnitSlot,
+        demand: UnitDemand,
+        req: AllocationRequest,
+    ) -> bool:
+        if slot.state != "cached":
+            return False
+        if slot.cached_invalidation_epoch < max(
+            self.scope_invalidation_epoch(slot.scope_tags),
+            self.scope_invalidation_epoch(req.scope_tags),
+        ):
+            return False
+        if demand.reuse_eligible is not None:
+            try:
+                if not demand.reuse_eligible(slot.cache_identity):
+                    return False
+            except Exception:  # noqa: BLE001 - fail-closed reuse check on predicate error
+                return False
+        return True
+
+    def _score_immediate_unit_candidate(
+        self,
+        slot: _UnitSlot,
+        demand: UnitDemand,
+        req: AllocationRequest,
+    ) -> tuple[int, int, float, str] | None:
+        """
+        Score an immediately usable unit (`available` or compatible `cached`).
+        Lower tuple wins:
+          0: exact `affinity_key` compatible warm hit
+          1: namespace `affinity_key` compatible warm hit
+          2: `preferred_unit` when `available`
+          3: any `available` unit
+          4: compatible `cached` `preferred_unit`
+          5: other compatible `cached` unit (oldest LRU first)
+        """
+        if demand.pinned_unit is not None and slot.unit_id != demand.pinned_unit:
+            return None
+        if slot.state == "available":
+            tier = (
+                2
+                if (demand.preferred_unit is not None and slot.unit_id == demand.preferred_unit)
+                else 3
+            )
+            return (tier, 0, slot.last_used_mono, str(slot.unit_id))
+        if slot.state == "cached" and self._unit_is_cache_compatible(slot, demand, req):
+            if demand.affinity_key is not None and slot.affinity_key == demand.affinity_key:
+                return (0, 0, -slot.last_used_mono, str(slot.unit_id))
+            if (
+                demand.affinity_key is not None
+                and slot.affinity_key is not None
+                and ":" in demand.affinity_key
+                and slot.affinity_key.split(":", 1)[0] == demand.affinity_key.split(":", 1)[0]
+            ):
+                return (1, 0, -slot.last_used_mono, str(slot.unit_id))
+            tier = (
+                4
+                if (demand.preferred_unit is not None and slot.unit_id == demand.preferred_unit)
+                else 5
+            )
+            return (tier, -(slot.base_priority or 0), slot.last_used_mono, str(slot.unit_id))
+        return None
+
+    # ------------------------------------------------------------------
+    # Advisory Budget Planning (non-authoritative snapshot, H1/H5)
+    # ------------------------------------------------------------------
+
+    def plan_budget(
+        self,
+        resource_id: ResourceId,
+        *,
+        scheduling_class: SchedulingClass,
+        base_priority: int,
+        min_units: int = 0,
+        max_units: int | None = None,
+    ) -> BudgetHint:
+        """Lock-free O(1) advisory capacity query stamped with `(snapshot_seq, backend_epoch)`."""
+        if resource_id not in self._scalar_pools:
+            raise InfeasibleResourceDemandError(f"Unknown scalar pool: {resource_id!r}")
+        sp = self._scalar_pools[resource_id]
+        coupled_up_id = self._scalar_to_unit_pool.get(resource_id)
+        backend_id = (
+            self._unit_pools[coupled_up_id].spec.backend_id
+            if coupled_up_id is not None
+            else "default"
+        )
+        b_epoch = self.backend_epoch(backend_id)
+
+        if resource_id in self._halted_pools:
+            return BudgetHint(
+                resource_id=resource_id,
+                snapshot_seq=self._snapshot_seq,
+                backend_epoch=b_epoch,
+                pool_capacity=sp.spec.capacity,
+                effective_ceiling=0,
+                immediately_available=0,
+                available_after_idle_eviction=0,
+                available_with_hard_preempt=0,
+                recommended_units=0,
+                degraded=True,
+            )
+
+        total, by_class = self._scalar_charges(resource_id)
+        eff_ceil = self._max_feasible_for_class(
+            sp.spec.capacity, sp.reserves_by_class, scheduling_class
+        )
+        imm = self._max_grant_scalar_post_state(
+            pool_id=resource_id,
+            caller_class=scheduling_class,
+            base_total=total,
+            base_by_class=by_class,
+        )
+
+        # Account for reclaimable idle caches & hard-preemptible lower-priority leases
+        idle_reclaim_total = total
+        idle_reclaim_by_class = dict(by_class)
+        degraded = False
+        if coupled_up_id is not None:
+            up = self._unit_pools[coupled_up_id]
+            for slot in up.units.values():
+                if slot.state == "quarantined":
+                    degraded = True
+                elif slot.state == "cached" and slot.scalar_charge > 0:
+                    idle_reclaim_total -= slot.scalar_charge
+                    if slot.owner_class is not None:
+                        idle_reclaim_by_class[slot.owner_class] = max(
+                            0, idle_reclaim_by_class.get(slot.owner_class, 0) - slot.scalar_charge
+                        )
+
+        after_idle = self._max_grant_scalar_post_state(
+            pool_id=resource_id,
+            caller_class=scheduling_class,
+            base_total=idle_reclaim_total,
+            base_by_class=idle_reclaim_by_class,
+        )
+
+        hard_total = idle_reclaim_total
+        hard_by_class = dict(idle_reclaim_by_class)
+        for lease in self._active_leases.values():
+            if (
+                lease.preempt_policy == "hard_abort"
+                and lease.base_priority > base_priority
+                and resource_id in lease._charged_scalars
+            ):
+                ch = lease._charged_scalars[resource_id]
+                hard_total = max(0, hard_total - ch)
+                hard_by_class[lease.scheduling_class] = max(
+                    0, hard_by_class.get(lease.scheduling_class, 0) - ch
+                )
+
+        with_hard = self._max_grant_scalar_post_state(
+            pool_id=resource_id,
+            caller_class=scheduling_class,
+            base_total=hard_total,
+            base_by_class=hard_by_class,
+        )
+
+        cap_upper = min(eff_ceil, max_units) if max_units is not None else eff_ceil
+        recommended = min(max(with_hard, imm), cap_upper)
+        if recommended < min_units:
+            recommended = min(min_units, cap_upper)
+
+        return BudgetHint(
+            resource_id=resource_id,
+            snapshot_seq=self._snapshot_seq,
+            backend_epoch=b_epoch,
+            pool_capacity=sp.spec.capacity,
+            effective_ceiling=eff_ceil,
+            immediately_available=min(imm, cap_upper),
+            available_after_idle_eviction=min(after_idle, cap_upper),
+            available_with_hard_preempt=min(with_hard, cap_upper),
+            recommended_units=max(recommended, 0),
+            degraded=degraded,
+        )
+
+    # ------------------------------------------------------------------
+    # Request validation (H5)
+    # ------------------------------------------------------------------
+
+    def _validate_request(self, req: AllocationRequest, owner_task_id: int | None) -> None:
+        if self._closed:
+            raise LeaseAbortedError(
+                "ResourceAllocator is closed", cause=InterruptionCause.USER_CANCEL
+            )
+        if owner_task_id is not None and self._task_owned_leases.get(owner_task_id):
+            raise NestedLeaseAcquisitionError(
+                f"Task {owner_task_id} already holds active lease(s) "
+                f"{sorted(self._task_owned_leases[owner_task_id])}; nested blocking acquire forbidden"
+            )
+        if req.parent_lease_id is not None and req.parent_lease_id in self._active_leases:
+            parent_lease = self._active_leases[req.parent_lease_id]
+            parent_pools = set(parent_lease._assigned_units.keys()) | set(
+                parent_lease._charged_scalars.keys()
+            )
+            req_pools = {ud.resource_id for ud in req.unit_demands} | {
+                sd.resource_id for sd in req.scalar_demands
+            }
+            overlap = parent_pools & req_pools
+            if overlap:
+                raise NestedLeaseAcquisitionError(
+                    f"Child request {req.requester!r} awaits parent lease {req.parent_lease_id} "
+                    f"on overlapping pools {sorted(overlap)}; parent-awaiting-child cycle forbidden"
+                )
+        if req.validate_context is not None:
+            ctx_cause = req.validate_context()
+            if ctx_cause is not None:
+                raise LeaseAbortedError(
+                    f"Request {req.requester!r} invalidated before admission ({ctx_cause.name})",
+                    cause=ctx_cause,
+                )
+        if req.abort_event is not None and req.abort_event.is_set():
+            raise LeaseAbortedError(
+                f"Request {req.requester!r} aborted before admission",
+                cause=InterruptionCause.USER_CANCEL,
+            )
+        if not req.scalar_demands and not req.unit_demands:
+            raise InfeasibleResourceDemandError(
+                "AllocationRequest must declare at least one demand"
+            )
+
+        seen_scalars: set[ResourceId] = set()
+        for sd in req.scalar_demands:
+            if sd.resource_id in seen_scalars:
+                raise InfeasibleResourceDemandError(
+                    f"Duplicate scalar demand for pool {sd.resource_id!r}"
+                )
+            seen_scalars.add(sd.resource_id)
+            if sd.resource_id not in self._scalar_pools:
+                raise InfeasibleResourceDemandError(f"Unknown scalar pool {sd.resource_id!r}")
+            if sd.resource_id in self._halted_pools:
+                raise PoolReconciliationHaltedError(
+                    f"Scalar pool {sd.resource_id!r} halted: {self._halted_pools[sd.resource_id]}"
+                )
+            sp = self._scalar_pools[sd.resource_id]
+            max_feas = self._max_feasible_for_class(
+                sp.spec.capacity, sp.reserves_by_class, req.scheduling_class
+            )
+            if sd.min_units > max_feas:
+                raise InfeasibleResourceDemandError(
+                    f"Scalar demand min_units={sd.min_units} on {sd.resource_id!r} exceeds "
+                    f"max feasible capacity {max_feas} for class {req.scheduling_class.name}"
+                )
+
+        seen_units: set[ResourceId] = set()
+        for ud in req.unit_demands:
+            if ud.resource_id in seen_units:
+                raise InfeasibleResourceDemandError(
+                    f"Duplicate unit demand for pool {ud.resource_id!r}"
+                )
+            seen_units.add(ud.resource_id)
+            if ud.resource_id not in self._unit_pools:
+                raise InfeasibleResourceDemandError(f"Unknown unit pool {ud.resource_id!r}")
+            if ud.resource_id in self._halted_pools:
+                raise PoolReconciliationHaltedError(
+                    f"Unit pool {ud.resource_id!r} halted: {self._halted_pools[ud.resource_id]}"
+                )
+            up = self._unit_pools[ud.resource_id]
+            if ud.pinned_unit is not None and ud.pinned_unit not in up.units:
+                raise InfeasibleResourceDemandError(
+                    f"Invalid pinned_unit={ud.pinned_unit!r} for pool {ud.resource_id!r}"
+                )
+            if ud.preferred_unit is not None and ud.preferred_unit not in up.units:
+                raise InfeasibleResourceDemandError(
+                    f"Invalid preferred_unit={ud.preferred_unit!r} for pool {ud.resource_id!r}"
+                )
+            max_u = self._max_feasible_for_class(
+                len(up.units), up.reserves_by_class, req.scheduling_class
+            )
+            if ud.count > max_u:
+                raise InfeasibleResourceDemandError(
+                    f"Unit demand count={ud.count} on {ud.resource_id!r} exceeds "
+                    f"max feasible units {max_u} for class {req.scheduling_class.name}"
+                )
+            if ud.pinned_unit is not None:
+                if up.units[ud.pinned_unit].state == "quarantined":
+                    raise UnitQuarantinedError(
+                        f"Pinned unit {ud.pinned_unit!r} on {ud.resource_id!r} is quarantined"
+                    )
+            else:
+                # Fail fast if ALL units in the pool are quarantined
+                if all(u.state == "quarantined" for u in up.units.values()):
+                    raise UnitQuarantinedError(
+                        f"All units on {ud.resource_id!r} are currently quarantined"
+                    )
+
+    # ------------------------------------------------------------------
+    # Synchronous Atomic Evaluation & Grant (C1, P2-C2, P2-C3, H3)
+    # ------------------------------------------------------------------
+
+    def _evaluate_immediate_plan(
+        self,
+        req: AllocationRequest,
+        *,
+        require_desired: bool = False,
+        higher_waiters: list[_AllocatorWaiter] = [],  # noqa: B006
+    ) -> tuple[dict[ResourceId, UnitId], dict[ResourceId, int], dict[ResourceId, int]] | None:
+        """
+        Synchronously evaluate whether `req` can be admitted IMMEDIATELY from `available`
+        and compatible `cached` units without awaiting async eviction or preemption.
+
+        Returns `(assigned_units, granted_scalars, charged_scalars)` or `None`.
+        Never mutates pool state.
+        """
+        # 1. Head-of-line fairness & bounded backfill guard:
+        #    Never take a unit pinned by an earlier/higher waiter, and never consume capacity
+        #    that would prevent a higher-priority waiter from running once its victims clear.
+        now_mono = time.monotonic()
+        req_eff_prio = req.base_priority
+        for hw in higher_waiters:
+            hw_eff = self._effective_queue_priority(hw, now_mono)
+            if hw_eff > req_eff_prio:
+                continue
+            for ud in req.unit_demands:
+                for hud in hw.request.unit_demands:
+                    if ud.resource_id == hud.resource_id:
+                        if ud.pinned_unit is not None and ud.pinned_unit == hud.pinned_unit:
+                            return None
+                        if hw_eff == req_eff_prio and (
+                            hud.pinned_unit is None or ud.pinned_unit == hud.pinned_unit
+                        ):
+                            return None
+            if hw_eff < req_eff_prio:
+                # Conservative non-starvation guard: don't backfill if caller's min demand
+                # + higher waiter's min demand + non-preemptible charges exceeds pool capacity!
+                for sd in req.scalar_demands:
+                    for hsd in hw.request.scalar_demands:
+                        if sd.resource_id == hsd.resource_id:
+                            sp = self._scalar_pools[sd.resource_id]
+                            non_preempt = self._non_preemptible_scalar_usage(
+                                sd.resource_id, hw.request.base_priority
+                            )
+                            if non_preempt + sd.min_units + hsd.min_units > sp.spec.capacity:
+                                return None
+                for ud in req.unit_demands:
+                    for hud in hw.request.unit_demands:
+                        if ud.resource_id == hud.resource_id:
+                            up = self._unit_pools[ud.resource_id]
+                            non_preempt_u = self._non_preemptible_unit_usage(
+                                ud.resource_id, hw.request.base_priority
+                            )
+                            if non_preempt_u + ud.count + hud.count > len(up.units):
+                                return None
+
+        assigned: dict[ResourceId, UnitId] = {}
+        scalar_demands_map = {sd.resource_id: sd for sd in req.scalar_demands}
+        granted_scalars: dict[ResourceId, int] = {}
+        charged_scalars: dict[ResourceId, int] = {}
+
+        # Track per-scalar-pool post-grant deltas from coupled warm unit replacements (P2-C2)
+        scalar_total_map: dict[ResourceId, int] = {}
+        scalar_class_map: dict[ResourceId, dict[SchedulingClass, int]] = {}
+        for sd in req.scalar_demands:
+            tot, cls_map = self._scalar_charges(sd.resource_id)
+            scalar_total_map[sd.resource_id] = tot
+            scalar_class_map[sd.resource_id] = dict(cls_map)
+
+        # 2. Choose units for every UnitDemand
+        for ud in req.unit_demands:
+            up = self._unit_pools[ud.resource_id]
+            u_total, u_by_class = self._unit_charges(ud.resource_id)
+            coupled_sid = up.spec.coupled_scalar_pool
+
+            scored: list[tuple[tuple[int, int, float, str], _UnitSlot]] = []
+            for slot in up.units.values():
+                sc = self._score_immediate_unit_candidate(slot, ud, req)
+                if sc is not None:
+                    scored.append((sc, slot))
+            scored.sort(key=lambda item: item[0])
+
+            chosen: _UnitSlot | None = None
+            for _, cand in scored:
+                # Check unit-pool reserve formula post-grant (`P2-C3`):
+                post_u_total = u_total + (1 if cand.state == "available" else 0)
+                post_u_class = dict(u_by_class)
+                if cand.state == "cached" and cand.owner_class is not None:
+                    post_u_class[cand.owner_class] = max(
+                        0, post_u_class.get(cand.owner_class, 0) - 1
+                    )
+                post_u_class[req.scheduling_class] = post_u_class.get(req.scheduling_class, 0) + 1
+                if not self._check_post_grant_reserves(
+                    capacity=len(up.units),
+                    reserves=up.reserves_by_class,
+                    total_post=post_u_total,
+                    class_post=post_u_class,
+                    caller_class=req.scheduling_class,
+                ):
+                    continue
+
+                # If this unit pool is coupled to a demanded scalar pool, check `P2-C2` transition bound!
+                if coupled_sid is not None and coupled_sid in scalar_demands_map:
+                    sd = scalar_demands_map[coupled_sid]
+                    old_cached = cand.scalar_charge if cand.state == "cached" else 0
+                    # P2-C2: if reusing a cached unit with old_cached > 0 and backend does NOT
+                    # prove in-place peak <= max(old, new), warm reuse is disallowed unless empty!
+                    if (
+                        cand.state == "cached"
+                        and old_cached > 0
+                        and not up.spec.proven_inplace_peak_bound
+                    ):
+                        continue
+
+                    base_tot = scalar_total_map[coupled_sid] - old_cached
+                    base_cls = dict(scalar_class_map[coupled_sid])
+                    if cand.state == "cached" and cand.owner_class is not None and old_cached > 0:
+                        base_cls[cand.owner_class] = max(
+                            0, base_cls.get(cand.owner_class, 0) - old_cached
+                        )
+                    avail_for_slot = self._max_grant_scalar_post_state(
+                        pool_id=coupled_sid,
+                        caller_class=req.scheduling_class,
+                        base_total=base_tot,
+                        base_by_class=base_cls,
+                    )
+                    target = sd.desired_units if require_desired else sd.min_units
+                    # P2-C2 transition peak: must fit max(old_cached, granted)!
+                    min_peak = max(old_cached, target)
+                    if avail_for_slot < min_peak:
+                        continue
+                    grant_amt = min(sd.desired_units, avail_for_slot)
+                    if require_desired and grant_amt < sd.desired_units:
+                        continue
+                    charge_amt = max(old_cached, grant_amt)
+                    if charge_amt > avail_for_slot:
+                        continue
+                    chosen = cand
+                    granted_scalars[coupled_sid] = grant_amt
+                    charged_scalars[coupled_sid] = charge_amt
+                    scalar_total_map[coupled_sid] = base_tot + charge_amt
+                    scalar_class_map[coupled_sid] = base_cls
+                    scalar_class_map[coupled_sid][req.scheduling_class] = (
+                        scalar_class_map[coupled_sid].get(req.scheduling_class, 0) + charge_amt
+                    )
+                    break
+
+                chosen = cand
+                break
+
+            if chosen is None:
+                return None
+            assigned[ud.resource_id] = chosen.unit_id
+
+        # 3. Allocate any remaining (uncoupled) ScalarDemands
+        for sd in req.scalar_demands:
+            if sd.resource_id in granted_scalars:
+                continue
+            avail = self._max_grant_scalar_post_state(
+                pool_id=sd.resource_id,
+                caller_class=req.scheduling_class,
+                base_total=scalar_total_map[sd.resource_id],
+                base_by_class=scalar_class_map[sd.resource_id],
+            )
+            min_needed = sd.desired_units if require_desired else sd.min_units
+            if avail < min_needed:
+                return None
+            grant_amt = min(sd.desired_units, avail)
+            granted_scalars[sd.resource_id] = grant_amt
+            charged_scalars[sd.resource_id] = grant_amt
+            scalar_total_map[sd.resource_id] += grant_amt
+            scalar_class_map[sd.resource_id][req.scheduling_class] = (
+                scalar_class_map[sd.resource_id].get(req.scheduling_class, 0) + grant_amt
+            )
+
+        return assigned, granted_scalars, charged_scalars
+
+    def _non_preemptible_scalar_usage(self, pool_id: ResourceId, caller_priority: int) -> int:
+        sp = self._scalar_pools[pool_id]
+        total = 0
+        coupled_up_id = self._scalar_to_unit_pool.get(pool_id)
+        if coupled_up_id is not None:
+            up = self._unit_pools[coupled_up_id]
+            for slot in up.units.values():
+                if slot.state in ("quarantined", "releasing", "evicting"):
+                    total += slot.scalar_charge
+                elif slot.state in ("reserved", "active") and slot.lease_id is not None:
+                    lease = self._active_leases.get(slot.lease_id)
+                    if lease is not None and (
+                        lease.preempt_policy == "non_preemptible"
+                        or lease.base_priority <= caller_priority
+                    ):
+                        total += slot.scalar_charge
+        for lease_id, (_, units) in sp.uncoupled_charges.items():
+            lease = self._active_leases.get(lease_id)
+            if lease is not None and (
+                lease.preempt_policy == "non_preemptible" or lease.base_priority <= caller_priority
+            ):
+                total += units
+        return total
+
+    def _non_preemptible_unit_usage(self, pool_id: ResourceId, caller_priority: int) -> int:
+        up = self._unit_pools[pool_id]
+        total = 0
+        for slot in up.units.values():
+            if slot.state in ("quarantined", "releasing", "evicting"):
+                total += 1
+            elif slot.state in ("reserved", "active") and slot.lease_id is not None:
+                lease = self._active_leases.get(slot.lease_id)
+                if lease is not None and (
+                    lease.preempt_policy == "non_preemptible"
+                    or lease.base_priority <= caller_priority
+                ):
+                    total += 1
+        return total
+
+    def _can_achieve_target_with_reclaim_or_hard_preempt(
+        self,
+        req: AllocationRequest,
+        *,
+        target_desired: bool,
+        include_hard_abort: bool,
+        include_graceful_yield: bool,
+    ) -> tuple[bool, list[tuple[ResourceId, UnitId]], list[ResourceLease]]:
+        """
+        Whole-vector feasibility planner (`H3`, Pass 2 §3.1).
+
+        Checks whether evicting idle `cached` units (and optionally preempting strictly
+        lower-`base_priority` `hard_abort` / `graceful_yield` active leases) makes the
+        COMPLETE resource vector feasible for `req` at `desired_units` (or `min_units`).
+
+        Returns `(feasible, idle_units_to_evict, active_leases_to_preempt)`.
+        """
+        idle_to_evict: list[tuple[ResourceId, UnitId]] = []
+        leases_to_preempt: dict[str, ResourceLease] = {}
+
+        # Snapshot current pool charges
+        unit_totals: dict[ResourceId, int] = {}
+        unit_classes: dict[ResourceId, dict[SchedulingClass, int]] = {}
+        for ud in req.unit_demands:
+            t, c = self._unit_charges(ud.resource_id)
+            unit_totals[ud.resource_id] = t
+            unit_classes[ud.resource_id] = dict(c)
+
+        scalar_totals: dict[ResourceId, int] = {}
+        scalar_classes: dict[ResourceId, dict[SchedulingClass, int]] = {}
+        for sd in req.scalar_demands:
+            t, c = self._scalar_charges(sd.resource_id)
+            scalar_totals[sd.resource_id] = t
+            scalar_classes[sd.resource_id] = dict(c)
+
+        def _simulate_evict_slot(up_id: ResourceId, slot: _UnitSlot) -> None:
+            if (up_id, slot.unit_id) in idle_to_evict:
+                return
+            idle_to_evict.append((up_id, slot.unit_id))
+            up = self._unit_pools[up_id]
+            if up_id in unit_totals:
+                unit_totals[up_id] = max(0, unit_totals[up_id] - 1)
+                if slot.owner_class is not None:
+                    unit_classes[up_id][slot.owner_class] = max(
+                        0, unit_classes[up_id].get(slot.owner_class, 0) - 1
+                    )
+            csid = up.spec.coupled_scalar_pool
+            if csid is not None and csid in scalar_totals and slot.scalar_charge > 0:
+                scalar_totals[csid] = max(0, scalar_totals[csid] - slot.scalar_charge)
+                if slot.owner_class is not None:
+                    scalar_classes[csid][slot.owner_class] = max(
+                        0, scalar_classes[csid].get(slot.owner_class, 0) - slot.scalar_charge
+                    )
+
+        def _simulate_preempt_lease(lease: ResourceLease) -> None:
+            if lease.lease_id in leases_to_preempt:
+                return
+            leases_to_preempt[lease.lease_id] = lease
+            for up_id in lease._assigned_units:
+                if up_id in unit_totals:
+                    unit_totals[up_id] = max(0, unit_totals[up_id] - 1)
+                    unit_classes[up_id][lease.scheduling_class] = max(
+                        0, unit_classes[up_id].get(lease.scheduling_class, 0) - 1
+                    )
+            for sid, ch in lease._charged_scalars.items():
+                if sid in scalar_totals:
+                    scalar_totals[sid] = max(0, scalar_totals[sid] - ch)
+                    scalar_classes[sid][lease.scheduling_class] = max(
+                        0, scalar_classes[sid].get(lease.scheduling_class, 0) - ch
+                    )
+
+        def _eligible_active_victims(
+            *,
+            policy_filter: set[PreemptPolicy],
+            on_unit_pool: ResourceId | None = None,
+            pinned_unit: UnitId | None = None,
+            on_scalar_pool: ResourceId | None = None,
+        ) -> list[ResourceLease]:
+            cands: list[ResourceLease] = []
+            for lease in self._active_leases.values():
+                if lease.lease_id in leases_to_preempt:
+                    continue
+                if lease.preempt_policy not in policy_filter:
+                    continue
+                if lease.base_priority <= req.base_priority:
+                    continue
+                if on_unit_pool is not None:
+                    if on_unit_pool not in lease._assigned_units:
+                        continue
+                    if (
+                        pinned_unit is not None
+                        and lease._assigned_units[on_unit_pool] != pinned_unit
+                    ):
+                        continue
+                if on_scalar_pool is not None and on_scalar_pool not in lease._charged_scalars:
+                    continue
+                cands.append(lease)
+            # Evict lowest priority (highest int) & largest scalar footprint first
+            cands.sort(
+                key=lambda lv: (
+                    0 if lv.preempt_policy == "hard_abort" else 1,
+                    -lv.base_priority,
+                    -sum(lv._charged_scalars.values()),
+                    lv.acquired_at_mono,
+                )
+            )
+            return cands
+
+        allowed_policies: set[PreemptPolicy] = set()
+        if include_hard_abort:
+            allowed_policies.add("hard_abort")
+        if include_graceful_yield:
+            allowed_policies.add("graceful_yield")
+
+        # Step 1: Ensure every UnitDemand has an available unit (via idle eviction or preemption)
+        for ud in req.unit_demands:
+            up = self._unit_pools[ud.resource_id]
+            if ud.pinned_unit is not None:
+                pslot = up.units[ud.pinned_unit]
+                if pslot.state == "quarantined":
+                    return False, [], []
+                if pslot.state in ("releasing", "evicting"):
+                    # Wait for in-flight transition without preempting unrelated victims
+                    return False, [], []
+                if pslot.state == "cached":
+                    # Evict if incompatible or if unproven in-place peak
+                    if not (
+                        self._unit_is_cache_compatible(pslot, ud, req)
+                        and (up.spec.proven_inplace_peak_bound or pslot.scalar_charge == 0)
+                    ):
+                        _simulate_evict_slot(ud.resource_id, pslot)
+                elif pslot.state in ("reserved", "active") and pslot.lease_id is not None:
+                    holder = self._active_leases.get(pslot.lease_id)
+                    if (
+                        holder is None
+                        or holder.preempt_policy not in allowed_policies
+                        or holder.base_priority <= req.base_priority
+                    ):
+                        return False, [], []
+                    _simulate_preempt_lease(holder)
+            else:
+                # Check if an available unit exists and fits unit reserve
+                def _unit_ok(
+                    _ud: UnitDemand = ud,
+                    _up: _UnitPoolState = up,
+                ) -> bool:
+                    has_free = any(
+                        s.state == "available" or (_ud.resource_id, s.unit_id) in idle_to_evict
+                        for s in _up.units.values()
+                    ) or any(
+                        _ud.resource_id in lv._assigned_units for lv in leases_to_preempt.values()
+                    )
+                    if not has_free:
+                        return False
+                    post_c = dict(unit_classes[_ud.resource_id])
+                    post_c[req.scheduling_class] = post_c.get(req.scheduling_class, 0) + 1
+                    return self._check_post_grant_reserves(
+                        capacity=len(_up.units),
+                        reserves=_up.reserves_by_class,
+                        total_post=unit_totals[_ud.resource_id] + 1,
+                        class_post=post_c,
+                        caller_class=req.scheduling_class,
+                    )
+
+                if not _unit_ok():
+                    # Try evicting idle cached units first (lowest priority / oldest first)
+                    cached_slots = sorted(
+                        (s for s in up.units.values() if s.state == "cached"),
+                        key=lambda s: (-(s.base_priority or 999), s.last_used_mono, str(s.unit_id)),
+                    )
+                    for cs in cached_slots:
+                        _simulate_evict_slot(ud.resource_id, cs)
+                        if _unit_ok():
+                            break
+                if not _unit_ok() and allowed_policies:
+                    for victim in _eligible_active_victims(
+                        policy_filter=allowed_policies, on_unit_pool=ud.resource_id
+                    ):
+                        _simulate_preempt_lease(victim)
+                        if _unit_ok():
+                            break
+                if not _unit_ok():
+                    return False, [], []
+
+        # Step 2: Ensure every ScalarDemand meets target (`desired` or `min`)
+        for sd in req.scalar_demands:
+            target = sd.desired_units if target_desired else sd.min_units
+            sp = self._scalar_pools[sd.resource_id]
+
+            def _scalar_avail(
+                _sd: ScalarDemand = sd,
+                _sp: _ScalarPoolState = sp,
+            ) -> int:
+                withheld = sum(
+                    max(0, r_b - scalar_classes[_sd.resource_id].get(b, 0))
+                    for b, r_b in _sp.reserves_by_class.items()
+                    if b < req.scheduling_class
+                )
+                return max(_sp.spec.capacity - withheld - scalar_totals[_sd.resource_id], 0)
+
+            if _scalar_avail() < target:
+                coupled_up_id = self._scalar_to_unit_pool.get(sd.resource_id)
+                if coupled_up_id is not None:
+                    up = self._unit_pools[coupled_up_id]
+                    cached_slots = sorted(
+                        (
+                            s
+                            for s in up.units.values()
+                            if s.state == "cached" and s.scalar_charge > 0
+                        ),
+                        key=lambda s: (
+                            -(s.base_priority or 999),
+                            -s.scalar_charge,
+                            s.last_used_mono,
+                        ),
+                    )
+                    for cs in cached_slots:
+                        _simulate_evict_slot(coupled_up_id, cs)
+                        if _scalar_avail() >= target:
+                            break
+            if _scalar_avail() < target and allowed_policies:
+                for victim in _eligible_active_victims(
+                    policy_filter=allowed_policies, on_scalar_pool=sd.resource_id
+                ):
+                    _simulate_preempt_lease(victim)
+                    if _scalar_avail() >= target:
+                        break
+            if _scalar_avail() < target:
+                return False, [], []
+
+        return True, idle_to_evict, list(leases_to_preempt.values())
+
+    def _commit_grant_sync(
+        self,
+        req: AllocationRequest,
+        *,
+        assigned_units: dict[ResourceId, UnitId],
+        granted_scalars: dict[ResourceId, int],
+        charged_scalars: dict[ResourceId, int],
+        owner_task_id: int | None,
+        wait_ms: float,
+    ) -> ResourceLease:
+        """Synchronously commit an atomic grant (`Available`/`Cached` -> `Reserved`)."""
+        lease_id = uuid4().hex
+        now_mono = time.monotonic()
+
+        # Determine primary backend epoch (first demanded unit pool or default)
+        b_epoch = self.backend_epoch("default")
+        if req.unit_demands:
+            first_up = self._unit_pools[req.unit_demands[0].resource_id]
+            b_epoch = self.backend_epoch(first_up.spec.backend_id)
+
+        lease = ResourceLease(
+            allocator=self,
+            lease_id=lease_id,
+            requester=req.requester,
+            scheduling_class=req.scheduling_class,
+            base_priority=req.base_priority,
+            preempt_policy=req.preempt_policy,
+            backend_epoch=b_epoch,
+            birth_invalidation_epoch=req.birth_invalidation_epoch,
+            scope_tags=req.scope_tags,
+            granted_scalars=granted_scalars,
+            charged_scalars=charged_scalars,
+            assigned_units=assigned_units,
+            abort_event=req.abort_event,
+            wipe_on_release=req.wipe_on_release,
+            validate_context=req.validate_context,
+            telemetry_persistable=req.telemetry_persistable,
+            owner_task_id=owner_task_id,
+            acquired_at_mono=now_mono,
+        )
+
+        # Mutate unit pools & coupled scalar charges atomically
+        coupled_scalar_ids: set[ResourceId] = set()
+        for up_id, uid in assigned_units.items():
+            up = self._unit_pools[up_id]
+            slot = up.units[uid]
+            # Snapshot prior cached state so verified unused cancellation can restore cleanly
+            if slot.state == "cached":
+                slot.previous_cached_snapshot = (
+                    slot.owner_class,
+                    slot.base_priority,
+                    slot.affinity_key,
+                    slot.cache_identity,
+                    slot.cached_invalidation_epoch,
+                    slot.scope_tags,
+                    slot.scalar_charge,
+                    slot.last_used_mono,
+                )
+            else:
+                slot.previous_cached_snapshot = None
+
+            slot.state = "reserved"
+            slot.lease_id = lease_id
+            slot.owner_class = req.scheduling_class
+            slot.base_priority = req.base_priority
+            slot.scope_tags = req.scope_tags
+            slot.backend_epoch = b_epoch
+            slot.last_used_mono = now_mono
+            csid = up.spec.coupled_scalar_pool
+            if csid is not None and csid in charged_scalars:
+                slot.scalar_charge = charged_scalars[csid]
+                coupled_scalar_ids.add(csid)
+
+        for sid, ch in charged_scalars.items():
+            if sid not in coupled_scalar_ids:
+                self._scalar_pools[sid].uncoupled_charges[lease_id] = (req.scheduling_class, ch)
+
+        self._active_leases[lease_id] = lease
+        if owner_task_id is not None and req.track_task_ownership:
+            self._task_owned_leases.setdefault(owner_task_id, set()).add(lease_id)
+        self._snapshot_seq += 1
+
+        if req.telemetry_persistable:
+            self._telemetry.append(
+                AllocationTelemetryEvent(
+                    timestamp_mono=now_mono,
+                    requester=req.requester,
+                    scheduling_class=int(req.scheduling_class),
+                    base_priority=req.base_priority,
+                    preference=req.allocation_preference,
+                    backend_epoch=b_epoch,
+                    requested_min={sd.resource_id: sd.min_units for sd in req.scalar_demands},
+                    requested_desired={
+                        sd.resource_id: sd.desired_units for sd in req.scalar_demands
+                    },
+                    granted_scalars=dict(granted_scalars),
+                    assigned_units=dict(assigned_units),
+                    admission_wait_ms=round(wait_ms, 2),
+                    outcome="granted",
+                )
+            )
+        return lease
+
+    def _mark_lease_active(self, lease: ResourceLease) -> None:
+        """Transition lease units `reserved -> active`, re-checking `P2-C4` context stamp."""
+        if lease._released or lease.lease_id not in self._active_leases:
+            raise LeaseAbortedError(
+                f"Lease {lease.lease_id} is no longer active",
+                cause=lease.interruption_cause() or InterruptionCause.USER_CANCEL,
+            )
+        if lease._validate_context is not None:
+            ctx_cause = lease._validate_context()
+            if ctx_cause is not None:
+                lease.record_interruption(ctx_cause)
+                raise LeaseAbortedError(
+                    f"Lease {lease.lease_id} context invalidated pre-dispatch ({ctx_cause.name})",
+                    cause=ctx_cause,
+                )
+        cause = lease.interruption_cause()
+        if cause is not None:
+            raise LeaseAbortedError(
+                f"Lease {lease.lease_id} interrupted pre-dispatch ({cause.name})",
+                cause=cause,
+            )
+        for up_id, uid in lease._assigned_units.items():
+            slot = self._unit_pools[up_id].units[uid]
+            if slot.lease_id == lease.lease_id and slot.state == "reserved":
+                slot.state = "active"
+                slot.previous_cached_snapshot = None
+        lease._active = True
+        self._snapshot_seq += 1
+
+    def shrink_lease_scalar(
+        self,
+        lease: ResourceLease,
+        resource_id: ResourceId,
+        new_units: int,
+        *,
+        min_occupied_floor: int = 1,
+    ) -> None:
+        """
+        Release genuinely unused scalar headroom (`C1`).
+        Never shrinks below `min_occupied_floor`, never increases, and wakes waiters.
+        """
+        if lease._released or lease.lease_id not in self._active_leases:
+            return
+        if resource_id not in lease._charged_scalars:
+            return
+        cur_charge = lease._charged_scalars[resource_id]
+        clamped = max(int(new_units), int(min_occupied_floor), 1)
+        if clamped >= cur_charge:
+            return
+        lease._charged_scalars[resource_id] = clamped
+        lease._granted_scalars[resource_id] = min(lease._granted_scalars[resource_id], clamped)
+        coupled_up_id = self._scalar_to_unit_pool.get(resource_id)
+        if coupled_up_id is not None and coupled_up_id in lease._assigned_units:
+            uid = lease._assigned_units[coupled_up_id]
+            slot = self._unit_pools[coupled_up_id].units[uid]
+            if slot.lease_id == lease.lease_id:
+                slot.scalar_charge = clamped
+        else:
+            sp = self._scalar_pools[resource_id]
+            if lease.lease_id in sp.uncoupled_charges:
+                sp.uncoupled_charges[lease.lease_id] = (lease.scheduling_class, clamped)
+        self._snapshot_seq += 1
+        self._dispatch_waiters()
+
+    def _undo_unstarted_lease_sync(self, lease: ResourceLease) -> None:
+        """Restore `reserved` units cleanly if waiter aborted/invalidated before execution."""
+        if lease.lease_id not in self._active_leases or lease._active:
+            return
+        self._active_leases.pop(lease.lease_id, None)
+        if lease._owner_task_id is not None:
+            owned = self._task_owned_leases.get(lease._owner_task_id)
+            if owned is not None:
+                owned.discard(lease.lease_id)
+                if not owned:
+                    self._task_owned_leases.pop(lease._owner_task_id, None)
+        for up_id, uid in lease._assigned_units.items():
+            slot = self._unit_pools[up_id].units[uid]
+            if slot.lease_id != lease.lease_id:
+                continue
+            snap = slot.previous_cached_snapshot
+            slot.lease_id = None
+            slot.previous_cached_snapshot = None
+            if snap is not None:
+                (
+                    slot.owner_class,
+                    slot.base_priority,
+                    slot.affinity_key,
+                    slot.cache_identity,
+                    slot.cached_invalidation_epoch,
+                    slot.scope_tags,
+                    slot.scalar_charge,
+                    slot.last_used_mono,
+                ) = snap
+                slot.state = "cached"
+            else:
+                slot.state = "available"
+                slot.owner_class = None
+                slot.base_priority = None
+                slot.affinity_key = None
+                slot.cache_identity = None
+                slot.scope_tags = frozenset()
+                slot.scalar_charge = 0
+        for sp in self._scalar_pools.values():
+            sp.uncoupled_charges.pop(lease.lease_id, None)
+        lease._released = True
+        self._snapshot_seq += 1
+
+    # ------------------------------------------------------------------
+    # Async Reclaim, Grace Timer & Waiter Dispatch (C1, P2-C1, H2, H3)
+    # ------------------------------------------------------------------
+
+    def _track_bg_task(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _start_eviction(self, up_id: ResourceId, uid: UnitId) -> asyncio.Task[bool] | None:
+        """Phase A (sync): transition `cached -> evicting` with exclusive `reclaim_id`."""
+        up = self._unit_pools[up_id]
+        slot = up.units[uid]
+        if slot.state != "cached":
+            return None
+        reclaim_id = uuid4().hex
+        b_epoch = self.backend_epoch(up.spec.backend_id)
+        slot.state = "evicting"
+        slot.reclaim_id = reclaim_id
+        slot.backend_epoch = b_epoch
+        self._snapshot_seq += 1
+
+        if up.spec.hooks is None:
+            # Pure in-memory pool without backend hooks completes immediately
+            slot.state = "available"
+            slot.reclaim_id = None
+            slot.owner_class = None
+            slot.base_priority = None
+            slot.affinity_key = None
+            slot.cache_identity = None
+            slot.scope_tags = frozenset()
+            slot.scalar_charge = 0
+            self._snapshot_seq += 1
+            return None
+
+        async def _run_evict() -> bool:
+            hooks = up.spec.hooks
+            assert hooks is not None
+            confirmed = False
+            ambiguous = False
+            try:
+                confirmed, _elapsed = await hooks.evict_cached_unit(
+                    uid,
+                    timeout_sec=up.spec.release_timeout_sec,
+                    backend_epoch=b_epoch,
+                )
+                if not confirmed:
+                    ambiguous = True
+            except asyncio.CancelledError:
+                ambiguous = True
+                # Fail-closed quarantine on cancelled eviction (`C1`, `P2-C1`)
+                self._finish_eviction_sync(
+                    up_id,
+                    uid,
+                    reclaim_id=reclaim_id,
+                    backend_epoch=b_epoch,
+                    confirmed=False,
+                    ambiguous_remote_op=True,
+                )
+                raise
+            except Exception:  # noqa: BLE001 - fail-closed quarantine on backend evict error
+                confirmed = False
+                ambiguous = True
+            return self._finish_eviction_sync(
+                up_id,
+                uid,
+                reclaim_id=reclaim_id,
+                backend_epoch=b_epoch,
+                confirmed=confirmed,
+                ambiguous_remote_op=ambiguous,
+            )
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # No running event loop: quarantine conservatively if backend hooks exist
+            self._finish_eviction_sync(
+                up_id,
+                uid,
+                reclaim_id=reclaim_id,
+                backend_epoch=b_epoch,
+                confirmed=False,
+                ambiguous_remote_op=True,
+            )
+            return None
+
+        task: asyncio.Task[bool] = loop.create_task(_run_evict())
+        self._track_bg_task(task)
+        return task
+
+    def _finish_eviction_sync(
+        self,
+        up_id: ResourceId,
+        uid: UnitId,
+        *,
+        reclaim_id: str,
+        backend_epoch: int,
+        confirmed: bool,
+        ambiguous_remote_op: bool,
+    ) -> bool:
+        """Phase C (sync): ignore stale callbacks, transition `evicting -> available|quarantined`."""
+        up = self._unit_pools[up_id]
+        slot = up.units[uid]
+        if (
+            slot.state != "evicting"
+            or slot.reclaim_id != reclaim_id
+            or self.backend_epoch(up.spec.backend_id) != backend_epoch
+        ):
+            return False
+
+        slot.reclaim_id = None
+        if confirmed:
+            slot.state = "available"
+            slot.owner_class = None
+            slot.base_priority = None
+            slot.affinity_key = None
+            slot.cache_identity = None
+            slot.scope_tags = frozenset()
+            slot.scalar_charge = 0
+            slot.ambiguous_remote_op = False
+            slot.remote_op_id = None
+        else:
+            slot.state = "quarantined"
+            slot.ambiguous_remote_op = ambiguous_remote_op
+            slot.remote_op_id = reclaim_id if ambiguous_remote_op else None
+            self._fail_pinned_quarantined_waiters(up_id, uid)
+        self._snapshot_seq += 1
+        self._dispatch_waiters()
+        return confirmed
+
+    def _cancel_waiter_grace(self, waiter: _AllocatorWaiter) -> None:
+        t = waiter.grace_task
+        waiter.grace_task = None
+        waiter.grace_armed_for_victims = frozenset()
+        if t is not None and not t.done():
+            t.cancel()
+
+    def _arm_grace_preemption(self, waiter: _AllocatorWaiter, victims: list[ResourceLease]) -> None:
+        victim_ids = frozenset(v.lease_id for v in victims)
+        if not victim_ids:
+            return
+        grace_sec = max(waiter.request.drain_grace_ms, 0.0) / 1000.0
+        if grace_sec <= 0.0:
+            for v in victims:
+                v.record_interruption(InterruptionCause.SCHEDULER_PREEMPT)
+            return
+        if waiter.grace_task is not None and not waiter.grace_task.done():
+            return
+        waiter.grace_armed_for_victims = victim_ids
+
+        async def _grace_fire() -> None:
+            try:
+                await asyncio.sleep(grace_sec)
+            except asyncio.CancelledError:
+                return
+            if waiter not in self._waiters or waiter.ready_event.is_set():
+                return
+            # Revalidate waiter context before signaling victims (`P2-C4`)
+            if waiter.request.validate_context is not None:
+                cause = waiter.request.validate_context()
+                if cause is not None:
+                    waiter.error = LeaseAbortedError(
+                        f"Waiter {waiter.request.requester!r} invalidated during grace wait",
+                        cause=cause,
+                    )
+                    waiter.ready_event.set()
+                    self._waiters.remove(waiter)
+                    return
+            # Re-verify whole-vector feasibility before signaling victims (`H3`)
+            feas, idle_evicts, active_victims = (
+                self._can_achieve_target_with_reclaim_or_hard_preempt(
+                    waiter.request,
+                    target_desired=False,
+                    include_hard_abort=True,
+                    include_graceful_yield=True,
+                )
+            )
+            if not feas:
+                return
+            for up_id, uid in idle_evicts:
+                self._start_eviction(up_id, uid)
+            for v in active_victims:
+                v.record_interruption(InterruptionCause.SCHEDULER_PREEMPT)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            for v in victims:
+                v.record_interruption(InterruptionCause.SCHEDULER_PREEMPT)
+            return
+        t = loop.create_task(_grace_fire())
+        waiter.grace_task = t
+        self._track_bg_task(t)
+
+    def _drive_waiter_reclaim_and_preempt(self, waiter: _AllocatorWaiter) -> None:
+        req = waiter.request
+        if not req.preempt_lower_priority:
+            # Never evict OTHER slots or preempt active leases when `preempt_lower_priority=False`.
+            # However, if the caller pinned a specific `cached` unit whose own cache must be
+            # cold-erased (incompatible identity or unproven in-place peak), evict ONLY that
+            # pinned unit when doing so makes the request feasible without touching other units.
+            own_cached = [
+                (ud.resource_id, ud.pinned_unit)
+                for ud in req.unit_demands
+                if ud.pinned_unit is not None
+                and self._unit_pools[ud.resource_id].units[ud.pinned_unit].state == "cached"
+            ]
+            if own_cached:
+                feas_own, idle_evicts, _ = self._can_achieve_target_with_reclaim_or_hard_preempt(
+                    req,
+                    target_desired=False,
+                    include_hard_abort=False,
+                    include_graceful_yield=False,
+                )
+                own_set = set(own_cached)
+                if feas_own and idle_evicts and set(idle_evicts).issubset(own_set):
+                    for up_id, uid in idle_evicts:
+                        self._start_eviction(up_id, uid)
+            return
+
+        # Case A (`PREFER_FULL`): try idle eviction + hard_abort preemption for `desired_units`
+        if req.allocation_preference == "prefer_full":
+            feas_full, idle_full, hard_victims = (
+                self._can_achieve_target_with_reclaim_or_hard_preempt(
+                    req,
+                    target_desired=True,
+                    include_hard_abort=True,
+                    include_graceful_yield=False,
+                )
+            )
+            if feas_full and (idle_full or hard_victims):
+                for up_id, uid in idle_full:
+                    self._start_eviction(up_id, uid)
+                for v in hard_victims:
+                    v.record_interruption(InterruptionCause.SCHEDULER_PREEMPT)
+                return
+
+        # Case B (default `PREFER_ELASTIC`, or `PREFER_FULL` fallback): achieve `min_units`
+        # B1: idle eviction only
+        feas_idle, idle_min, _ = self._can_achieve_target_with_reclaim_or_hard_preempt(
+            req,
+            target_desired=False,
+            include_hard_abort=False,
+            include_graceful_yield=False,
+        )
+        if feas_idle and idle_min:
+            for up_id, uid in idle_min:
+                self._start_eviction(up_id, uid)
+            return
+
+        # B2: idle eviction + hard_abort victims
+        feas_hard, idle_h, hard_min = self._can_achieve_target_with_reclaim_or_hard_preempt(
+            req,
+            target_desired=False,
+            include_hard_abort=True,
+            include_graceful_yield=False,
+        )
+        if feas_hard and (idle_h or hard_min):
+            for up_id, uid in idle_h:
+                self._start_eviction(up_id, uid)
+            for v in hard_min:
+                v.record_interruption(InterruptionCause.SCHEDULER_PREEMPT)
+            return
+
+        # B3: idle eviction + hard_abort + graceful_yield (after `drain_grace_ms`)
+        feas_gy, idle_g, gy_victims = self._can_achieve_target_with_reclaim_or_hard_preempt(
+            req,
+            target_desired=False,
+            include_hard_abort=True,
+            include_graceful_yield=True,
+        )
+        if feas_gy and (idle_g or gy_victims):
+            for up_id, uid in idle_g:
+                self._start_eviction(up_id, uid)
+            hard_part = [v for v in gy_victims if v.preempt_policy == "hard_abort"]
+            grace_part = [v for v in gy_victims if v.preempt_policy == "graceful_yield"]
+            for v in hard_part:
+                v.record_interruption(InterruptionCause.SCHEDULER_PREEMPT)
+            if grace_part:
+                self._arm_grace_preemption(waiter, grace_part)
+
+    def _fail_pinned_quarantined_waiters(self, up_id: ResourceId, uid: UnitId) -> None:
+        remaining: list[_AllocatorWaiter] = []
+        for w in self._waiters:
+            fail = False
+            for ud in w.request.unit_demands:
+                if ud.resource_id == up_id:
+                    up = self._unit_pools[up_id]
+                    if ud.pinned_unit == uid or all(
+                        s.state == "quarantined" for s in up.units.values()
+                    ):
+                        fail = True
+                        break
+            if fail:
+                self._cancel_waiter_grace(w)
+                w.error = UnitQuarantinedError(f"Unit {uid!r} on pool {up_id!r} is quarantined")
+                w.ready_event.set()
+            else:
+                remaining.append(w)
+        self._waiters = remaining
+
+    def _dispatch_waiters(self) -> None:
+        """Synchronously admit eligible waiters in `(effective_queue_priority, seq)` order."""
+        if not self._waiters:
+            return
+
+        now_mono = time.monotonic()
+        self._waiters.sort(key=lambda w: (self._effective_queue_priority(w, now_mono), w.seq))
+        still_waiting: list[_AllocatorWaiter] = []
+
+        for w in self._waiters:
+            # 1. Check expired deadline, external abort, or invalidated context (`P2-C4`)
+            if w.deadline_mono is not None and now_mono >= w.deadline_mono:
+                self._cancel_waiter_grace(w)
+                w.ready_event.set()
+                continue
+            if w.request.validate_context is not None:
+                cause = w.request.validate_context()
+                if cause is not None:
+                    self._cancel_waiter_grace(w)
+                    w.error = LeaseAbortedError(
+                        f"Queued request {w.request.requester!r} invalidated ({cause.name})",
+                        cause=cause,
+                    )
+                    w.ready_event.set()
+                    continue
+            if w.request.abort_event is not None and w.request.abort_event.is_set():
+                self._cancel_waiter_grace(w)
+                w.error = LeaseAbortedError(
+                    f"Queued request {w.request.requester!r} aborted before admission",
+                    cause=InterruptionCause.USER_CANCEL,
+                )
+                w.ready_event.set()
+                continue
+            if w.invalidation_event.is_set():
+                self._cancel_waiter_grace(w)
+                if w.error is None:
+                    w.error = LeaseAbortedError(
+                        f"Queued request {w.request.requester!r} invalidated before admission",
+                        cause=InterruptionCause.PRIVACY_INVALIDATION,
+                    )
+                w.ready_event.set()
+                continue
+            if any(sd.resource_id in self._halted_pools for sd in w.request.scalar_demands) or any(
+                ud.resource_id in self._halted_pools for ud in w.request.unit_demands
+            ):
+                self._cancel_waiter_grace(w)
+                w.error = PoolReconciliationHaltedError("Pool halted pending reconciliation")
+                w.ready_event.set()
+                continue
+
+            # 2. Check if PREFER_FULL wants to wait for pending idle/hard-abort reclaim first
+            plan: (
+                tuple[dict[ResourceId, UnitId], dict[ResourceId, int], dict[ResourceId, int]] | None
+            ) = None
+            if (
+                w.request.allocation_preference == "prefer_full"
+                and w.request.preempt_lower_priority
+            ):
+                plan = self._evaluate_immediate_plan(
+                    w.request, require_desired=True, higher_waiters=still_waiting
+                )
+                if plan is None:
+                    feas_full, idle_full, hard_v = (
+                        self._can_achieve_target_with_reclaim_or_hard_preempt(
+                            w.request,
+                            target_desired=True,
+                            include_hard_abort=True,
+                            include_graceful_yield=False,
+                        )
+                    )
+                    if feas_full and (idle_full or hard_v):
+                        self._drive_waiter_reclaim_and_preempt(w)
+                        still_waiting.append(w)
+                        continue
+            if plan is None:
+                plan = self._evaluate_immediate_plan(
+                    w.request, require_desired=False, higher_waiters=still_waiting
+                )
+
+            if plan is not None:
+                self._cancel_waiter_grace(w)
+                assigned, granted, charged = plan
+                wait_ms = (now_mono - w.enqueued_at_mono) * 1000.0
+                w.lease = self._commit_grant_sync(
+                    w.request,
+                    assigned_units=assigned,
+                    granted_scalars=granted,
+                    charged_scalars=charged,
+                    owner_task_id=w.owner_task_id,
+                    wait_ms=wait_ms,
+                )
+                w.ready_event.set()
+            else:
+                self._drive_waiter_reclaim_and_preempt(w)
+                still_waiting.append(w)
+
+        self._waiters = still_waiting
+
+    # ------------------------------------------------------------------
+    # Public Acquire, Release & Lease Context Manager
+    # ------------------------------------------------------------------
+
+    async def acquire(self, request: AllocationRequest) -> ResourceLease:
+        """Atomically acquire all resources in `request`, or raise on infeasible/aborted/timeout."""
+        owner_task_id = self._current_task_id()
+        self._validate_request(request, owner_task_id)
+
+        t0 = time.monotonic()
+
+        # 1. Fast path: try immediate admission (honoring PREFER_FULL vs PREFER_ELASTIC)
+        immediate_plan: (
+            tuple[dict[ResourceId, UnitId], dict[ResourceId, int], dict[ResourceId, int]] | None
+        ) = None
+        must_reclaim_for_full = False
+        if request.allocation_preference == "prefer_full" and request.preempt_lower_priority:
+            immediate_plan = self._evaluate_immediate_plan(
+                request, require_desired=True, higher_waiters=self._waiters
+            )
+            if immediate_plan is None:
+                feas_full, idle_full, hard_v = (
+                    self._can_achieve_target_with_reclaim_or_hard_preempt(
+                        request,
+                        target_desired=True,
+                        include_hard_abort=True,
+                        include_graceful_yield=False,
+                    )
+                )
+                if feas_full and (idle_full or hard_v):
+                    must_reclaim_for_full = True
+
+        if immediate_plan is None and not must_reclaim_for_full:
+            immediate_plan = self._evaluate_immediate_plan(
+                request, require_desired=False, higher_waiters=self._waiters
+            )
+
+        if immediate_plan is not None:
+            assigned, granted, charged = immediate_plan
+            return self._commit_grant_sync(
+                request,
+                assigned_units=assigned,
+                granted_scalars=granted,
+                charged_scalars=charged,
+                owner_task_id=owner_task_id,
+                wait_ms=0.0,
+            )
+
+        if len(self._waiters) >= self.max_queue_depth:
+            raise AllocatorQueueFullError(
+                f"PriorityResourceAllocator reached max_queue_depth={self.max_queue_depth}"
+            )
+
+        self._waiter_seq += 1
+        deadline_mono = t0 + request.timeout_sec if request.timeout_sec is not None else None
+        waiter = _AllocatorWaiter(
+            waiter_id=uuid4().hex,
+            request=request,
+            seq=self._waiter_seq,
+            enqueued_at_mono=t0,
+            deadline_mono=deadline_mono,
+            owner_task_id=owner_task_id,
+            ready_event=asyncio.Event(),
+            invalidation_event=asyncio.Event(),
+        )
+        self._waiters.append(waiter)
+        self._waiters.sort(key=lambda w: (self._effective_queue_priority(w, t0), w.seq))
+
+        # Trigger reclaim/preemption outside admission critical section
+        self._drive_waiter_reclaim_and_preempt(waiter)
+        # If an in-memory eviction (hooks=None) freed capacity synchronously, dispatch now!
+        self._dispatch_waiters()
+
+        if waiter.lease is not None:
+            return waiter.lease
+        if waiter.error is not None:
+            raise waiter.error
+
+        ready_task: asyncio.Task[bool] = asyncio.create_task(waiter.ready_event.wait())
+        inv_task: asyncio.Task[bool] = asyncio.create_task(waiter.invalidation_event.wait())
+        wait_tasks: set[asyncio.Task[bool]] = {ready_task, inv_task}
+        abort_task: asyncio.Task[bool] | None = None
+        if request.abort_event is not None:
+            abort_task = asyncio.create_task(request.abort_event.wait())
+            wait_tasks.add(abort_task)
+
+        try:
+            await asyncio.wait(
+                wait_tasks,
+                timeout=request.timeout_sec,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except BaseException:
+            self._cancel_waiter_grace(waiter)
+            if waiter in self._waiters:
+                self._waiters.remove(waiter)
+            if waiter.lease is not None:
+                await waiter.lease.cleanup_bridges()
+                self._undo_unstarted_lease_sync(waiter.lease)
+            self._dispatch_waiters()
+            raise
+        finally:
+            for t in wait_tasks:
+                if not t.done():
+                    t.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
+
+        self._cancel_waiter_grace(waiter)
+        if waiter in self._waiters:
+            self._waiters.remove(waiter)
+
+        if waiter.error is not None:
+            if waiter.lease is not None:
+                await waiter.lease.cleanup_bridges()
+                self._undo_unstarted_lease_sync(waiter.lease)
+            self._dispatch_waiters()
+            raise waiter.error
+
+        # Checkpoint 2 (`P2-C4`): re-verify external abort & original context stamp upon wake!
+        ctx_cause = request.validate_context() if request.validate_context is not None else None
+        if (
+            ctx_cause is not None
+            or waiter.invalidation_event.is_set()
+            or (request.abort_event is not None and request.abort_event.is_set())
+        ):
+            if waiter.lease is not None:
+                await waiter.lease.cleanup_bridges()
+                self._undo_unstarted_lease_sync(waiter.lease)
+            self._dispatch_waiters()
+            resolved_cause = (
+                ctx_cause
+                if ctx_cause is not None
+                else (
+                    InterruptionCause.PRIVACY_INVALIDATION
+                    if waiter.invalidation_event.is_set()
+                    else InterruptionCause.USER_CANCEL
+                )
+            )
+            raise LeaseAbortedError(
+                f"Request {request.requester!r} interrupted while queued ({resolved_cause.name})",
+                cause=resolved_cause,
+            )
+
+        if waiter.lease is not None:
+            return waiter.lease
+
+        self._dispatch_waiters()
+        raise TimeoutError(
+            f"Timed out waiting for resources for {request.requester!r} after {request.timeout_sec}s"
+        )
+
+    async def release(self, lease: ResourceLease) -> LeaseReleaseMetrics:
+        """
+        Idempotently release `lease` through backend-confirmed lifecycle (`C1`, `P2-C1`, `P2-C2`).
+        """
+        if lease.lease_id in self._released_metrics_by_id:
+            return self._released_metrics_by_id[lease.lease_id]
+        if lease.lease_id not in self._active_leases or lease._releasing:
+            return LeaseReleaseMetrics(
+                client_close_ms=lease._disposition.client_close_ms,
+                backend_confirm_ms=0.0,
+                backend_confirmed=not bool(lease._disposition.aborted),
+                quarantined=False,
+            )
+
+        lease._releasing = True
+        await lease.cleanup_bridges()
+        disp = lease._disposition
+        cause = lease.interruption_cause()
+        aborted = bool(disp.aborted) if disp.aborted is not None else (cause is not None)
+        clean_client_ms = disp.client_close_ms
+
+        # Transition units to `releasing` synchronously
+        for up_id, uid in lease._assigned_units.items():
+            slot = self._unit_pools[up_id].units[uid]
+            if slot.lease_id == lease.lease_id:
+                slot.state = "releasing"
+        self._snapshot_seq += 1
+
+        # Evaluate over-grant accounting fault (`P2-C2`, `P2-H1`)
+        over_grant_fault: list[tuple[ResourceId, int, int]] = []
+        for sid, rep_occ in disp.reported_occupancy.items():
+            granted = lease._granted_scalars.get(sid)
+            if granted is not None and rep_occ > granted:
+                over_grant_fault.append((sid, rep_occ, granted))
+
+        # Determine if cache retention is permitted (`C3`, `P2-C4`)
+        current_scope_epoch = self.scope_invalidation_epoch(lease.scope_tags)
+        context_invalid = (
+            lease._validate_context() is not None if lease._validate_context is not None else False
+        )
+        can_retain_cache = (
+            (not aborted)
+            and (not disp.wipe_units)
+            and (not lease._cache_invalidated)
+            and (not context_invalid)
+            and (not over_grant_fault)
+            and (current_scope_epoch <= lease.birth_invalidation_epoch)
+        )
+
+        all_confirmed = True
+        any_quarantined = False
+        max_confirm_ms = 0.0
+        evicted_count = 0
+
+        try:
+            # Run backend confirmation & mandatory logical erase OUTSIDE admission lock
+            unit_outcomes: dict[tuple[ResourceId, UnitId], tuple[bool, bool, bool, int]] = {}
+            for up_id, uid in lease._assigned_units.items():
+                up = self._unit_pools[up_id]
+                b_epoch = lease.backend_epoch
+                hooks = up.spec.hooks
+                csid = up.spec.coupled_scalar_pool
+                requested_cache = (
+                    disp.cached_scalars.get(csid, 0)
+                    if (csid is not None and can_retain_cache)
+                    else 0
+                )
+                epoch_changed = self.backend_epoch(up.spec.backend_id) != b_epoch
+                if epoch_changed:
+                    unit_outcomes[(up_id, uid)] = (True, False, False, 0)
+                    continue
+
+                idle_confirmed = True
+                erased_confirmed = True
+                ambiguous = disp.ambiguous_remote_op
+
+                if hooks is not None:
+                    # 1. On abort/interruption, confirm backend idle (`C1`)
+                    if aborted:
+                        t_c = time.perf_counter()
+                        try:
+                            idle_confirmed, ms = await hooks.confirm_unit_released(
+                                uid,
+                                timeout_sec=up.spec.release_timeout_sec,
+                                backend_epoch=b_epoch,
+                            )
+                            max_confirm_ms = max(max_confirm_ms, ms)
+                        except asyncio.CancelledError:
+                            max_confirm_ms = max(
+                                max_confirm_ms, (time.perf_counter() - t_c) * 1000.0
+                            )
+                            self._quarantine_lease_on_cancel(lease, clean_client_ms, max_confirm_ms)
+                            raise
+                        except Exception:  # noqa: BLE001 - fail-closed quarantine on release check error
+                            idle_confirmed = False
+                            ambiguous = True
+                            max_confirm_ms = max(
+                                max_confirm_ms, (time.perf_counter() - t_c) * 1000.0
+                            )
+
+                    # 2. If not retaining cache (and idle confirmed), require backend-confirmed
+                    #    logical erasure BEFORE crediting `Available` (`P2-C2`, `C3`)!
+                    if (
+                        idle_confirmed
+                        and requested_cache <= 0
+                        and (lease._active or disp.wipe_units or aborted or bool(over_grant_fault))
+                    ):
+                        t_e = time.perf_counter()
+                        try:
+                            erased_confirmed, ms_e = await hooks.evict_cached_unit(
+                                uid,
+                                timeout_sec=up.spec.release_timeout_sec,
+                                backend_epoch=b_epoch,
+                            )
+                            max_confirm_ms = max(max_confirm_ms, ms_e)
+                            if erased_confirmed:
+                                evicted_count += 1
+                            else:
+                                ambiguous = True
+                        except asyncio.CancelledError:
+                            max_confirm_ms = max(
+                                max_confirm_ms, (time.perf_counter() - t_e) * 1000.0
+                            )
+                            self._quarantine_lease_on_cancel(lease, clean_client_ms, max_confirm_ms)
+                            raise
+                        except Exception:  # noqa: BLE001 - fail-closed quarantine on erase error
+                            erased_confirmed = False
+                            ambiguous = True
+                            max_confirm_ms = max(
+                                max_confirm_ms, (time.perf_counter() - t_e) * 1000.0
+                            )
+                else:
+                    # Pure in-memory pool without hooks: aborted release reports server_confirmed=False
+                    # unless a hook/checker confirmed it (matches existing InferenceQueue contract)
+                    if aborted:
+                        idle_confirmed = False
+                    requested_cache = requested_cache if (not aborted) else 0
+
+                # Re-check invalidation epoch AFTER async backend calls (`P2-C4` late race!)
+                post_scope_epoch = self.scope_invalidation_epoch(lease.scope_tags)
+                if requested_cache > 0 and (
+                    post_scope_epoch > lease.birth_invalidation_epoch or lease._cache_invalidated
+                ):
+                    requested_cache = 0
+                    if hooks is not None and idle_confirmed:
+                        try:
+                            erased_confirmed, ms_e2 = await hooks.evict_cached_unit(
+                                uid,
+                                timeout_sec=up.spec.release_timeout_sec,
+                                backend_epoch=b_epoch,
+                            )
+                            max_confirm_ms = max(max_confirm_ms, ms_e2)
+                            if erased_confirmed:
+                                evicted_count += 1
+                            else:
+                                ambiguous = True
+                        except Exception:  # noqa: BLE001 - fail-closed quarantine on late erase error
+                            erased_confirmed = False
+                            ambiguous = True
+
+                ok_for_release = (
+                    (idle_confirmed and erased_confirmed) if hooks is not None else True
+                )
+                unit_outcomes[(up_id, uid)] = (
+                    ok_for_release and (not over_grant_fault) and (not disp.ambiguous_remote_op),
+                    ambiguous,
+                    idle_confirmed and erased_confirmed,
+                    requested_cache,
+                )
+                if (hooks is not None and not (idle_confirmed and erased_confirmed)) or (
+                    hooks is None and aborted
+                ):
+                    all_confirmed = False
+
+            # Apply synchronous final unit transitions
+            self._active_leases.pop(lease.lease_id, None)
+            if lease._owner_task_id is not None:
+                owned = self._task_owned_leases.get(lease._owner_task_id)
+                if owned is not None:
+                    owned.discard(lease.lease_id)
+                    if not owned:
+                        self._task_owned_leases.pop(lease._owner_task_id, None)
+
+            for sp in self._scalar_pools.values():
+                sp.uncoupled_charges.pop(lease.lease_id, None)
+
+            # Halt pools on over-grant occupancy fault (`P2-C2`, `P2-H1`)
+            for sid, rep_occ, granted in over_grant_fault:
+                self.halt_pool(
+                    sid,
+                    f"Backend reported occupancy {rep_occ} exceeded granted lease {granted}",
+                )
+
+            now_mono = time.monotonic()
+            for (up_id, uid), (ok, ambiguous, confirmed_flag, keep_cache) in unit_outcomes.items():
+                up = self._unit_pools[up_id]
+                slot = up.units[uid]
+                if slot.lease_id != lease.lease_id:
+                    continue
+                slot.lease_id = None
+                slot.previous_cached_snapshot = None
+                if not ok:
+                    any_quarantined = True
+                    slot.state = "quarantined"
+                    slot.ambiguous_remote_op = ambiguous
+                    slot.remote_op_id = disp.remote_op_id or (lease.lease_id if ambiguous else None)
+                    # Retain conservative scalar charge while quarantined
+                    self._fail_pinned_quarantined_waiters(up_id, uid)
+                elif keep_cache > 0:
+                    csid = up.spec.coupled_scalar_pool
+                    cap = self._scalar_pools[csid].spec.capacity if csid else keep_cache
+                    clamped = max(0, min(int(keep_cache), cap))
+                    slot.state = "cached"
+                    slot.owner_class = lease.scheduling_class
+                    slot.base_priority = lease.base_priority
+                    slot.affinity_key = disp.affinity_key
+                    slot.cache_identity = disp.cache_identity
+                    slot.cached_invalidation_epoch = lease.birth_invalidation_epoch
+                    slot.scope_tags = lease.scope_tags
+                    slot.scalar_charge = clamped
+                    slot.last_used_mono = now_mono
+                    slot.ambiguous_remote_op = False
+                    slot.remote_op_id = None
+                    slot.backend_epoch = self.backend_epoch(up.spec.backend_id)
+                else:
+                    slot.state = "available"
+                    slot.owner_class = None
+                    slot.base_priority = None
+                    slot.affinity_key = None
+                    slot.cache_identity = None
+                    slot.scope_tags = frozenset()
+                    slot.scalar_charge = 0
+                    slot.last_used_mono = now_mono
+                    slot.ambiguous_remote_op = False
+                    slot.remote_op_id = None
+                    slot.backend_epoch = self.backend_epoch(up.spec.backend_id)
+
+                up.last_release_metrics[uid] = LeaseReleaseMetrics(
+                    client_close_ms=clean_client_ms,
+                    backend_confirm_ms=max_confirm_ms,
+                    backend_confirmed=confirmed_flag,
+                    quarantined=(not ok),
+                    evicted_units=evicted_count,
+                )
+
+            metrics = LeaseReleaseMetrics(
+                client_close_ms=clean_client_ms,
+                backend_confirm_ms=max_confirm_ms,
+                backend_confirmed=all_confirmed and not any_quarantined,
+                quarantined=any_quarantined,
+                evicted_units=evicted_count,
+            )
+            lease._released = True
+            self._record_release_metrics(lease, metrics)
+            self._snapshot_seq += 1
+
+            if lease.telemetry_persistable:
+                outcome_tag: Literal[
+                    "granted", "released", "aborted", "preempted", "quarantined", "unknown"
+                ] = (
+                    "quarantined"
+                    if any_quarantined
+                    else (
+                        "preempted"
+                        if cause == InterruptionCause.SCHEDULER_PREEMPT
+                        else ("aborted" if aborted else "released")
+                    )
+                )
+                self._telemetry.append(
+                    AllocationTelemetryEvent(
+                        timestamp_mono=now_mono,
+                        requester=lease.requester,
+                        scheduling_class=int(lease.scheduling_class),
+                        base_priority=lease.base_priority,
+                        preference="prefer_elastic",
+                        backend_epoch=lease.backend_epoch,
+                        requested_min={},
+                        requested_desired={},
+                        granted_scalars=dict(lease._granted_scalars),
+                        assigned_units=dict(lease._assigned_units),
+                        admission_wait_ms=0.0,
+                        outcome=outcome_tag,
+                        interruption_cause=cause.name if cause is not None else None,
+                    )
+                )
+
+            self._dispatch_waiters()
+            return metrics
+        finally:
+            lease._releasing = False
+
+    def _quarantine_lease_on_cancel(
+        self, lease: ResourceLease, client_close_ms: float, elapsed_ms: float
+    ) -> None:
+        self._active_leases.pop(lease.lease_id, None)
+        if lease._owner_task_id is not None:
+            owned = self._task_owned_leases.get(lease._owner_task_id)
+            if owned is not None:
+                owned.discard(lease.lease_id)
+                if not owned:
+                    self._task_owned_leases.pop(lease._owner_task_id, None)
+        for sp in self._scalar_pools.values():
+            sp.uncoupled_charges.pop(lease.lease_id, None)
+        metrics = LeaseReleaseMetrics(
+            client_close_ms=client_close_ms,
+            backend_confirm_ms=elapsed_ms,
+            backend_confirmed=False,
+            quarantined=True,
+        )
+        for up_id, uid in lease._assigned_units.items():
+            up = self._unit_pools[up_id]
+            slot = up.units[uid]
+            if slot.lease_id == lease.lease_id:
+                slot.lease_id = None
+                slot.state = "quarantined"
+                slot.ambiguous_remote_op = True
+                slot.remote_op_id = lease.lease_id
+                up.last_release_metrics[uid] = metrics
+                self._fail_pinned_quarantined_waiters(up_id, uid)
+        lease._released = True
+        self._record_release_metrics(lease, metrics)
+        self._snapshot_seq += 1
+        self._dispatch_waiters()
+
+    def _record_release_metrics(self, lease: ResourceLease, metrics: LeaseReleaseMetrics) -> None:
+        self._released_metrics_by_id[lease.lease_id] = metrics
+        if len(self._released_metrics_by_id) > 256:
+            oldest = next(iter(self._released_metrics_by_id))
+            self._released_metrics_by_id.pop(oldest, None)
+
+    @contextlib.asynccontextmanager
+    async def lease(self, request: AllocationRequest) -> AsyncIterator[ResourceLease]:
+        """Async context manager acquiring an atomic multi-resource lease and guaranteeing release."""
+        active_lease = await self.acquire(request)
+        exc_occurred = False
+        try:
+            yield active_lease
+        except BaseException:
+            exc_occurred = True
+            raise
+        finally:
+            if not active_lease._released:
+                if exc_occurred and active_lease._disposition.aborted is None:
+                    active_lease._disposition.aborted = True
+                await self.release(active_lease)
+
+    # ------------------------------------------------------------------
+    # Multi-State Privacy / Auth Invalidation & Backend Restart (C1, C3, P2-C1, P2-C4)
+    # ------------------------------------------------------------------
+
+    def invalidate_scopes(
+        self,
+        *,
+        scope_tags: frozenset[str] | None = None,
+        cause: InterruptionCause = InterruptionCause.PRIVACY_INVALIDATION,
+        signal_active: bool = False,
+        cancel_queued: bool = True,
+        evict_cached: bool = True,
+    ) -> list[asyncio.Task[bool]]:
+        """
+        Synchronously advance invalidation epoch across matching queued waiters, active leases,
+        and cached units (`C3`, `P2-C4`), spawning backend-confirmed logical evictions.
+
+        When `scope_tags is None`, invalidates globally across all scopes.
+        Returns spawned async eviction tasks (which callers may optionally await).
+        """
+        if scope_tags is None:
+            self._global_invalidation_epoch += 1
+        else:
+            next_ep = (
+                max(
+                    self._global_invalidation_epoch,
+                    *(self._scope_invalidation_epochs.get(t, 0) for t in scope_tags),
+                )
+                + 1
+            )
+            for t in scope_tags:
+                self._scope_invalidation_epochs[t] = next_ep
+
+        def _matches(tags: frozenset[str]) -> bool:
+            if scope_tags is None:
+                return True
+            return bool(tags & scope_tags)
+
+        # 1. Synchronously invalidate/cancel matching queued waiters (`P2-C4`)
+        if cancel_queued:
+            remaining: list[_AllocatorWaiter] = []
+            for w in self._waiters:
+                if _matches(w.request.scope_tags):
+                    self._cancel_waiter_grace(w)
+                    w.error = LeaseAbortedError(
+                        f"Queued request {w.request.requester!r} invalidated ({cause.name})",
+                        cause=cause,
+                    )
+                    w.invalidation_event.set()
+                    w.ready_event.set()
+                else:
+                    remaining.append(w)
+            self._waiters = remaining
+
+        # 2. Mark matching active leases cache-ineligible (and optionally interrupt active decode)
+        for lease in list(self._active_leases.values()):
+            if _matches(lease.scope_tags):
+                lease._cache_invalidated = True
+                if signal_active:
+                    lease.record_interruption(cause)
+
+        # 3. Kick off backend-confirmed eviction on matching `cached` units
+        eviction_tasks: list[asyncio.Task[bool]] = []
+        if evict_cached:
+            for up_id, up in self._unit_pools.items():
+                for uid, slot in up.units.items():
+                    if slot.state == "cached" and _matches(slot.scope_tags):
+                        t = self._start_eviction(up_id, uid)
+                        if t is not None:
+                            eviction_tasks.append(t)
+
+        self._snapshot_seq += 1
+        self._dispatch_waiters()
+        return eviction_tasks
+
+    async def evict_idle(
+        self,
+        resource_id: ResourceId | None = None,
+        *,
+        unit_id: UnitId | None = None,
+    ) -> int:
+        """
+        Evict idle `cached` units (with backend confirmation when hooks exist).
+        Returns total coupled scalar units confirmed freed.
+        """
+        pool_ids = [resource_id] if resource_id is not None else list(self._unit_pools)
+        tasks_and_charges: list[tuple[asyncio.Task[bool] | None, int]] = []
+        for pid in pool_ids:
+            if pid not in self._unit_pools:
+                continue
+            up = self._unit_pools[pid]
+            uids = [unit_id] if unit_id is not None else list(up.units)
+            for uid in uids:
+                if uid not in up.units:
+                    continue
+                slot = up.units[uid]
+                if slot.state != "cached":
+                    continue
+                ch = slot.scalar_charge
+                t = self._start_eviction(pid, uid)
+                tasks_and_charges.append((t, ch))
+
+        freed = 0
+        for t, ch in tasks_and_charges:
+            if t is None:
+                freed += ch
+            else:
+                if await t:
+                    freed += ch
+        self._dispatch_waiters()
+        return freed
+
+    def handle_backend_restart(
+        self,
+        *,
+        backend_id: str = "default",
+        new_identity: str | None = None,
+    ) -> int:
+        """
+        Advance `backend_epoch` for `backend_id`, fail active/stale leases with `BACKEND_FAILURE`,
+        clear stale cached/quarantined units bound to the old process lifetime (`P2-C1`, `C1`),
+        and clear halts on that backend's pools.
+        """
+        next_epoch = self._backend_epochs.get(backend_id, 1) + 1
+        self._backend_epochs[backend_id] = next_epoch
+        self._backend_identities[backend_id] = new_identity or f"restart-{next_epoch}"
+
+        affected_unit_pools = {
+            pid for pid, up in self._unit_pools.items() if up.spec.backend_id == backend_id
+        }
+        affected_scalar_pools = {
+            up.spec.coupled_scalar_pool
+            for pid in affected_unit_pools
+            if (up := self._unit_pools[pid]).spec.coupled_scalar_pool is not None
+        }
+
+        # Interrupt active leases on the restarted backend
+        for lease in list(self._active_leases.values()):
+            if any(pid in affected_unit_pools for pid in lease._assigned_units):
+                lease.record_interruption(InterruptionCause.BACKEND_FAILURE)
+
+        # Reconcile all non-active units (including quarantined with ambiguous_remote_op!)
+        for pid in affected_unit_pools:
+            up = self._unit_pools[pid]
+            self._halted_pools.pop(pid, None)
+            for slot in up.units.values():
+                if slot.state in ("cached", "evicting", "quarantined", "releasing"):
+                    slot.state = "available"
+                    slot.lease_id = None
+                    slot.reclaim_id = None
+                    slot.owner_class = None
+                    slot.base_priority = None
+                    slot.affinity_key = None
+                    slot.cache_identity = None
+                    slot.scope_tags = frozenset()
+                    slot.scalar_charge = 0
+                    slot.ambiguous_remote_op = False
+                    slot.remote_op_id = None
+                    slot.backend_epoch = self.backend_epoch(up.spec.backend_id)
+                    slot.backend_epoch = next_epoch
+
+        for sid in affected_scalar_pools:
+            self._halted_pools.pop(sid, None)
+
+        self._snapshot_seq += 1
+        self._dispatch_waiters()
+        return next_epoch
+
+    async def probe_quarantined_unit(
+        self,
+        resource_id: ResourceId,
+        unit_id: UnitId,
+        *,
+        timeout_sec: float = 0.0,
+    ) -> bool:
+        """
+        Reconcile a quarantined unit (`C1`, `P2-C1`).
+        Transitions `quarantined -> available` ONLY when backend confirms BOTH idle/fenced
+        state AND empty/erased cache disposition.
+        """
+        up = self._unit_pools[resource_id]
+        slot = up.units[unit_id]
+        if slot.state != "quarantined":
+            return True
+        hooks = up.spec.hooks
+        if hooks is None:
+            return False
+        b_epoch = self.backend_epoch(up.spec.backend_id)
+        try:
+            idle_and_fenced, cache_cleared = await hooks.probe_quarantined_unit(
+                unit_id,
+                timeout_sec=timeout_sec,
+                backend_epoch=b_epoch,
+                ambiguous_remote_op=slot.ambiguous_remote_op,
+            )
+        except Exception:  # noqa: BLE001 - fail-closed quarantine probe on hook error
+            return False
+        if (
+            idle_and_fenced
+            and cache_cleared
+            and slot.state == "quarantined"
+            and self.backend_epoch(up.spec.backend_id) == b_epoch
+        ):
+            return self.clear_quarantine(resource_id, unit_id, cached_scalar=0)
+        return False
+
+    def quarantine_unit(
+        self,
+        resource_id: ResourceId,
+        unit_id: UnitId,
+        *,
+        charged_scalar: int = 0,
+        ambiguous_remote_op: bool = False,
+    ) -> bool:
+        """Conservatively place an idle unit into `quarantined` state (e.g. fault injection / startup)."""
+        up = self._unit_pools[resource_id]
+        if unit_id not in up.units:
+            raise ValueError(f"Unknown unit_id={unit_id!r} for pool {resource_id!r}")
+        slot = up.units[unit_id]
+        if slot.state in ("reserved", "active", "releasing"):
+            return False
+        slot.state = "quarantined"
+        slot.owner_class = None
+        slot.base_priority = None
+        slot.affinity_key = None
+        slot.cache_identity = None
+        slot.scope_tags = frozenset()
+        slot.scalar_charge = max(int(charged_scalar), 0)
+        slot.ambiguous_remote_op = ambiguous_remote_op
+        self._fail_pinned_quarantined_waiters(resource_id, unit_id)
+        self._snapshot_seq += 1
+        return True
+
+    def clear_quarantine(
+        self,
+        resource_id: ResourceId,
+        unit_id: UnitId,
+        *,
+        cached_scalar: int = 0,
+    ) -> bool:
+        """Manually clear quarantine after reconciliation and wake eligible waiters."""
+        up = self._unit_pools[resource_id]
+        slot = up.units[unit_id]
+        if slot.state != "quarantined":
+            return False
+        csid = up.spec.coupled_scalar_pool
+        cap = self._scalar_pools[csid].spec.capacity if csid else cached_scalar
+        clamped = max(0, min(int(cached_scalar), cap))
+        slot.ambiguous_remote_op = False
+        slot.remote_op_id = None
+        slot.reclaim_id = None
+        if clamped > 0:
+            slot.state = "cached"
+            slot.scalar_charge = clamped
+            slot.affinity_key = None
+            slot.cache_identity = None
+            slot.owner_class = None
+            slot.base_priority = None
+        else:
+            slot.state = "available"
+            slot.scalar_charge = 0
+            slot.owner_class = None
+            slot.base_priority = None
+            slot.affinity_key = None
+            slot.cache_identity = None
+            slot.scope_tags = frozenset()
+        self._snapshot_seq += 1
+        self._dispatch_waiters()
+        return True
+
+    async def aclose(self) -> None:
+        """Cancel all queued waiters, grace timers, and background reclaims cleanly."""
+        self._closed = True
+        for w in list(self._waiters):
+            self._cancel_waiter_grace(w)
+            w.error = LeaseAbortedError(
+                "ResourceAllocator shutting down", cause=InterruptionCause.USER_CANCEL
+            )
+            w.ready_event.set()
+        self._waiters.clear()
+
+        for lease in list(self._active_leases.values()):
+            lease.record_interruption(InterruptionCause.USER_CANCEL)
+            await lease.cleanup_bridges()
+
+        pending_bg = list(self._bg_tasks)
+        for t in pending_bg:
+            if not t.done():
+                t.cancel()
+        for t in pending_bg:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        self._bg_tasks.clear()
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Diagnostic snapshot of all pools, dispositions, epochs, halts, and queue depth."""
+        return {
+            "snapshot_seq": self._snapshot_seq,
+            "global_invalidation_epoch": self._global_invalidation_epoch,
+            "backend_epochs": dict(sorted(self._backend_epochs.items())),
+            "backend_identities": dict(sorted(self._backend_identities.items())),
+            "halted_pools": dict(sorted(self._halted_pools.items())),
+            "queue_depth": len(self._waiters),
+            "active_lease_count": len(self._active_leases),
+            "scalar_pools": {
+                pid: {
+                    "capacity": sp.spec.capacity,
+                    "unit_name": sp.spec.unit_name,
+                    "total_charged": self._scalar_charges(pid)[0],
+                    "reserves": {k.name: v for k, v in sp.reserves_by_class.items()},
+                }
+                for pid, sp in sorted(self._scalar_pools.items())
+            },
+            "unit_pools": {
+                pid: {
+                    "unit_count": len(up.units),
+                    "reserves": {k.name: v for k, v in up.reserves_by_class.items()},
+                    "units": {
+                        str(uid): {
+                            "state": s.state,
+                            "lease_id": s.lease_id,
+                            "owner_class": s.owner_class.name if s.owner_class else None,
+                            "base_priority": s.base_priority,
+                            "affinity_key": s.affinity_key,
+                            "scalar_charge": s.scalar_charge,
+                            "ambiguous_remote_op": s.ambiguous_remote_op,
+                            "backend_epoch": s.backend_epoch,
+                        }
+                        for uid, s in sorted(up.units.items(), key=lambda kv: str(kv[0]))
+                    },
+                }
+                for pid, up in sorted(self._unit_pools.items())
+            },
+        }
+
+
+__all__ = [
+    "AllocationPreference",
+    "AllocationRequest",
+    "AllocationTelemetryEvent",
+    "AllocatorQueueFullError",
+    "BudgetHint",
+    "ClassReserve",
+    "InfeasibleResourceDemandError",
+    "InterruptionCause",
+    "LeaseAbortedError",
+    "LeaseReleaseMetrics",
+    "NestedLeaseAcquisitionError",
+    "PoolReconciliationHaltedError",
+    "PreemptPolicy",
+    "PriorityResourceAllocator",
+    "ResourceAllocatorError",
+    "ResourceId",
+    "ResourceLease",
+    "ResourceLifecycleHooks",
+    "ScalarDemand",
+    "ScalarPoolSpec",
+    "SchedulingClass",
+    "UnitDemand",
+    "UnitId",
+    "UnitPoolSpec",
+    "UnitQuarantinedError",
+    "UnitState",
+]

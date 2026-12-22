@@ -39,7 +39,12 @@ from cat_ai.perception.full_parser import select_thinking_budget
 from cat_ai.perception.identity import ResolvedIdentity
 from cat_ai.runtime.deliberation import ExecutiveDeliberation
 from cat_ai.runtime.goal_context import GoalContextRenderer, goal_context_fragments_of
+from cat_ai.runtime.inference_queue import (
+    PRIORITY_EXECUTIVE,
+    PRIORITY_EXECUTIVE_CONTINUATION,
+)
 from cat_ai.runtime.private_watch_lane import ensure_private_dm_situation
+from cat_ai.runtime.resource_allocator import AllocationPreference
 from cat_ai.runtime.turn_control import TurnControl
 from cat_ai.runtime.turn_types import (
     CONTINUE_TURN,
@@ -151,6 +156,22 @@ class ExecutiveTurn:
             output_allowed_scopes = await self._allowed_scopes_for_stream(output_sit)
 
         # Adaptive audience-filtered MemoryMerger recall across STM FTS5, 3-time Beliefs & LTM Episodes (C5/C7)
+        # In `dynamic_pooled` mode, scale recall depth elastically from advisory `plan_input_budget` (`H1`).
+        exec_role = self.config.models.current_profile.roles["executive"]
+        budget = select_thinking_budget(perc.public_parsed, exec_role)
+        recall_max_fragments = 8
+        recall_max_chars = 3200
+        if self._deliberation.inference_queue.scheduler_mode == "dynamic_pooled":
+            budget_plan = self._deliberation.inference_queue.plan_input_budget(
+                priority=PRIORITY_EXECUTIVE,
+                role=exec_role,
+                thinking_tokens=budget,
+            )
+            extra_tokens = max(budget_plan.recommended_input_tokens - 6500, 0)
+            if extra_tokens > 0:
+                recall_max_fragments = min(8 + (extra_tokens // 800), 24)
+                recall_max_chars = min(3200 + int(extra_tokens * 2.0), 24000)
+
         recall_world_time = self._optional_aware_dt(
             ctx.percept.structured_payload.get("world_time_utc")
         )
@@ -165,8 +186,8 @@ class ExecutiveTurn:
             belief_time_utc=recall_belief_time,
             now=ctx.percept.timestamp,
             intent=perc.public_parsed.intent,
-            max_fragments=8,
-            max_chars=3200,
+            max_fragments=recall_max_fragments,
+            max_chars=recall_max_chars,
             skip_ids=frozenset({ctx.event_id}),
         )
         st.recall_packet = await self.memory_merger.recall(base_recall_ctx)
@@ -265,8 +286,6 @@ class ExecutiveTurn:
             source="labelled_context_taint",
         )
 
-        exec_role = self.config.models.current_profile.roles["executive"]
-        budget = select_thinking_budget(perc.public_parsed, exec_role)
         effective_read_tier = audience_capped_read_tier(
             sit=output_sit,
             ident=ctx.ident,
@@ -309,6 +328,7 @@ class ExecutiveTurn:
                 ]
             )
         )
+        dispatched_recalled = tuple(st.admitted_recalled_lines[:recall_max_fragments])
         st.exec_res = await self._deliberation.deliberate(
             stream_target=stream_target,
             target_sit=output_sit,
@@ -318,7 +338,7 @@ class ExecutiveTurn:
             present_snapshot=snapshot,
             active_goals_block=goals_block,
             recent_history=admitted_window_lines,
-            recalled_snippets=tuple(st.admitted_recalled_lines[:8]),
+            recalled_snippets=dispatched_recalled,
             speaker_header=f"{ctx.ident.display_name} ({ctx.ident.permission_tier.value})",
             utterance=ctx.percept.content,
             thinking_budget=budget,
@@ -328,9 +348,73 @@ class ExecutiveTurn:
             owner_person_id=ctx.ident.person_id,
             turn_abort=ctx.turn_abort,
             now=ctx.percept.timestamp,
+            priority=PRIORITY_EXECUTIVE,
         )
         if st.exec_res.aborted or ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(st.broad_source_ids):
             return None
+
+        # Coherent post-trim ContextBundle & trace_context_events attribution (`H1`, `P2-H1`):
+        # if post-grant trimming dropped tail recalled snippets or oldest window turns BEFORE
+        # HTTP dispatch, align `broad_bundle`, `broad_source_ids`, and `exec_ctx_ids` with the
+        # exact fragments exposed to the model while preserving full conservative labeling.
+        kept_rec = st.exec_res.retained_recalled_count
+        kept_hist = st.exec_res.retained_history_count
+        if st.exec_res.input_trimmed and (
+            (kept_rec is not None and kept_rec < len(dispatched_recalled))
+            or (kept_hist is not None and kept_hist < len(admitted_window_lines[-8:]))
+        ):
+            all_rec_frags = [f for f in st.broad_bundle.fragments if f.kind == "recalled_memory"]
+            all_win_frags = [f for f in st.broad_bundle.fragments if f.kind == "window_turn"]
+            retained_rec_frags = (
+                all_rec_frags[:kept_rec] if kept_rec is not None else all_rec_frags
+            )
+            retained_win_frags = (
+                all_win_frags[-kept_hist:]
+                if (kept_hist is not None and kept_hist > 0)
+                else ([] if kept_hist == 0 else all_win_frags)
+            )
+            st.broad_bundle, _ = assemble_context_bundle(
+                purpose="executive_broad",
+                situation=output_sit,
+                allowed_scopes=output_allowed_scopes,
+                fragments=[
+                    ctx.percept_fragment,
+                    *retained_win_frags,
+                    *retained_rec_frags,
+                    *public_watch_fragments,
+                    *admitted_goal_frags,
+                ],
+                allow_no_store=True,
+                now=ctx.percept.timestamp,
+            )
+            admitted_window_lines = tuple(f.content for f in retained_win_frags)
+            st.admitted_recalled_lines = [f.content for f in retained_rec_frags]
+            retained_win_ids = {f.fragment_id for f in retained_win_frags}
+            admitted_window_turns = tuple(
+                t for t in admitted_window_turns if t.event_id in retained_win_ids
+            )
+            st.broad_is_ephemeral = ctx.is_ephemeral or not label_permits_persistence(
+                st.broad_bundle.effective_label
+            )
+            st.broad_trace_capture = (
+                CapturePolicy.NO_STORE if st.broad_is_ephemeral else ctx.effective_capture
+            )
+            st.broad_source_ids = list(
+                dict.fromkeys([ctx.event_id, *st.broad_bundle.effective_label.source_ids])
+            )
+            retained_rec_ids = [f.fragment_id for f in retained_rec_frags]
+            st.exec_ctx_ids = list(
+                dict.fromkeys(
+                    [
+                        *(f.fragment_id for f in retained_win_frags),
+                        *retained_rec_ids,
+                        *perc.public_watch_src_ids,
+                        *st.broad_bundle.effective_label.source_ids,
+                        *(str(w.watch_id) for w in perc.public_watches),
+                        *(str(gid) for gid in handle_map.values()),
+                    ]
+                )
+            )
 
         await self.store.record_trace(
             trace_id=ctx.percept.trace_id,
@@ -666,15 +750,17 @@ class ExecutiveTurn:
             )
 
             reentry_budget = select_thinking_budget(perc.public_parsed, ex.exec_role, is_reentry=True)
+            reentry_snippet_cap = max(14, len(st.admitted_recalled_lines))
             if (
                 await self.second_pass_deliberation(
                     ctx,
                     ex,
                     st,
                     budget=reentry_budget,
-                    snippet_cap=14,
+                    snippet_cap=reentry_snippet_cap,
                     extra_note=None,
                     trace_stage="executive_reentry_memory",
+                    allocation_preference="prefer_full",
                 )
                 is None
             ):
@@ -714,6 +800,7 @@ class ExecutiveTurn:
         snippet_cap: int,
         extra_note: str | None,
         trace_stage: str,
+        allocation_preference: AllocationPreference = "prefer_elastic",
     ) -> ContinueTurn | None:
         """
         C8 block B, shared by the thinking and recall escalations once each has prepared its
@@ -744,6 +831,8 @@ class ExecutiveTurn:
             owner_person_id=ctx.ident.person_id,
             turn_abort=ctx.turn_abort,
             now=ctx.percept.timestamp,
+            priority=PRIORITY_EXECUTIVE_CONTINUATION,
+            allocation_preference=allocation_preference,
         )
         if (
             st.exec_res.aborted
@@ -936,6 +1025,7 @@ class ExecutiveTurn:
                 owner_person_id=ident.person_id,
                 turn_abort=turn_abort,
                 now=percept.timestamp,
+                priority=PRIORITY_EXECUTIVE_CONTINUATION,
             )
             return clean_res.output, clean_res, restricted_label, True
 

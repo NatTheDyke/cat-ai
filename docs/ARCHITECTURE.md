@@ -1,7 +1,7 @@
 # `cat-ai` Architecture & Normative Design Specification (v2.3)
 
-> **Status:** Normative Design & As-Built Architecture Specification (`v2.3`, Phase 0–2 implemented, `SCHEMA_VERSION = 7`)
-> **Hardware Target:** NVIDIA RTX 4090 (`24.00 GiB` VRAM) — **Profile A** (default) runs `Qwen3-30B-A3B-Q4_K_M` on a single `llama-server` process across 3 pinned unified-KV slots (`id_slot = 0, 1, 2`) brokered by `InferenceQueue`; **Profile B** adds a secondary Perception GPU (`:8081`, `Qwen3-4B-Instruct`, requiring Stage 1 threshold recalibration)
+> **Status:** Normative Design & As-Built Architecture Specification (`v2.3`, Phase 0–2 + Dynamic Pooled Resource Scheduler implemented, `SCHEMA_VERSION = 7`)
+> **Hardware Target:** NVIDIA RTX 4090 (`24.00 GiB` VRAM) — **Profile A** (default) runs `Qwen3-30B-A3B-Q4_K_M` on a single `llama-server` process (`--kv-unified --cache-ram 0 --no-context-shift`, 3 pooled slots) dynamically scheduled by `InferenceQueue` on top of the generic multi-resource `PriorityResourceAllocator` (with `scheduler_mode: "legacy_pinned"` retained as a safety-preserving fixed-slot rollback over the same hardened lifecycle engine); **Profile B** adds a secondary Perception GPU (`:8081`, `Qwen3-4B-Instruct`, requiring Stage 1 threshold recalibration)
 > **Stack:** Python `>=3.12`, `asyncio`, `Pydantic v2` (`FrozenModel` with `frozen=True, extra="forbid"`, `AwareDatetime`), SQLite (`WAL` + `PRAGMA secure_delete=ON` + `FTS5` + `sqlite-vec`), `fastembed` (`BAAI/bge-small-en-v1.5` CPU ONNX, `0.00 GiB` VRAM), `httpx`, `google-re2`
 
 ---
@@ -31,7 +31,7 @@ Sections 1–5 follow the `doc-suite` architecture standard for fast orientation
 
 ## 1. System Overview & Core Principles
 
-`cat-ai` is a continuously stateful local cognitive AI companion that separates deterministic present-tense state (`WorldState`, `AttentionAgenda`) and code-enforced information-flow control (`InformationLabel`) from LLM perception, planning, and sleep-time consolidation. Its runtime splits stimuli across a `< 1 ms` zero-LLM deterministic control plane (barge-in `SpeechStop`, goal cancellation, exact unique `PendingConfirmation` replies, ephemeral forget) and a per-stream serialized cognitive plane backed by a single transactional SQLite WAL store (`SCHEMA_VERSION = 7` with `FTS5` and `sqlite-vec`). Key external dependencies are a local `llama-server` (`llama.cpp`) serving `Qwen3-30B-A3B` across three pinned unified-KV slots (`id_slot = 0, 1, 2`), CPU-only ONNX `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim) for zero-VRAM embeddings, and `google-re2` for linear-time sandboxed worker regex search.
+`cat-ai` is a continuously stateful local cognitive AI companion that separates deterministic present-tense state (`WorldState`, `AttentionAgenda`) and code-enforced information-flow control (`InformationLabel`) from LLM perception, planning, and sleep-time consolidation. Its runtime splits stimuli across a `< 1 ms` zero-LLM deterministic control plane (barge-in `SpeechStop`, goal cancellation, exact unique `PendingConfirmation` replies, ephemeral forget) and a per-stream serialized cognitive plane backed by a single transactional SQLite WAL store (`SCHEMA_VERSION = 7` with `FTS5` and `sqlite-vec`). Key external dependencies are a local `llama-server` (`llama.cpp`) serving `Qwen3-30B-A3B` across three dynamically pooled unified-KV slots brokered by `InferenceQueue` over a domain-agnostic `PriorityResourceAllocator`, CPU-only ONNX `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim) for zero-VRAM embeddings, and `google-re2` for linear-time sandboxed worker regex search.
 
 ### 1.1 Seven Non-Negotiable Principles
 
@@ -40,7 +40,7 @@ Sections 1–5 follow the `doc-suite` architecture standard for fast orientation
 3. **Modality-Agnostic Core (Text-First, Voice/Vision-Ready):** Sensory adapters emit canonical `Percept`s; internal wakeups emit rate-limited typed `InternalEvent`s. Text interfaces remain permanent first-class channels alongside future audio/vision adapters.
 4. **Separate Capabilities (MCP) from Cognitive Modes (Models):** Fast low-noise integrations (`personal`, `home`) are mounted permanently in the Executive's fixed cached prefix (`id_slot=1`), whereas high-volume or untrusted toolsets (`web_research`, `dev_tools`) run strictly inside quarantined async cognitive workers (`research`, `coding`) on `id_slot=2`.
 5. **Enforce Information Flow, Verified Admission, Linearized Dispatch, Lineage Separation, and Truthful Outcomes in Code:** Stream admission is verified before Stage 0 or context assembly; every write atomically claims authorization and consumes bounded `PreApprovedAction` grants inside a `BEGIN IMMEDIATE` SQLite CAS transaction (`claim_action_for_execution`) with a durable side-effect gate rejecting `NO_STORE` writes; prompt exposure (`trace_context_events`), content dependency (`derivation_edges`), control authority, and retention clocks are strictly separated; playback (`SpeechStop`) is decoupled from reminder delivery state; and replies never make unverified positive action claims.
-6. **Real Hardware Physics & Runtime Admission Discipline:** Binary GiB VRAM budgets, explicit `id_slot` pinning, Slot 0 prompt-prefix extension, 2-pass thinking caps, `InferenceQueue` endpoint KV admission (`<= 24,576` unified / `<= 16,384` per slot), and `/slots` server-confirmed release after SSE abort are enforced in code rather than left to static token arithmetic.
+6. **Real Hardware Physics & Runtime Admission Discipline:** Binary GiB VRAM budgets, generic multi-pool resource conservation (`PriorityResourceAllocator`), dynamic soft-affinity slot scheduling with disjoint `SchedulingClass` reserves (`PERCEPTION`, unified `EXECUTIVE` across priorities `18/20/22`), strict live full-rendered `/apply-template` + `/tokenize` admission, transition-peak KV accounting, 2-pass thinking caps, 5-checkpoint `ContextValidationStamp` invalidation, and backend-confirmed `POST /slots/:id?action=erase` + `/slots` release verification (with `ambiguous_remote_op` quarantine fencing) are enforced in code rather than left to static token arithmetic.
 7. **Evaluation-First & Scope-Disciplined:** Measure real GPU contention and run closed-loop multi-party conversation replay (`cat-ai-eval`, Wilson 95% CIs, Cohen's $\kappa$) against a fair prefix-cached single-MoE baseline first, treating Stage 1 thresholds as provisional until expanded on live traces and enforcing explicit non-goals (§14).
 
 ### 1.2 Empirical Literature Grounding
@@ -98,8 +98,8 @@ flowchart TD
         MEM["memory/ (merger, consolidator, privacy, retention_sweep)"]
         DB[("SQLite WAL v7 (sqlite_store.py: 19 Tables + 2 FTS5 + 2 vec0)")]
         EMB["runtime/embeddings.py (CPU ONNX FastEmbed 384-dim)"]
-        IQ["runtime/inference_queue.py + llama_client.py + json_streamer.py"]
-        LLAMA["llama-server (Slot 0 Perception | Slot 1 Executive | Slot 2 Workers/Sleep)"]
+        IQ["runtime/resource_allocator.py -> inference_queue.py + llama_client.py + json_streamer.py"]
+        LLAMA["llama-server (Unified-KV Pool: Dynamic Soft-Affinity Slots 0..2, --cache-ram 0)"]
     end
 
     CLI --> BUS --> ENG
@@ -206,7 +206,7 @@ sequenceDiagram
 | `src/cat_ai/perception/` | Deterministic `IdentityResolver` (`identity.py`), `< 1 ms` Stage 0 shortcuts and latch (`pre_gate.py`), Slot 0 1-token `S/N/E` logprob gate (`micro_gate.py`), and suffix-extended Stage 2 parser (`full_parser.py`). |
 | `src/cat_ai/security/` | Pure deterministic stream admission, 3-question RBAC/ACL policy, and taint tracking (`policy.py`), 5-axis `InformationLabel` lattice and `ContextBundle` assembly (`context_assembler.py`), commitment grounding (`commitment_labels.py`), and bounded efference inheritance (`efference_labels.py`). |
 | `src/cat_ai/state/` | Present-tense `WorldStateManager` (`world_state.py`: labelled 8-turn windows, `audience_revision`, cascading RAM eviction) and locked priority-preserving `AttentionAgendaManager` (`attention_agenda.py`, `<= 12` `WatchItem`s). |
-| `src/cat_ai/runtime/` | `CognitiveEngine` facade (`engine.py`), one-shot composition (`wiring.py`), lock/abort registries (`turn_control.py`), value types (`turn_types.py`), turn lanes (`control_lane.py`, `perception_turn.py`, `private_watch_lane.py`, `executive_turn.py`, `stance_handlers.py`, `worker_reentry.py`, `forget_flow.py`), shared services (`deliberation.py`, `goal_context.py`, `goal_ops.py`), endpoint KV scheduler (`inference_queue.py`), 2-pass `llama-server` client (`llama_client.py`), stream-safe JSON delta extractor (`json_streamer.py`), and CPU ONNX embedder (`embeddings.py`). |
+| `src/cat_ai/runtime/` | `CognitiveEngine` facade (`engine.py`), one-shot composition (`wiring.py`), lock/abort registries (`turn_control.py`), value types (`turn_types.py`), turn lanes (`control_lane.py`, `perception_turn.py`, `private_watch_lane.py`, `executive_turn.py`, `stance_handlers.py`, `worker_reentry.py`, `forget_flow.py`), shared services (`deliberation.py`, `goal_context.py`, `goal_ops.py`), generic multi-pool `PriorityResourceAllocator` (`resource_allocator.py`), LLM scheduler adapter (`inference_queue.py`), 2-pass `llama-server` client (`llama_client.py`), stream-safe JSON delta extractor (`json_streamer.py`), and CPU ONNX embedder (`embeddings.py`). |
 | `src/cat_ai/executive/` | Fixed-prefix prompt builder & ungrounded-claim guard (`planner.py`), CAS `GoalManager` & `PreApprovedAction` grants (`goals.py`), write-ahead `ActionLedger` (`actions.py`), and batch outcome/label helpers (`tool_outcomes.py`). |
 | `src/cat_ai/mcp/` | Policy-gated fast-tool gateway (`registry.py`) and built-in servers: crash-recoverable reminders (`personal.py`), virtual smart home (`virtual_home.py`), and worker-only sandboxes (`readability_fetch.py`, `dev_readonly.py`). |
 | `src/cat_ai/workers/` | Isolated Slot 2 `WorkerRunner` with one-shot job claims (`base.py`), `external_untrusted` `ResearchWorker` (`research.py`), and read-only `CodingWorker` preserving untouched `verbatim_block` outputs (`coding.py`). |
@@ -248,7 +248,7 @@ cat-ai/
 │   │   ├── {control_lane.py,perception_turn.py,private_watch_lane.py,forget_flow.py}
 │   │   ├── {executive_turn.py,stance_handlers.py,worker_reentry.py}
 │   │   ├── {deliberation.py,goal_context.py,goal_ops.py}
-│   │   └── {embeddings.py,inference_queue.py,json_streamer.py,llama_client.py}
+│   │   └── {embeddings.py,inference_queue.py,json_streamer.py,llama_client.py,resource_allocator.py}
 │   ├── schemas/{common.py,executive.py,perception.py,state.py}
 │   ├── security/{commitment_labels.py,context_assembler.py,efference_labels.py,policy.py}
 │   ├── sensory/text_sim.py
@@ -270,14 +270,14 @@ cat-ai/
 1. **Non-Blocking Ingress (`src/cat_ai/runtime/engine.py`):** `CognitiveEngine.submit_percept` calls `ConsolidationDaemon.notify_live_activity()`, resolves speaker identity via `IdentityResolver.resolve` (`src/cat_ai/perception/identity.py`), and checks `is_sender_admitted_for_turn` (`src/cat_ai/security/policy.py`). Unadmitted closed-stream senders return immediately with zero SQLite or RAM writes.
 2. **Fast Control Plane vs. Stream Lock (`src/cat_ai/runtime/control_lane.py`, `turn_control.py`):** `ControlLane.evaluate_stage0` runs `< 1 ms` checks (`evaluate_pre_gate` in `src/cat_ai/perception/pre_gate.py`). Verified `speech_stop`, `cancel_goal`, or unique exact `confirmation_reply` turns matching `ControlLane.is_fast_control` execute `CognitiveEngine.handle_percept` immediately without waiting on `TurnControl.stream_lock(stream_id)`, aborting active SSE decodes mid-flight; addressed forget candidates also abort in-flight stream turns before queueing on `stream_lock`.
 3. **Admission, Label Stamp & Capture (`src/cat_ai/runtime/perception_turn.py`):** `PerceptionTurn.admit` computes effective `CapturePolicy`, audience-allowed visibility scopes, retention deadline, and `InformationLabel`, filtering the 8-turn `WorldStateManager` window by target audience. `PerceptionTurn.capture` records the `WindowTurn` and `short_term_events` row unless held by `is_forget_candidate` (deferred until Stage 2 rules out `FORGET_REQUEST`) or `CapturePolicy.NO_STORE`.
-4. **Pinned Slot 0 Perception & Private Watch Isolation (`src/cat_ai/runtime/perception_turn.py`, `private_watch_lane.py`):** Inside one `InferenceQueue.slot_session(id_slot=0, priority=PRIORITY_PERCEPTION)` reservation (`src/cat_ai/runtime/inference_queue.py`), ambient turns run `MicroGate.evaluate` (`1` token, `temperature=1.0` pre-sampling `S/N/E` logprobs + `candidate_mass` in `src/cat_ai/perception/micro_gate.py`). Decisions `N` or `E` suffix-extend the exact Slot 0 prefix via `FullParser.parse` (`src/cat_ai/perception/full_parser.py`). If an unaddressed shared-room turn matches only `private_dm_only` `WatchItem`s, Slot 0's resident cache is evicted and `PrivateWatchLane.handle_ambient` rebuilds a clean owner-scoped `ContextBundle` targeting `dm:<owner>`.
-5. **Executive Recall, Restricted Commitment Isolation & Bounded Escalation (`src/cat_ai/runtime/executive_turn.py`, `deliberation.py`):** `ExecutiveTurn.first_pass` runs bi-temporal hybrid recall via `MemoryMerger.recall` (`src/cat_ai/memory/merger.py`), renders admitted labelled goals/confirmations via `GoalContextRenderer` (`src/cat_ai/runtime/goal_context.py`), assembles a `ContextBundle` (`assemble_context_bundle` in `src/cat_ai/security/context_assembler.py`), and calls `ExecutiveDeliberation.deliberate` on `id_slot=1` (`PRIORITY_EXECUTIVE`). `LlamaServerClient.chat_complete_with_thinking_cap` (`src/cat_ai/runtime/llama_client.py`) streams `<think>` up to `thinking_budgets` in Pass 1, renders `/apply-template` with sanitized assistant `<think>...</think>\n\n` prefill, and completes via `/completion` with `executive_output_json_schema()` in Pass 2 while `SafeReplyStreamer` (`src/cat_ai/runtime/json_streamer.py`) streams deltas only on tool-free stances. `ExecutiveTurn.resolve_commitment` isolates durable commitments via `build_restricted_commitment_bundle` and `resolve_commitment_label` (`src/cat_ai/security/commitment_labels.py`); `ExecutiveTurn.second_pass` allows at most one `escalate_think` or `request_more_memory` pass.
+4. **Dynamic Soft-Affinity Perception & Private Watch Isolation (`src/cat_ai/runtime/perception_turn.py`, `private_watch_lane.py`):** Inside one `InferenceQueue.slot_session(id_slot=None, preferred_slot=0, priority=PRIORITY_PERCEPTION)` reservation backed by `PriorityResourceAllocator` (`SchedulingClass.PERCEPTION`), ambient turns run `MicroGate.evaluate` (`1` token, `temperature=1.0` pre-sampling `S/N/E` logprobs + `candidate_mass` in `src/cat_ai/perception/micro_gate.py`). Decisions `N` or `E` suffix-extend the exact assigned `slot_res.id_slot` prefix via `FullParser.parse` (`src/cat_ai/perception/full_parser.py`)—automatically failing over to a healthy sibling slot if preferred Slot 0 is quarantined while preserving Stage 1 -> Stage 2 continuity. If an unaddressed shared-room turn matches only `private_dm_only` `WatchItem`s, the used slot's resident cache is confirmed-erased (`POST /slots/:id?action=erase`) and `PrivateWatchLane.handle_ambient` rebuilds a clean owner-scoped `ContextBundle` targeting `dm:<owner>`.
+5. **Elastic Executive Recall, Coherent Post-Trim Attribution & Bounded Escalation (`src/cat_ai/runtime/executive_turn.py`, `deliberation.py`):** `ExecutiveTurn.first_pass` consults `InferenceQueue.plan_input_budget` to size bi-temporal hybrid recall elastically (`MemoryMerger.recall` in `src/cat_ai/memory/merger.py`), renders admitted labelled goals/confirmations via `GoalContextRenderer`, assembles a `ContextBundle` (`assemble_context_bundle`), and calls `ExecutiveDeliberation.deliberate` (priority `20` for Pass 1, `18` for continuations/receipts/escalations/isolation, `22` for worker re-entry & private watch nudges—all unified under `SchedulingClass.EXECUTIVE`). Before HTTP dispatch, live calls compute exact rendered tokens via `/apply-template` + `/tokenize` (failing closed on `TokenizationUnavailableError`), re-trim tail recall/history to the actual elastic grant if tightened under contention, align `ContextBundle` labels and `trace_context_events` strictly to retained prompt fragments, and enforce 5-checkpoint `ContextValidationStamp` revalidation (birth epoch never refreshed across queue, grant, dispatch, Pass 2, or release). `LlamaServerClient.chat_complete_with_thinking_cap` runs Pass 1 `<think>` and Pass 2 `/apply-template` + `/completion` on the exact assigned `slot_res.id_slot` (stepping down `complex -> tool_simple -> trivial` under degraded pool headroom rather than failing). `ExecutiveTurn.resolve_commitment` isolates durable commitments via `build_restricted_commitment_bundle` and `resolve_commitment_label`; `ExecutiveTurn.second_pass` allows at most one `escalate_think` or `request_more_memory` pass (using `preemption_preference="prefer_full"` on recall escalation).
 6. **Atomic Dispatch & Receipt-Grounded Output (`src/cat_ai/runtime/stance_handlers.py`, `src/cat_ai/mcp/registry.py`, `src/cat_ai/output/coordinator.py`):** On `ExecuteToolsOutput`, `StanceHandlers.execute_tools_and_reply` refreshes live `GoalRecord` state before each call and invokes `MCPRegistry.execute_call`. Write tools write-ahead an `ActionRecord` (`ActionLedger` in `src/cat_ai/executive/actions.py`) and run `SqliteCognitiveStore.claim_action_for_execution` (`src/cat_ai/memory/sqlite_store.py`) inside one `BEGIN IMMEDIATE` transaction—verifying goal CAS version, zero purge fences, unchanged `audience_revision`, live RBAC/ACL on Python-derived `derive_target_resource`, `CapturePolicy != NO_STORE`, and atomic `PreApprovedAction.remaining_uses` (`1 -> 0`) consumption—before calling `PersonalMcpServer` or `VirtualHomeMcpServer`. Admitted receipt labels fold via `fold_result_labels` (`src/cat_ai/executive/tool_outcomes.py`), receipts re-enter `ExecutiveDeliberation.deliberate`, ungrounded claims are replaced by `build_receipt_grounded_fallback` (`src/cat_ai/executive/planner.py`), and `OutputCoordinator.emit` re-validates `DeliveryAuthorization` per sink before persisting labelled efference copies and `derivation_edges`.
 
 ### 4.2 Async Slot 2 Worker Handoff & Tainted Re-Entry
 
 1. **Goal CAS & Handoff (`src/cat_ai/runtime/stance_handlers.py`, `src/cat_ai/executive/goals.py`):** `StanceHandlers.hand_off_to_workers` CAS-transitions `GoalRecord` to `awaiting_worker` (freezing untainted one-shot `PreApprovedAction` grants bound to `(goal_id, goal_version)`), emits the `AckAndWorkOutput` acknowledgment, re-checks abort and purge fences, submits jobs via `WorkerRunner.submit_job` (`src/cat_ai/workers/base.py`), and releases `stream_lock` and `id_slot=1`.
-2. **Quarantined Slot 2 Execution (`src/cat_ai/workers/base.py`, `research.py`, `coding.py`):** `WorkerRunner` acquires `id_slot=2` at `PRIORITY_WORKER = 30` via `InferenceQueue.slot_session` (preempting any `ConsolidationDaemon` batch at `PRIORITY_CONSOLIDATION = 40` and awaiting `LlamaServerClient.wait_slot_released`). `ResearchWorker` runs `ReadabilityFetchToolset` (`provenance="external_untrusted"`, `context_tainted=True`, `<= 1d` TTL); `CodingWorker` runs read-only `DevReadonlyToolset` and preserves exact `verbatim_block` output. Completion stores an authoritative `WorkerExecutionRecord` and publishes `InternalEvent(cause="worker_completed")`.
+2. **Quarantined Dynamic-Pool Worker Execution (`src/cat_ai/workers/base.py`, `research.py`, `coding.py`):** `WorkerRunner` acquires any healthy available slot (`preferred_slot=2`, `PRIORITY_WORKER = 30`, `preempt_policy="graceful_yield"`, `wipe_on_release=True`) via `InferenceQueue.slot_session`, preempting lower-priority `ConsolidationDaemon` batches (`PRIORITY_CONSOLIDATION = 40`, `hard_abort`) and awaiting server-confirmed slot release/erase. Worker interruption strictly separates scheduler preemption (`InterruptionCause.SCHEDULER_PREEMPT`, triggering bounded inference-only round retries up to `3` within the job deadline with zero tool replay) from job-ending causes (`PRIVACY_INVALIDATION > AUTH_REVOCATION > USER_CANCEL > SHUTDOWN > DEADLINE > SCHEDULER_PREEMPT`, which abort immediately without retry). `ResearchWorker` runs `ReadabilityFetchToolset` (`provenance="external_untrusted"`, `context_tainted=True`, `<= 1d` TTL); `CodingWorker` runs read-only `DevReadonlyToolset` and preserves exact `verbatim_block` output. Completion stores an authoritative `WorkerExecutionRecord` and publishes `InternalEvent(cause="worker_completed")`.
 3. **One-Shot Claim, Tainted Re-Entry & Stranded-Goal Release (`src/cat_ai/runtime/worker_reentry.py`, `goal_ops.py`):** `WorkerReentry.handle_completed` takes the one-shot `WorkerRunner.claim_completed_job` claim (deriving metadata strictly from the claimed job, never the event payload) and runs `validate_reentry`, `build_reentry_context` (`wrap_untrusted_external_data`), `deliberate` (Slot 1), and `dispatch` (grant-gated tool execution + verbatim coding block). Every exit—including jobs dropped prior to claim via `WorkerReentry.handle_dropped`—calls `GoalOps.release_stranded_worker_goal` to return unserved `awaiting_worker` goals to `active` with a version bump (`D-I` / `R-WK1`).
 
 ### 4.3 Ephemeral Erasure, Fixed-Point Cascading Purge & Bounded Retention Sweep
@@ -291,8 +291,8 @@ cat-ai/
 ## 5. Key Architectural Decisions & Trade-offs
 
 - **Facade + Independent Turn Lanes vs. Monolithic Engine (`C6`–`C12`):** `CognitiveEngine` is a thin facade over one-shot `wiring.build_engine_components`, `TurnControl`, pure `security/*` modules (which never import `runtime/*`), and isolated turn lanes (which never import `CognitiveEngine`). *Trade-off:* Requires explicit constructor dependency wiring and narrow callback protocols, eliminating hidden state coupling while preserving public facade compatibility (`tests/test_c0_facade_contract.py`).
-- **Single-Process 3-Slot Sparse MoE + `InferenceQueue` vs. Multi-Process Models:** One `llama-server` process (`Qwen3-30B-A3B-Q4_K_M`, `24,576` unified `q8_0` KV across 3 slots) avoids duplicate CUDA contexts and fits `< 23.0 GiB` on a desktop RTX 4090. *Failure Mode & Mitigation:* Concurrent slots exceeding `24,576` tokens trigger HTTP 500, and client SSE close (`< 1 ms`) precedes server slot idle (`15–56 ms`); `InferenceQueue` enforces prefix-aware endpoint/slot budgets and polls `GET /slots` before releasing reservations (quarantining timed-out slots).
-- **Two-Pass Assistant-Prefilled Thinking Cap + Discriminated-Union GBNF:** Works around `llama-server`'s token-1 `json_schema` vs. `<think>` collision and `continue_final_message` + `response_format` HTTP 400 rejection while structurally omitting `streamable_reply` from `ExecuteToolsOutput`. *Trade-off:* Adds one local `/apply-template` + `/completion` round-trip on thinking turns, amortized by same-slot KV prefix reuse.
+- **Generic `PriorityResourceAllocator` + Dynamic Pooled Unified-KV Scheduling vs. Static Slot Pinning:** `PriorityResourceAllocator` (`src/cat_ai/runtime/resource_allocator.py`) is domain-agnostic over discrete `UnitPoolSpec`s and scalar `ScalarPoolSpec`s (usable for future VRAM/compute pools without LLM-specific imports), while `InferenceQueue` acts strictly as a thin LLM adapter with zero shadow admission state. One `llama-server` process—either default `Qwen3-30B-A3B-Q4_K_M` (`24,576` unified `q8_0` KV across 3 slots) or optional `profile_a_4090_glimmer` (`Muse-Glimmer-1.5-30B` + `DFlash-2` speculative decoding, `131,072` unified `q4_1` hybrid SWA+Global KV across 3 slots), both with `--cache-ram 0 --no-context-shift`—avoids duplicate CUDA contexts and lets Executive or Workers expand into idle KV headroom (`up to 19,500` / `49,152` input tokens) rather than being clipped by fixed worst-case ceilings. *Failure Modes & Mitigations:* (1) Timed-out `POST /slots/:id?action=erase` or `/slots` probes fence the slot into `Quarantined` (`ambiguous_remote_op`) until terminal/idle+erased or backend restart (`P2-C1`); (2) warm replacement of a larger cached footprint charges transition-peak `max(old, new)` unless cold-erased first or empirically proven in-place (`proven_inplace_peak_bound`), and reported server occupancy exceeding a grant halts further admission fail-closed (`P2-C2`); (3) `legacy_pinned` remains available as a safety-preserving fixed-slot rollback running over the exact same hardened lifecycle, invalidation, and interruption engine. *Telemetry Privacy:* Allocation telemetry honors turn/batch `CapturePolicy` (`NO_STORE` emits zero durable rows) and labels unverified backend states `"unknown"`.
+- **Two-Pass Assistant-Prefilled Thinking Cap + Multi-Template Support + Discriminated-Union GBNF:** Works around `llama-server`'s token-1 `json_schema` vs. `<think>` collision while structurally omitting `streamable_reply` from `ExecuteToolsOutput`. Supports both Qwen3 ChatML `<think>...</think>\n\n` and Muse Spark Open (`Muse-Glimmer-1.5`) native channels: non-thinking Muse calls stay on `/v1/chat/completions` with `continue_final_message="content"` + `add_generation_prompt=False` (preserving `message_spans` SWA context checkpointing at the last user message for ~85% prefix reuse while landing token 1 directly on `S`/`N`/`E` or JSON schema), and thinking-capped Pass 2 prefills sanitized `to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>` with iterative control-token stripping and `<|`/`<image>`/`<video>` escaping. *Trade-off:* Adds one local `/apply-template` + `/completion` round-trip on thinking turns, amortized by same-slot KV prefix reuse.
 - **Deterministic `InformationLabel` Lattice & Separated Lineage (`derivation_edges` vs. `trace_context_events`):** Enforces confidentiality, taint, and expiry in Python across RAM and SQLite and isolates commitments in `build_restricted_commitment_bundle` so ambient bystander turns in the 8-turn window never become false deletion parents of unrelated owner commitments (`P3`).
 - **Single SQLite WAL Store (`SCHEMA_VERSION = 7`) + Zero-VRAM CPU ONNX Embeddings:** Enables atomic single-transaction `claim_action_for_execution`, `purge_events`, and `sweep_expired_retention` with `secure_delete=ON` and WAL truncation while `FastEmbedProvider` (`CPUExecutionProvider`, `cuda=False`) consumes `0.00 GiB` GPU VRAM. *Constraints:* Single write lock forbids LLM/network I/O inside write transactions; `sqlite-vec` `TEXT PRIMARY KEY` tables require explicit `DELETE` + `INSERT` rather than `INSERT OR REPLACE`.
 - **Disjoint Prefix-Cached Fast MCPs vs. Quarantined Slot 2 Workers:** Canonical `personal` + `home` schemas keep Slot 1's prefix 100% cache-invariant, while `web_research` (offline-first + pinned-IP SSRF transport) and `dev_tools` (workspace-jailed + linear-time `google-re2`) run exclusively on Slot 2 with zero access to write MCPs or SQLite.
@@ -309,30 +309,58 @@ $$\text{KV Bytes / Token} = 2 \times L \times n_{\text{kv}} \times d_{\text{head
 
 *(In `llama.cpp`, `q8_0` uses 34 bytes per 32 elements = `1.0625 B/elem`; `fp16` = `2.0 B/elem`.)*
 
-| Candidate Model | Architecture ($L \times n_{\text{kv}} \times d_{\text{head}}$) | Weights (`Q4_K_M`, GiB) | Approx. Decode (4090) | KV / Token (`q8_0`) | Total KV @ 32k | Total KV @ 48k |
+| Candidate Model | Architecture ($L \times n_{\text{kv}} \times d_{\text{head}}$) | Weights (GiB) | Approx. Decode (4090) | KV / Token | Total KV @ 32k | Total KV @ 48k / 128k |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`Qwen3-4B-Instruct`** (dense) | $36 \times 8 \times 128$ | ~2.33–2.50 GiB | ~150–200 tok/s | ~76.5 KiB | ~2.39 GiB | ~3.59 GiB |
-| **`Qwen3-30B-A3B`** (MoE, 3B active) | $48 \times 4 \times 128$ | **17.28 GiB** | **~120–180 tok/s** | **~51.0 KiB** | **~1.60 GiB** | **~2.39 GiB** |
-| **Dense ~32B** (`Qwen2.5/3-32B`) | $64 \times 8 \times 128$ | ~17.20–18.50 GiB | ~35–45 tok/s | ~136.0 KiB | ~4.25 GiB | ~6.38 GiB |
+| **`Qwen3-4B-Instruct`** (dense) | $36 \times 8 \times 128$ | ~2.33–2.50 GiB (`Q4_K_M`) | ~150–200 tok/s | ~76.5 KiB (`q8_0`) | ~2.39 GiB | ~3.59 GiB (48k) |
+| **`Qwen3-30B-A3B`** (MoE, 3B active) | $48 \times 4 \times 128$ | **17.28 GiB** (`Q4_K_M`) | **~120–180 tok/s** | **~51.0 KiB** (`q8_0`) | **~1.60 GiB** | **~2.39 GiB** (48k) |
+| **`Muse-Glimmer-1.5-30B` + `DFlash-2`** (hybrid SWA+Global dense + 5-layer drafter) | $39\text{ SWA}_{2048} + 13\text{ Global} \times 2 \times 128$ | **16.73 GiB** target + **1.75 GiB** DFlash (`INT4-Q4_K`) | **~135–304 tok/s** (DFlash `n_max=15`) | **~4.16 KiB** global (`q4_1`) | ~0.15 GiB | **~0.59 GiB** (128k / `131,072`) |
+| **Dense ~32B** (`Qwen2.5/3-32B`) | $64 \times 8 \times 128$ | ~17.20–18.50 GiB (`Q4_K_M`) | ~35–45 tok/s | ~136.0 KiB (`q8_0`) | ~4.25 GiB | ~6.38 GiB (48k) |
 
-### 6.2 Hardware Profiles & Pinned Slot Layout (`config/models.yaml`)
+### 6.2 Hardware Profiles, Dynamic Pooled Scheduler & Conditional Guarantees (`config/models.yaml`)
 
-#### Profile A (Default) — Single RTX 4090 (`24.00 GiB`), Single-Process MoE
+#### Profile A-MoE (`profile_a_4090_moe`) — Single RTX 4090 (`24.00 GiB`), Single-Process Dynamic Pooled MoE
 
 | Component | Desktop 4090 (Measured) | Headless / iGPU Display 4090 | Notes |
 | :--- | :--- | :--- | :--- |
 | `Qwen3-30B-A3B-Q4_K_M` weights | **17.28 GiB** | **17.28 GiB** | `--gpu-layers 99` (100% GPU offload; native `n_ctx_train = 40960`) |
-| Unified KV cache (`q8_0`, ~51 KiB/tok) | **1.20 GiB** (`-c 24576`) | **1.60–2.00 GiB** (`-c 32768–40960`) | `--kv-unified --kv-unified-per-slot 16384` shared across 3 slots |
+| Unified KV cache (`q8_0`, ~51 KiB/tok) | **1.20 GiB** (`-c 24576`) | **1.60–2.00 GiB** (`-c 32768–40960`) | `--kv-unified --cache-ram 0 --no-context-shift` (`kv_unified_per_slot: null` in `dynamic_pooled`) |
 | CUDA context + compute scratchpad | ~0.40–0.80 GiB | ~0.40–0.80 GiB | Single process avoids duplicate CUDA contexts |
 | Desktop compositor / IDE (when display on 4090) | ~2.5–4.0 GiB | ~0.00 GiB | Desktop headroom motivates `ctx_size: 24576` default |
 | CPU Embedder (`BAAI/bge-small-en-v1.5` ONNX) | **0.00 GiB** | **0.00 GiB** | ~150 MiB system RAM (`CPUExecutionProvider`, `cuda=False`) |
-| **Measured Peak VRAM** | **21.51–22.87 GiB** (`< 23.0 GiB` gate) | **~19.7–20.1 GiB** | Verified live via `tools/live_gate.sh` & `cat-ai-probes` |
+| **Measured Peak VRAM** | **21.51–22.87 GiB** (`< 23.0 GiB` gate) | **~19.7–20.1 GiB** | Verified via `tools/live_gate.sh` & `cat-ai-probes` |
 
-| `id_slot` | Dedicated Role(s) | Priority & Cache / Budget Discipline |
+| Cognitive Role | `SchedulingClass` & Priority | Preferred Slot & Failover | Elastic Input Bounds (`min` -> `policy_max`) & Cache Discipline |
+| :--- | :--- | :--- | :--- |
+| **`perception_micro` + `perception_full`** | `PERCEPTION` (`10`) | Soft affinity `slot 0`; fails over to any healthy slot if `0` is quarantined | Protected reserve: `1` slot + `2,560` KV tokens. Compact Stage 1 (`min 1,024`, `policy_max 4,096`); Stage 2 (`policy_max 8,192`) suffix-extends the exact assigned `slot_res.id_slot`. |
+| **`executive`** | `EXECUTIVE` (`18` continuation/receipt/escalation, `20` Pass 1, `22` worker re-entry / private watch) | Soft affinity `slot 1`; multi-stream turns may run concurrently across 2 slots while Perception reserve holds | Unified `EXECUTIVE` class reserve (`1` slot + `5,632` KV tokens shared across `18/20/22` without double-withholding). `min_input_tokens: 3,072`, `policy_max_input_tokens: 19,500`, `max_tokens: 1,536`, `thinking_budgets: {trivial: 0, tool_simple: 256, complex: 768}`. Steps down thinking cap on degraded pool headroom; `prefer_full` on Pass-2 recall escalation. |
+| **`worker_research` / `worker_coding`** | `WORKER` (`30`) | Soft affinity `slot 2`; any non-reserved free slot | `preempt_policy="graceful_yield"`, `wipe_on_release=True`. `min 2,048`, `policy_max: 14,700` (research) / `13,200` (coding). Only `SCHEDULER_PREEMPT` retries inference rounds (`<= 3`, zero tool replay). |
+| **`consolidator`** | `CONSOLIDATION` (`40`) | Soft affinity `slot 2`; idle background only | `preempt_policy="hard_abort"`, `wipe_on_release=True`. `min 1,536`, `policy_max: 12,000` (`5..10` event micro-batches). Preempted immediately by foreground/worker work with confirmed release + erase. |
+
+> [!NOTE]
+> **Truthful Conditional Guarantees & Scope Boundaries:**
+> 1. **Healthy-Capacity Conditional Reserves:** Perception (`1` slot / `2,560` tokens) and Executive (`1` slot / `5,632` tokens) admission reserves hold **subject to healthy unquarantined capacity**; when slots enter `Quarantined` (`ambiguous_remote_op`), degraded pools reduce availability fail-closed rather than fabricating headroom, and reclamation latency from `Cached`/`Evicting`/`Releasing` slots is tracked separately from immediately `Available` slots.
+> 2. **Logical Cache Isolation (Not Physical VRAM Shredding):** `LlamaServerClient.erase_slot` issues `POST /slots/:id?action=erase` and, when `llama-server` explicitly returns HTTP `501` because `--slot-save-path` is intentionally disabled (RAM-only KV invariant), executes a serialized RAM-only 1-token wipe (`POST /completion` with `prompt="."`, `n_predict=0`, `id_slot=N`, `cache_prompt=False`), still failing closed into quarantine on any non-`501` error or wipe failure. Together with `--cache-ram 0`, this enforces logical server-confirmed KV erasure (`cache_n == 0` verified live in `8.1 ms`) and prevents host-RAM KV snapshot resurrection; it does **not** claim physical GPU VRAM block-level zeroization/shredding.
+> 3. **Practical Anti-Nesting Guard (Not Universal Deadlock Proof):** `PriorityResourceAllocator` rejects same-task re-entrant lease acquisition and explicit parent-awaiting-child lease cycles (`NestedLeaseAcquisitionError`) without blocking fire-and-forget worker submission, but does **not** prove freedom from arbitrary cross-subsystem lock cycles outside the allocator.
+> 4. **Workload-Dependent GPU Latency & Live Gate Verification:** Single-GPU prefill/decode latency varies with active peer workloads. Measured live on RTX 4090 (`llama-server` build `12977`):
+>    - **`profile_a_4090_moe` (`Qwen3-30B-A3B`):** `39.47 / 40.94 ms` Stage 1 p50/p95 under `slot2_contention`, `147.84 / 465.69 ms` under concurrent `20,276`-token prefill + decode, `22,006`-token post-erase prefill, `0` HTTP 500s, `19.27 GiB` peak VRAM (`< 23.0 GiB`).
+>    - **`profile_a_4090_glimmer` (`Muse-Glimmer-1.5-30B` + `DFlash-2`):** `20.26 GiB` peak VRAM (`< 23.0 GiB`), `131,072` unified KV across 3 slots, `135–289 tok/s` constrained JSON decode (up to `304 tok/s` reasoning), `221.3 / 229.4 ms` Stage 1 p50/p95 under `slot2_contention`, `76.6 ms` server-confirmed preemption (`0` quarantines), `18,823 == 18,823` exact token match, `20,410`-token post-erase prefill, `0` HTTP 500s. Because Glimmer is dense 30B on prefill (`~2,200 tok/s` vs. Qwen3 MoE's 3B active `~5,800 tok/s`), `batch_size: 512` bounds chunking and concurrent Stage 1 during an active 18.8k-token dense prefill measures `442.7 / 723.9 ms` p50/p95 (vs. `133.7 / 152.0 ms` p50/p95 ambient).
+>    - `ServerLaunchConfig.proven_inplace_peak_bound` defaults conservatively to `false` for unverified servers and is set to `true` in `config/models.yaml` for the live-verified RTX 4090 profiles (`warm_replace_10k_to_4k_ok=true`, `0` HTTP 500s on build `12977`).
+> 5. **Safety-Preserving Rollback (`legacy_pinned`):** Setting `scheduler_mode: "legacy_pinned"` and `kv_unified_per_slot: 16384` (followed by draining active leases and a controlled `llama-server` restart) reverts allocation to fixed slots/caps while keeping the hardened backend-confirmed lifecycle, `ambiguous_remote_op` fencing, 5-checkpoint `ContextValidationStamp`, and typed `InterruptionCause` engine intact.
+
+#### Profile A-Glimmer (`profile_a_4090_glimmer`, Default) — Single RTX 4090 (`24.00 GiB`), `Muse-Glimmer-1.5-30B` + `DFlash-2`
+
+Active default in `config/models.yaml` (override back to Qwen3 via `--profile profile_a_4090_moe` or `CAT_AI_PROFILE=profile_a_4090_moe`):
+
+| Component | Measured RTX 4090 | Notes |
 | :--- | :--- | :--- |
-| **`id_slot = 0`** | `perception_micro` + `perception_full` | `PRIORITY_PERCEPTION = 10`. Static rules + few-shot examples placed **before** mutable `AttentionAgenda` + 8-turn window (`80.3–86.1%` measured prefix hit rate). Single `slot_session` spans Stage 1 -> suffix-extended Stage 2 within one security context (`35.90 / 36.83 ms` p50/p95 under Slot 1+2 load). |
-| **`id_slot = 1`** | `executive` | `PRIORITY_EXECUTIVE = 20`. Fixed canonical prefix (`persona + personal + home` tool specs); `max_input_tokens: 6500`, `max_tokens: 1536`, `thinking_budgets: {trivial: 0, tool_simple: 256, complex: 768}`. Reservation held across both passes of the thinking-cap sequence. |
-| **`id_slot = 2`** | `worker_research`, `worker_coding`, `consolidator` | Shared mutexed slot: `PRIORITY_WORKER = 30` (`max_input_tokens: 10000` research / `9500` coding) preempts `PRIORITY_CONSOLIDATION = 40` (`max_input_tokens: 6000`, `5..10` event batches) via SSE abort + `/slots` release check. |
+| `Muse-Glimmer-1.5-30B` weights (`Mix-18G`) | **16.73 GiB** | `--gpu-layers 999`, `52` layers (`39` SWA `2048` + `13` global, `2` KV heads, `1M` native ctx) |
+| `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K` drafter | **1.75 GiB** | `--spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-sampling probabilistic --n-gpu-layers-draft 999` (`5` SWA layers, constant KV) |
+| Unified KV cache (`q4_1`, `~4.16 KiB/tok` global) | **~0.59 GiB** (`-c 131072`) | `--kv-unified --cache-ram 0 --no-context-shift --batch-size 512 --ubatch-size 512`; elastic ceilings: Executive `49,152`, Workers `32,768`, Consolidator `24,576` |
+| CUDA context + desktop baseline + CPU embedder | ~1.19 GiB | `FastEmbedProvider` stays `0.00 GiB` VRAM |
+| **Measured Peak VRAM** | **20.26 GiB** (`< 23.0 GiB` gate) | `20.14 GiB` loaded in `4s`; `20.26 GiB` peak across all 6 probes + eval |
+
+- **Calibrated Stage 1 Thresholds (`config/salience.yaml` -> `profile_thresholds.profile_a_4090_glimmer`):** Auto-applied by `load_config` (`engage_min_prob: 0.90`, `note_min_prob: 0.35`, `min_candidate_mass: 0.50`, `proactive_cooldown_sec: 30`), tuned strictly on `--split calibration` (`0/117` FP, `0/43` FN, `5/5` note recall, `2/2` AttentionAgenda catches, `0` private leaks, `133.7 / 152.0 ms` p50/p95, `0.849` mean prefix cache hit ratio). Blind held-out aggregate `--split test` verification: `0/143` FP (`0.0 [0.0, 2.62]`), `3/29` FN (`0.1034`), `8/9` note recall, `0` private leaks, `0` low-mass fallbacks, `129.8 / 164.5 ms` p50/p95 (`0.846` cache hit ratio).
+- **Sampling Discipline:** `presence_penalty: 1.0` is applied per-role on `executive`, `worker_research`, `worker_coding`, and `consolidator` (never server-globally) so `perception_micro` pre-sampling `S`/`N`/`E` logprobs remain undistorted.
 
 #### Profile B (Optional Dual-GPU Upgrade) — RTX 4090 + Secondary Perception GPU
 
@@ -340,10 +368,11 @@ $$\text{KV Bytes / Token} = 2 \times L \times n_{\text{kv}} \times d_{\text{head
 - **GPU 1 (`:8081`, `CUDA_VISIBLE_DEVICES=1`, e.g., RTX 2080 Super 8 GiB or RTX 3060 12 GiB):** Dedicated `Qwen3-4B-Instruct` (`id_slot = 0`, ~3.4–3.6 GiB total) + future `faster-whisper` / TTS.
 - **Mandatory Recalibration Rule:** Switching Stage 1 from `Qwen3-30B-A3B` to `Qwen3-4B-Instruct` alters token logprob distributions; `config/salience.yaml` Stage 1 thresholds **must** be recalibrated on the calibration split via `cat-ai-eval` before deployment.
 
-### 6.3 `llama-server` Launch Template & Seven Verification Probes (`src/cat_ai/probes/runner.py`)
+### 6.3 `llama-server` Launch Template & Eight Verification Probes (`src/cat_ai/probes/runner.py`)
 
 ```bash
 # Generated programmatically by ServerLaunchConfig.build_command() in src/cat_ai/config.py
+# Profile A (scheduler_mode: "dynamic_pooled", kv_unified_per_slot: null)
 llama-server \
   -m ./models/Qwen3-30B-A3B-Q4_K_M.gguf \
   --alias qwen3-30b-a3b \
@@ -351,21 +380,48 @@ llama-server \
   --gpu-layers 99 \
   --ctx-size 24576 \
   --parallel 3 \
-  --kv-unified --kv-unified-per-slot 16384 \
+  --kv-unified \
+  --cache-ram 0 \
+  --no-context-shift \
   --flash-attn on \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --reasoning-format deepseek
+
+# Profile A-Glimmer (profile_a_4090_glimmer: Muse-Glimmer-1.5-30B + DFlash-2)
+llama-server \
+  -m /home/natalie/homellm/models/Muse-Glimmer-1.5-30B-abliterated-Mix-18G.gguf \
+  --alias muse-glimmer-30b \
+  --host 127.0.0.1 --port 8080 \
+  --gpu-layers 999 \
+  --ctx-size 131072 \
+  --parallel 3 \
+  --flash-attn on \
+  --cache-type-k q4_1 --cache-type-v q4_1 \
+  --reasoning-format auto \
+  --kv-unified \
+  --cache-ram 0 \
+  --no-context-shift \
+  --jinja \
+  --batch-size 512 --ubatch-size 512 \
+  --reasoning-effort medium \
+  --temperature 1.0 --top-k 64 --top-p 0.95 \
+  --model-draft /home/natalie/homellm/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --spec-type draft-dflash \
+  --spec-draft-n-max 15 \
+  --n-gpu-layers-draft 999 \
+  --spec-draft-sampling probabilistic
 ```
 
-*(Privacy invariant: `slot_save_path` is `null` / `--slot-save-path` omitted so raw KV caches never touch disk.)*
+*(Privacy invariants: `slot_save_path` is `null` / `--slot-save-path` omitted so raw KV caches never touch disk; `--cache-ram 0` disables secondary host-RAM KV snapshots; `--no-context-shift` rejects silent mid-request context truncation.)*
 
-1. **`vram`:** Verifies `nvidia-smi` binary GiB (`< 23.0 GiB` gate), `/slots` topology, and `--kv-unified --kv-unified-per-slot 16384`.
+1. **`vram`:** Verifies `nvidia-smi` binary GiB (`< 23.0 GiB` gate), `/slots` topology, and unified-KV slot capacity (`n_ctx_slot == 24576` in `dynamic_pooled`, or `16384` in `legacy_pinned`).
 2. **`logprobs`:** Confirms `S`, `N`, `E` tokenize as single BPE tokens and measures real Stage 1 pre-sampling logprobs (`temperature=1.0`) and `candidate_mass`.
 3. **`prefix`:** Measures Slot 0 Stage 1 -> Stage 2 suffix-extension KV cache hit rate and `FullParseLLMOutput` schema validity.
 4. **`thinking`:** Verifies `enable_thinking=false`, reproduces token-1 `<think>`+`json_schema` collision, and validates the unified 2-pass `/apply-template` + `/completion` thinking-cap path (both capped and uncapped).
 5. **`contention`:** Runs 50 real `build_stage1_messages()` calls on Slot 0 while Slots 1 & 2 decode (`p50`, `p95`, `max`, cache hit ratio) plus SSE abort-to-slot-release latency.
 6. **`kv_pool`:** Exercises concurrent Slot 0 + Slot 1 + Slot 2 inside the `24,576` unified pool plus over-budget saturation behavior.
-7. **`slot2_contention` (Phase 2 `P2-10`):** Validates real `InferenceQueue` 3-slot admission, Slot 2 `PRIORITY_CONSOLIDATION` preemption by `PRIORITY_WORKER` with `/slots` release confirmation, and `0.00 GiB` GPU VRAM coexistence with loaded CPU `FastEmbedProvider`.
+7. **`slot2_contention` (Phase 2 `P2-10`):** Validates real `InferenceQueue` 3-slot admission, `PRIORITY_CONSOLIDATION` preemption by `PRIORITY_WORKER` with `/slots` release confirmation, and `0.00 GiB` GPU VRAM coexistence with loaded CPU `FastEmbedProvider`.
+8. **`dynamic_context` (Dynamic Pooled Gate):** Empirically verifies on the live `llama-server` build: `POST /slots/:id?action=erase` confirmation + `n_ctx_slot == 24576`, `> 18k`-token single-slot prefill + decode, confirmed erase followed by `20k`-token prefill, strict `/apply-template` + `/tokenize` alignment, `--no-context-shift` overflow enforcement, and Stage 1 latency under dynamic background prefill/decode (reporting free-slot vs. reclaimed-slot latency separately).
 
 ---
 
@@ -871,7 +927,7 @@ stateDiagram-v2
 | **Premature or passive/sentence-start false action claims** | Streams *"The front door is now unlocked"* without verified receipts | `ExecuteToolsOutput` omits `streamable_reply` in GBNF; `detect_ungrounded_action_claim` / `detect_ungrounded_receipt_claim` catch active, passive, and sentence-start claims across all turns. |
 | **Action timeout ambiguity & post-deletion late receipts** | Device mutated before timeout, or late receipt resurrects erased secret | Write-ahead `OUTCOME_UNKNOWN` + `reconciliation_hint` read-back; Decision 2 safety stubs keep zero arguments/receipts and block late-receipt secret reinsertion. |
 | **Queued reminder loss on `SpeechStop` or restart** | `SpeechStop` marks due reminder delivered without output, or fenced reminder fires | `SpeechStop` decoupled from `pending -> due -> delivered` (`delivery_id`); text-sink fallback; startup & `resume_stream_playback` recovery with fence/label revalidation. |
-| **Slot overlap or KV overflow on abort/saturation** | Aborted SSE still decodes on `llama-server` or concurrent slots exceed `24,576` KV | `InferenceQueue` tracks prefix-aware endpoint/slot KV reservations, enforces 4-boundary abort, and polls `GET /slots` until idle (quarantining timed-out slots). |
+| **Slot overlap, delayed remote erase, or KV overflow on abort/saturation** | Aborted SSE still decodes, timed-out `erase_slot` wipes a new occupant, or concurrent slots exceed `24,576` KV | `PriorityResourceAllocator` + `InferenceQueue` enforce single-charge conservation, transition-peak replacement (`max(old, new)` or confirmed erase), fail-closed admission halt on `reported_occupancy > grant`, `ambiguous_remote_op` quarantine fencing (`P2-C1`), strict live `/apply-template` + `/tokenize` admission (`P2-H1`), 5-checkpoint `ContextValidationStamp` invalidation (`P2-C4`), and `/slots` + `POST /slots/:id?action=erase` confirmation. |
 | **Crash loses confirmations, goals, watches, or entities** | Process restart orphans active commitments | All 19 relational + 4 virtual tables persist transactionally in one SQLite WAL database and reload in `CognitiveEngine.start()`. |
 | **Deletion leaks via traces, vectors, WAL, or edges** | Forgotten secret survives in traces, `vec0` embeddings, or `.db-wal` | Reference-counted `_FenceClaim` + fixed-point closure across relational/FTS5/`vec0` + edge/anchor GC + `secure_delete=ON` + verified `wal_checkpoint(TRUNCATE)`. |
 

@@ -956,14 +956,22 @@ class ConsolidationDaemon:
 
     def _admitted_prompt_token_budget(self) -> int:
         thinking = self._role_config.reserved_thinking_tokens()
-        role_budget = self._role_config.effective_input_budget(
-            self._server_config,
-            template_overhead_tokens=_TEMPLATE_OVERHEAD_TOKENS,
-        )
         queue_cap = min(self._inference_queue.per_slot_limit, self._inference_queue.ctx_size)
         queue_max_prompt = max(
             queue_cap - self._role_config.max_tokens - thinking - _TEMPLATE_OVERHEAD_TOKENS,
             1,
+        )
+        if self._inference_queue.scheduler_mode == "dynamic_pooled":
+            plan = self._inference_queue.plan_input_budget(
+                priority=PRIORITY_CONSOLIDATION,
+                role=self._role_config,
+                thinking_tokens=thinking,
+                template_overhead=_TEMPLATE_OVERHEAD_TOKENS,
+            )
+            return min(max(plan.recommended_input_tokens, plan.min_input_tokens), queue_max_prompt)
+        role_budget = self._role_config.effective_input_budget(
+            self._server_config,
+            template_overhead_tokens=_TEMPLATE_OVERHEAD_TOKENS,
         )
         if role_budget is None:
             return queue_max_prompt
@@ -2315,31 +2323,119 @@ class ConsolidationDaemon:
             existing_belief_hints=existing_hints,
             admitted_prompt_tokens=admitted_prompt_tokens,
         )
+        if not self._client.is_mock_transport:
+            pass2_suffix = "\n[Thinking budget reached.]\n</think>\n\n" if thinking_tokens > 0 else ""
+            try:
+                exact_toks, _ = await self._client.count_rendered_tokens_strict(
+                    messages=messages,
+                    add_generation_prompt=True,
+                    enable_thinking=(thinking_tokens > 0),
+                    reasoning_effort=self._role_config.reasoning_effort,
+                    extra_suffix=pass2_suffix,
+                    timeout_sec=min(self._role_config.timeout_sec, 10.0),
+                    abort_event=batch_abort,
+                    allow_mock_fallback=False,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed into transient defer on live tokenizer error
+                logger.warning("ConsolidationDaemon live tokenization unavailable: %s", exc)
+                return _SingleBatchOutcome(transient_error=True)
+            prompt_tokens = min(max(exact_toks, 1), admitted_prompt_tokens)
+            if exact_toks > admitted_prompt_tokens:
+                tight = max(int(admitted_prompt_tokens * (admitted_prompt_tokens / exact_toks) * 0.90), 256)
+                messages, prompt_tokens = self._build_budgeted_prompt(
+                    partition_key=partition_key,
+                    batch_events=batch_events,
+                    existing_belief_hints=existing_hints,
+                    admitted_prompt_tokens=tight,
+                )
+                try:
+                    exact_toks2, _ = await self._client.count_rendered_tokens_strict(
+                        messages=messages,
+                        add_generation_prompt=True,
+                        enable_thinking=(thinking_tokens > 0),
+                        reasoning_effort=self._role_config.reasoning_effort,
+                        extra_suffix=pass2_suffix,
+                        timeout_sec=min(self._role_config.timeout_sec, 10.0),
+                        abort_event=batch_abort,
+                        allow_mock_fallback=False,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed on tokenizer error
+                    logger.warning("ConsolidationDaemon live re-tokenization failed: %s", exc)
+                    return _SingleBatchOutcome(transient_error=True)
+                if exact_toks2 > admitted_prompt_tokens:
+                    return _SingleBatchOutcome(transient_error=True)
+                prompt_tokens = max(exact_toks2, 1)
 
-        # Acquire Slot 2 via InferenceQueue (PRIORITY_CONSOLIDATION = 40, preemptible)
+        cons_stamp = self._inference_queue.stamp_context(
+            stream_id=partition_key[0],
+            audience_revision=1,
+            capture_policy=batch_capture_policy.value,
+            allowed_scopes=partition_key[1],
+            source_dependency_ids=batch_event_ids,
+            assembled_at_utc=effective_now,
+        )
+        cons_validator = self._inference_queue.build_context_validator(
+            cons_stamp,
+            is_fenced=self._privacy.any_parent_fenced,
+        )
+        pinned_slot = self._role_config.effective_pinned_slot(self._inference_queue.scheduler_mode)
+        preferred_slot = self._role_config.effective_preferred_slot
+        min_prompt_arg: int | None = (
+            min(max(self._role_config.min_input_tokens, 256), prompt_tokens)
+            if self._inference_queue.scheduler_mode == "dynamic_pooled"
+            else None
+        )
+
+        # Acquire slot via InferenceQueue (PRIORITY_CONSOLIDATION = 40, hard_abort preemptible)
         try:
             async with self._inference_queue.slot_session(
-                id_slot=self._role_config.id_slot,
+                id_slot=pinned_slot,
+                preferred_slot=preferred_slot,
                 priority=PRIORITY_CONSOLIDATION,
                 prompt_tokens=prompt_tokens,
+                min_prompt_tokens=min_prompt_arg,
                 output_tokens=self._role_config.max_tokens,
                 thinking_tokens=thinking_tokens,
                 template_overhead=_TEMPLATE_OVERHEAD_TOKENS,
                 prefix_key="consolidator:slot2",
                 abort_event=batch_abort,
                 preempt_lower_priority=False,
+                preempt_policy="hard_abort",
                 timeout_sec=self._role_config.timeout_sec,
                 resident_tokens_on_release=0,
+                wipe_on_release=True,
+                context_stamp=cons_stamp,
+                validate_context=cons_validator,
+                telemetry_persistable=(batch_capture_policy != CapturePolicy.NO_STORE),
+                requester=f"consolidator:{partition_key[0]}",
             ) as slot_res:
+                if (
+                    slot_res.granted_prompt_tokens > 0
+                    and slot_res.granted_prompt_tokens < prompt_tokens
+                ):
+                    messages, _ = self._build_budgeted_prompt(
+                        partition_key=partition_key,
+                        batch_events=batch_events,
+                        existing_belief_hints=existing_hints,
+                        admitted_prompt_tokens=slot_res.granted_prompt_tokens,
+                    )
+                self._inference_queue.mark_reservation_active(slot_res)
+
+                def _cons_checkpoint4() -> None:
+                    c4 = cons_validator()
+                    if c4 is not None and slot_res.lease is not None:
+                        slot_res.lease.record_interruption(c4)
+
                 t_call = time.perf_counter()
                 try:
                     completion = await self._client.chat_complete_with_thinking_cap(
                         messages=messages,
                         thinking_cap_tokens=thinking_tokens,
                         model=self._role_config.model,
-                        id_slot=self._role_config.id_slot,
+                        id_slot=slot_res.id_slot,
                         max_tokens=self._role_config.max_tokens,
                         temperature=self._role_config.temperature,
+                        reasoning_effort=self._role_config.reasoning_effort,
                         response_format={
                             "type": "json_schema",
                             "json_schema": {
@@ -2350,6 +2446,8 @@ class ConsolidationDaemon:
                         },
                         abort_event=slot_res.abort_event,
                         timeout_sec=self._role_config.timeout_sec,
+                        on_before_pass2=_cons_checkpoint4,
+                        extra_params=self._role_config.sampling_extra_params() or None,
                     )
                 except (httpx.HTTPError, TimeoutError) as exc:
                     close_ms = (time.perf_counter() - t_call) * 1000.0
@@ -2358,6 +2456,7 @@ class ConsolidationDaemon:
                         aborted=True,
                         resident_tokens=0,
                         client_close_ms=close_ms,
+                        wipe_on_release=True,
                     )
                     if batch_abort.is_set() or slot_res.abort_event.is_set():
                         return _SingleBatchOutcome(aborted_by_preemption=True)
@@ -2376,14 +2475,19 @@ class ConsolidationDaemon:
                         aborted=True,
                         resident_tokens=0,
                         client_close_ms=close_ms,
+                        wipe_on_release=True,
                     )
                     return _SingleBatchOutcome(aborted_by_preemption=True)
 
+                self._inference_queue.report_completion_occupancy(
+                    slot_res, timings=completion.timings
+                )
                 # Never retain resident KV cache across security-partitioned batches
                 self._inference_queue.set_release_hint(
                     slot_res,
                     aborted=False,
                     resident_tokens=0,
+                    wipe_on_release=True,
                 )
         except ReservationAbortedError:
             return _SingleBatchOutcome(aborted_by_preemption=True)

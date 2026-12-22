@@ -1515,12 +1515,14 @@ async def test_pass5_medium1_forget_candidate_does_not_linger_in_ram_on_stage1_s
         turns = engine.world_state.get_recent_turns("room:living_room", limit=20, include_expired=True)
         assert all(canary_s not in t.content for t in turns)
 
-        # 2. Forget candidate hits quarantined Slot 0 (Stage 2 abort/error) -> MUST NOT linger in RAM!
-        engine.inference_queue._quarantined_slots.add(0)
+        # 2. Forget candidate hits all slots quarantined (Stage 2 abort/error) -> MUST NOT linger in RAM!
+        for s_id in range(engine.inference_queue.parallel_slots):
+            engine.inference_queue.quarantine_slot(s_id)
         res_q = await engine.handle_percept(
             _percept("bob", f"@cat erase {canary_abort}", mention=True, offset_sec=1)
         )
-        engine.inference_queue._quarantined_slots.discard(0)
+        for s_id in range(engine.inference_queue.parallel_slots):
+            engine.inference_queue.clear_quarantine(s_id)
         assert res_q is None
         turns_after = engine.world_state.get_recent_turns(
             "room:living_room", limit=20, include_expired=True
@@ -1950,21 +1952,25 @@ async def test_pass5_medium5_oversized_percept_and_quarantined_slots_degrade_gra
         # Slot 0 prompt was genuinely truncated below raw 50k!
         assert prompts and len(prompts[0]) < 45_000
 
-        # 2. Quarantined Slot 0 -> degrades cleanly to None without raising SlotQuarantinedError!
-        engine.inference_queue._quarantined_slots.add(0)
+        # 2. All slots quarantined -> Perception degrades cleanly to None without raising SlotQuarantinedError!
+        for s_id in range(engine.inference_queue.parallel_slots):
+            engine.inference_queue.quarantine_slot(s_id)
         out_q0 = await engine.handle_percept(
-            _percept("alice", "@cat hello while slot 0 quarantined", mention=True, offset_sec=1)
+            _percept("alice", "@cat hello while all slots quarantined", mention=True, offset_sec=1)
         )
         assert out_q0 is None
-        engine.inference_queue._quarantined_slots.discard(0)
+        for s_id in range(engine.inference_queue.parallel_slots):
+            engine.inference_queue.clear_quarantine(s_id)
 
-        # 3. Quarantined Slot 1 -> degrades cleanly to ObserveOnly/None without raising SlotQuarantinedError!
-        engine.inference_queue._quarantined_slots.add(1)
+        # 3. Legacy pinned Slot 1 quarantined -> Stage 2 runs on Slot 0, Slot 1 degrades cleanly!
+        engine.inference_queue.scheduler_mode = "legacy_pinned"
+        engine.inference_queue.quarantine_slot(1)
         out_q1 = await engine.handle_percept(
             _percept("alice", "@cat hello while slot 1 quarantined", mention=True, offset_sec=2)
         )
         assert out_q1 is None
-        engine.inference_queue._quarantined_slots.discard(1)
+        engine.inference_queue.clear_quarantine(1)
+        engine.inference_queue.scheduler_mode = "dynamic_pooled"
 
 
 # ===========================================================================

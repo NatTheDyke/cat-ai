@@ -136,6 +136,7 @@ class MicroGate:
         agenda: AttentionAgenda,
         in_active_latch: bool,
         abort_event: asyncio.Event | None = None,
+        id_slot: int | None = None,
     ) -> MicroGateOutput:
         t0 = time.perf_counter()
         messages = build_stage1_messages(
@@ -145,11 +146,12 @@ class MicroGate:
             floor_holder=situation.floor_holder_person_id,
             in_active_latch=in_active_latch,
         )
+        effective_slot = id_slot if id_slot is not None else self._role.effective_preferred_slot
         try:
             res = await self._client.chat_complete(
                 messages=messages,
                 model=self._role.model,
-                id_slot=self._role.id_slot,
+                id_slot=effective_slot,
                 max_tokens=1,
                 temperature=self._role.temperature,
                 enable_thinking=False,

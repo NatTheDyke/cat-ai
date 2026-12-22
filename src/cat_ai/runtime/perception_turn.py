@@ -39,6 +39,7 @@ from cat_ai.perception.micro_gate import (
 from cat_ai.perception.pre_gate import PreGateOutcome, evaluate_pre_gate
 from cat_ai.runtime.inference_queue import (
     PRIORITY_PERCEPTION,
+    CacheEligibilityIdentity,
     InferenceQueue,
     InferenceQueueError,
     ReservationAbortedError,
@@ -454,11 +455,37 @@ class PerceptionTurn:
         role_input_budget = slot0_role.effective_input_budget(
             profile.server, template_overhead_tokens=128
         )
-        slot0_max_prompt_tokens = (
-            min(slot0_queue_max_prompt, role_input_budget)
-            if role_input_budget is not None
-            else slot0_queue_max_prompt
-        )
+        if self.inference_queue.scheduler_mode == "dynamic_pooled":
+            if ctx.pre.route == "stage1_micro_gate":
+                # Keep ambient Stage 1 compact inside the verified 2,560-token reserve floor (`P2-C3`).
+                compact_cap = max(
+                    min(
+                        profile.server.scheduler.perception_reserve_tokens
+                        if profile.server is not None
+                        else 2560,
+                        self.inference_queue.per_slot_limit,
+                    )
+                    - slot0_role.max_tokens
+                    - 250,
+                    512,
+                )
+                slot0_max_prompt_tokens = min(slot0_queue_max_prompt, compact_cap)
+            else:
+                plan_p = self.inference_queue.plan_input_budget(
+                    priority=PRIORITY_PERCEPTION,
+                    role=slot0_role,
+                    template_overhead=128,
+                )
+                slot0_max_prompt_tokens = min(
+                    slot0_queue_max_prompt,
+                    max(plan_p.recommended_input_tokens, plan_p.min_input_tokens),
+                )
+        else:
+            slot0_max_prompt_tokens = (
+                min(slot0_queue_max_prompt, role_input_budget)
+                if role_input_budget is not None
+                else slot0_queue_max_prompt
+            )
         slot0_max_chars = max(int(slot0_max_prompt_tokens * 2.8) - 256, 512)
         slot0_fixed_chars = (
             1800
@@ -505,18 +532,81 @@ class PerceptionTurn:
         slot0_prefix_key = (
             f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:priv={int(private_agenda_present)}"
         )
+        perception_wipe_kv = (
+            private_agenda_present
+            or ctx.is_ephemeral
+            or ctx.forget_candidate
+            or not label_permits_persistence(stage0_bundle_preview.effective_label)
+        )
+        perception_deps = list(
+            dict.fromkeys(
+                [
+                    ctx.event_id,
+                    *ctx.window_event_ids_for_context,
+                    *private_agenda_src_ids,
+                    *agenda_lineage_ids,
+                ]
+            )
+        )
+        perception_stamp = self.inference_queue.stamp_context(
+            stream_id=ctx.percept.stream_id,
+            audience_revision=ctx.sit.audience_revision,
+            capture_policy=perception_trace_capture.value,
+            allowed_scopes=ctx.allowed_scopes,
+            source_dependency_ids=perception_deps,
+            content_expires_at=stage0_bundle_preview.effective_label.content_expires_at,
+            assembled_at_utc=ctx.percept.timestamp,
+        )
+        perception_validator = self.inference_queue.build_context_validator(
+            perception_stamp,
+            is_fenced=self.privacy.any_parent_fenced,
+            current_audience_revision=self.world_state.get_audience_revision,
+            now_provider=lambda: ctx.percept.timestamp,
+        )
+        perception_cache_id = CacheEligibilityIdentity(
+            stream_id=ctx.percept.stream_id,
+            audience_revision=ctx.sit.audience_revision,
+            allowed_scopes=tuple(sorted(set(ctx.allowed_scopes))),
+            capture_policy=(
+                CapturePolicy.NO_STORE.value
+                if perception_wipe_kv
+                else ctx.effective_capture.value
+            ),
+            invalidation_epoch=perception_stamp.birth_invalidation_epoch,
+        )
+        slot0_pinned = slot0_role.effective_pinned_slot(self.inference_queue.scheduler_mode)
+        slot0_preferred = slot0_role.effective_preferred_slot
+        slot0_min_prompt: int | None = (
+            min(max(slot0_role.min_input_tokens, 512), slot0_prompt_tokens)
+            if self.inference_queue.scheduler_mode == "dynamic_pooled"
+            and ctx.pre.route != "stage1_micro_gate"
+            else None
+        )
+        used_perception_slot: int | None = None
 
         try:
             async with self.inference_queue.slot_session(
-                id_slot=slot0_role.id_slot,
+                id_slot=slot0_pinned,
+                preferred_slot=slot0_preferred,
                 priority=PRIORITY_PERCEPTION,
                 prompt_tokens=slot0_prompt_tokens,
+                min_prompt_tokens=slot0_min_prompt,
                 output_tokens=slot0_role.max_tokens,
                 thinking_tokens=0,
                 template_overhead=128,
                 prefix_key=slot0_prefix_key,
                 abort_event=ctx.turn_abort,
+                wipe_on_release=perception_wipe_kv,
+                cache_identity=perception_cache_id,
+                context_stamp=perception_stamp,
+                validate_context=perception_validator,
+                telemetry_persistable=(not perception_wipe_kv),
+                requester=f"perception:{ctx.percept.stream_id}",
             ) as slot0_res:
+                used_perception_slot = slot0_res.id_slot
+                # Checkpoint 3 (`P2-C4`): revalidate context pre-dispatch
+                self.inference_queue.mark_reservation_active(slot0_res)
+
                 if ctx.pre.route == "stage1_micro_gate":
                     gate_out = await self.micro_gate.evaluate(
                         percept=slot0_percept,
@@ -526,8 +616,16 @@ class PerceptionTurn:
                         agenda=active_agenda,
                         in_active_latch=ctx.pre.addressed_to_ai,
                         abort_event=slot0_res.abort_event,
+                        id_slot=slot0_res.id_slot,
                     )
-                    if slot0_res.abort_event.is_set() or self.privacy.any_parent_fenced([ctx.event_id]):
+                    if (
+                        slot0_res.abort_event.is_set()
+                        or self.privacy.any_parent_fenced([ctx.event_id])
+                        or perception_validator() is not None
+                    ):
+                        self.inference_queue.set_release_hint(
+                            slot0_res, aborted=True, resident_tokens=0, wipe_on_release=True
+                        )
                         return None
                     stage1_msgs = gate_out.stage1_messages
                     matched_watches = list(
@@ -557,13 +655,31 @@ class PerceptionTurn:
                         capture_policy=perception_trace_capture,
                     )
                     if gate_decision == "S":
+                        if not perception_wipe_kv and perception_validator() is None:
+                            self.inference_queue.set_release_hint(
+                                slot0_res,
+                                aborted=False,
+                                resident_tokens=min(slot0_prompt_tokens, slot0_res.reserved_tokens),
+                                wipe_on_release=False,
+                                cache_identity=perception_cache_id,
+                            )
+                        else:
+                            self.inference_queue.set_release_hint(
+                                slot0_res, aborted=False, resident_tokens=0, wipe_on_release=True
+                            )
                         return None
-                    # Stage 2 suffix extension in the SAME Slot 0 reservation (100% KV prefix reuse!)
+                    # Checkpoint 4 (`P2-C4`): revalidate before Stage 2 suffix extension on SAME slot!
+                    if perception_validator() is not None:
+                        self.inference_queue.set_release_hint(
+                            slot0_res, aborted=True, resident_tokens=0, wipe_on_release=True
+                        )
+                        return None
                     stage2_saw_private_watches = private_agenda_present
                     parsed = await self.full_parser.parse(
                         stage1_messages=stage1_msgs,
                         include_private_watches=True,
                         abort_event=slot0_res.abort_event,
+                        id_slot=slot0_res.id_slot,
                     )
                 else:
                     # Direct addressed turn: match private watch hints deterministically in code,
@@ -579,6 +695,7 @@ class PerceptionTurn:
                             in_active_latch=True,
                             allowed_scopes=ctx.allowed_scopes,
                             abort_event=slot0_res.abort_event,
+                            id_slot=slot0_res.id_slot,
                         )
                     else:
                         stage1_msgs = build_stage1_messages(
@@ -592,14 +709,29 @@ class PerceptionTurn:
                             stage1_messages=stage1_msgs,
                             include_private_watches=True,
                             abort_event=slot0_res.abort_event,
+                            id_slot=slot0_res.id_slot,
                         )
 
-                if slot0_res.abort_event.is_set() or self.privacy.any_parent_fenced([ctx.event_id]):
-                    self.inference_queue.set_release_hint(slot0_res, aborted=True)
-                    return None
-                if not private_agenda_present and not ctx.is_ephemeral and not ctx.forget_candidate:
+                if (
+                    slot0_res.abort_event.is_set()
+                    or self.privacy.any_parent_fenced([ctx.event_id])
+                    or perception_validator() is not None
+                ):
                     self.inference_queue.set_release_hint(
-                        slot0_res, resident_tokens=slot0_prompt_tokens
+                        slot0_res, aborted=True, resident_tokens=0, wipe_on_release=True
+                    )
+                    return None
+                if not perception_wipe_kv:
+                    self.inference_queue.set_release_hint(
+                        slot0_res,
+                        aborted=False,
+                        resident_tokens=min(slot0_prompt_tokens, slot0_res.reserved_tokens),
+                        wipe_on_release=False,
+                        cache_identity=perception_cache_id,
+                    )
+                else:
+                    self.inference_queue.set_release_hint(
+                        slot0_res, aborted=False, resident_tokens=0, wipe_on_release=True
                     )
         except ReservationAbortedError:
             return None
@@ -780,8 +912,9 @@ class PerceptionTurn:
 
         # Case B: Unaddressed ambient turn matching ONLY private_dm_only watch item(s) (A1, P12)
         if private_by_owner and not is_direct_ai_turn and not public_watches:
-            # Evict Slot 0 private-lane cache before leaving perception
-            self.inference_queue.evict_resident_cache(slot0_role.id_slot)
+            # Evict the actual perception slot's private-lane cache before leaving perception
+            if used_perception_slot is not None:
+                self.inference_queue.evict_resident_cache(used_perception_slot)
             return await self._watch_lane.handle_ambient(
                 percept=ctx.percept,
                 sit=ctx.sit,
@@ -802,11 +935,13 @@ class PerceptionTurn:
         # room reply is also required, drop private-lane reasoning/KV suffix and sanitize/re-parse!
         public_parsed = parsed
         if stage2_saw_private_watches:
-            self.inference_queue.evict_resident_cache(slot0_role.id_slot)
+            if used_perception_slot is not None:
+                self.inference_queue.evict_resident_cache(used_perception_slot)
             if parsed.memory_queries:
                 try:
                     async with self.inference_queue.slot_session(
-                        id_slot=slot0_role.id_slot,
+                        id_slot=slot0_pinned,
+                        preferred_slot=slot0_preferred,
                         priority=PRIORITY_PERCEPTION,
                         prompt_tokens=slot0_prompt_tokens,
                         output_tokens=slot0_role.max_tokens,
@@ -814,7 +949,13 @@ class PerceptionTurn:
                         template_overhead=128,
                         prefix_key=f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:pub",
                         abort_event=ctx.turn_abort,
+                        wipe_on_release=(ctx.is_ephemeral or ctx.forget_candidate),
+                        context_stamp=perception_stamp,
+                        validate_context=perception_validator,
+                        telemetry_persistable=(not ctx.is_ephemeral and not ctx.forget_candidate),
+                        requester=f"perception_pub:{ctx.percept.stream_id}",
                     ) as pub_slot:
+                        self.inference_queue.mark_reservation_active(pub_slot)
                         public_parsed = await self.full_parser.parse_public(
                             agenda=active_agenda,
                             recent_history=slot0_history,
@@ -823,6 +964,7 @@ class PerceptionTurn:
                             in_active_latch=ctx.pre.addressed_to_ai,
                             allowed_scopes=ctx.allowed_scopes,
                             abort_event=pub_slot.abort_event,
+                            id_slot=pub_slot.id_slot,
                         )
                 except ReservationAbortedError:
                     return None

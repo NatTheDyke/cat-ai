@@ -19,7 +19,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import httpx
 
@@ -146,8 +146,41 @@ def _extract_top_logprobs(choice: dict[str, Any]) -> tuple[TokenLogprob, ...]:
     return tuple(out)
 
 
+def _extract_completion_top_logprobs(data: dict[str, Any]) -> tuple[TokenLogprob, ...]:
+    """Extract first-token top logprobs from llama-server's native POST /completion response."""
+    probs_list = data.get("completion_probabilities")
+    if not isinstance(probs_list, list) or not probs_list:
+        return ()
+    first = probs_list[0]
+    if not isinstance(first, dict):
+        return ()
+    top_list = first.get("top_logprobs")
+    if isinstance(top_list, list) and top_list:
+        out: list[TokenLogprob] = []
+        for item in top_list:
+            if isinstance(item, dict) and "token" in item and "logprob" in item:
+                out.append(TokenLogprob(token=str(item["token"]), logprob=float(item["logprob"])))
+        if out:
+            return tuple(out)
+    legacy_probs = first.get("probs")
+    if isinstance(legacy_probs, list) and legacy_probs:
+        out = []
+        for item in legacy_probs:
+            if isinstance(item, dict) and "tok_str" in item and "prob" in item:
+                p = float(item["prob"])
+                lp = math.log(p) if p > 0.0 else -20.0
+                out.append(TokenLogprob(token=str(item["tok_str"]), logprob=lp))
+        return tuple(out)
+    return ()
+
+
 _CONTROL_TOKEN_RE = re.compile(
     r"</?think>|<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>",
+    re.IGNORECASE,
+)
+
+_MUSE_CONTROL_TOKEN_RE = re.compile(
+    r"</?think>|<\|start\|>|<\|message\|>|<\|eom\|>|<\|eot\|>|<\|patch\|>|<\|video\|>",
     re.IGNORECASE,
 )
 
@@ -160,6 +193,67 @@ def _sanitize_thinking_prefill(text: str) -> str:
         if updated == cleaned:
             return cleaned.strip()
         cleaned = updated
+
+
+def _escape_muse_spark_control(text: str) -> str:
+    """
+    Sanitize reasoning text for Muse Spark Open (`Muse-Glimmer-1.5`) raw `/completion` prefill.
+
+    Strips known special tokens iteratively and applies the model's exact `esc()` rule
+    (`<|` -> `< |`, `<image>` -> `< image>`, `<video>` -> `< video>`) so thought content can
+    never break out of `to=self` or inject a `to=user` / `<|eom|>` / `<|eot|>` channel switch.
+    """
+    cleaned = text
+    while True:
+        updated = _MUSE_CONTROL_TOKEN_RE.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = (
+        cleaned.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+    )
+    return cleaned.strip()
+
+
+def is_muse_spark_rendered_prompt(rendered_prompt: str) -> bool:
+    """Return True when `/apply-template` output uses Muse Spark Open (`<|start|>assistant`)."""
+    return rendered_prompt.rstrip().endswith("<|start|>assistant")
+
+
+def build_pass2_thinking_prompt(
+    rendered_prompt: str,
+    reasoning_text: str,
+    *,
+    capped: bool = False,
+) -> tuple[str, str]:
+    """
+    Construct the Pass-2 raw `/completion` prompt + sanitized thought for both:
+    - **Muse Spark Open (`Muse-Glimmer-1.5`)**: `<|start|>assistant to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>`
+    - **Qwen3 / DeepSeek `<think>`**: `<think>\\n...\\n</think>\\n\\n`
+    """
+    suffix_note = "\n[Thinking budget reached.]" if capped else ""
+    if is_muse_spark_rendered_prompt(rendered_prompt):
+        thought = _escape_muse_spark_control(reasoning_text)
+        if thought or suffix_note:
+            full_prompt = (
+                f"{rendered_prompt} to=self<|message|>"
+                f"{thought}{suffix_note}<|eom|>"
+                "<|start|>assistant to=user<|message|>"
+            )
+        else:
+            full_prompt = f"{rendered_prompt} to=user<|message|>"
+        return full_prompt, thought
+
+    thought = _sanitize_thinking_prefill(reasoning_text)
+    if rendered_prompt.endswith("<think>\n"):
+        full_prompt = f"{rendered_prompt}{thought}{suffix_note}\n</think>\n\n"
+    elif rendered_prompt.rstrip().endswith("<think>"):
+        full_prompt = f"{rendered_prompt}\n{thought}{suffix_note}\n</think>\n\n"
+    else:
+        full_prompt = f"{rendered_prompt}<think>\n{thought}{suffix_note}\n</think>\n\n"
+    return full_prompt, thought
 
 
 def _slot_is_idle(slot: dict[str, Any]) -> bool:
@@ -221,6 +315,43 @@ async def _iter_lines_abortable(
                 await aclose()
 
 
+class TokenizationUnavailableError(RuntimeError):
+    """
+    Raised when live exact rendered tokenization (`/apply-template` + `/tokenize`) fails (`P2-H1`).
+    Live admission must fail closed rather than silently falling back to a character heuristic.
+    """
+
+
+class SyntheticMockTokenizer:
+    """
+    Offline deterministic tokenizer used ONLY with `httpx.MockTransport` unit tests whose mock
+    handlers do not stub `/apply-template` or `/tokenize`. Never used for live server admission.
+    """
+
+    @staticmethod
+    def count_text(text: str) -> int:
+        if not text:
+            return 0
+        # Byte-aware conservative mock estimator (handles multi-byte UTF-8 deterministically).
+        utf8_bytes = len(text.encode("utf-8"))
+        return max(math.ceil(utf8_bytes / 2.8), 1)
+
+    @classmethod
+    def count_messages(
+        cls,
+        messages: Sequence[dict[str, Any]],
+        *,
+        extra_suffix: str = "",
+    ) -> int:
+        parts: list[str] = []
+        for m in messages:
+            role = str(m.get("role", ""))
+            content = str(m.get("content", ""))
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        rendered = "".join(parts) + "<|im_start|>assistant\n" + extra_suffix
+        return cls.count_text(rendered)
+
+
 class LlamaServerClient:
     """Async HTTP client tailored to llama.cpp's llama-server."""
 
@@ -230,6 +361,7 @@ class LlamaServerClient:
         *,
         default_timeout: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        template_family: Literal["auto", "chatml_think", "muse_spark"] = "auto",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._client = httpx.AsyncClient(
@@ -237,6 +369,48 @@ class LlamaServerClient:
             timeout=httpx.Timeout(default_timeout, connect=10.0),
             transport=transport,
         )
+        self._template_family = template_family
+        self._detected_muse_spark: bool | None = (
+            True
+            if template_family == "muse_spark"
+            else (False if template_family == "chatml_think" else None)
+        )
+
+    async def _uses_muse_spark_template(
+        self,
+        *,
+        timeout_sec: float | None = None,
+        abort_event: asyncio.Event | None = None,
+    ) -> bool:
+        """
+        Detect once per live client whether the loaded model uses the Muse Spark Open chat
+        template (`<|start|>assistant`, which requires explicit ` to=user<|message|>` prefill
+        for non-thinking single-token logprob and token-1 JSON-schema requests).
+        """
+        if self._detected_muse_spark is not None:
+            return self._detected_muse_spark
+        if self.is_mock_transport:
+            self._detected_muse_spark = False
+            return False
+        try:
+            probe = await self.apply_template(
+                [{"role": "user", "content": "hi"}],
+                add_generation_prompt=True,
+                enable_thinking=False,
+                timeout_sec=min(timeout_sec, 10.0) if timeout_sec is not None else 10.0,
+                abort_event=abort_event,
+            )
+            if not probe and abort_event is not None and abort_event.is_set():
+                return False
+            self._detected_muse_spark = is_muse_spark_rendered_prompt(probe)
+        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, OSError):
+            self._detected_muse_spark = False
+        return bool(self._detected_muse_spark)
+
+    @property
+    def is_mock_transport(self) -> bool:
+        """Return True iff this client is backed by an offline `httpx.MockTransport`."""
+        return isinstance(getattr(self._client, "_transport", None), httpx.MockTransport)
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -258,13 +432,163 @@ class LlamaServerClient:
         data = resp.json()
         return data if isinstance(data, list) else [data]
 
-    async def tokenize(self, content: str, *, add_special: bool = False) -> list[int]:
-        resp = await self._client.post(
-            "/tokenize",
-            json={"content": content, "add_special": add_special},
-        )
+    async def erase_slot(
+        self,
+        id_slot: int,
+        *,
+        timeout_sec: float | None = None,
+    ) -> tuple[bool, int, float]:
+        """
+        Issue `POST /slots/{id_slot}?action=erase` for backend-confirmed logical KV cache
+        invalidation (`C1`, `C3`, `P2-C2`).
+
+        When `llama-server` is started without `--slot-save-path` (required to keep KV caches
+        strictly RAM-only), `POST /slots/{id_slot}?action=erase` returns HTTP `501`
+        (`not_supported_error`). In that explicit `501` case only, fall back to a serialized
+        RAM-only 1-token wipe (`POST /completion` with `prompt="."`, `n_predict=0`,
+        `id_slot=id_slot`, `cache_prompt=False`), which invokes `llama_memory_seq_rm` on the
+        slot's prior KV sequence without writing anything to disk.
+
+        Any `500`/non-501 error, wipe failure, timeout, or transport error fails closed returning
+        `(False, 0, elapsed_ms)`.
+        """
+        t0 = time.perf_counter()
+        timeout = httpx.USE_CLIENT_DEFAULT if timeout_sec is None else max(timeout_sec, 0.01)
+        try:
+            resp = await self._client.post(
+                f"/slots/{int(id_slot)}",
+                params={"action": "erase"},
+                content=b"",
+                timeout=timeout,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if 200 <= resp.status_code < 300:
+                n_erased = 0
+                if resp.content:
+                    try:
+                        payload = resp.json()
+                        if isinstance(payload, dict):
+                            n_erased = int(payload.get("n_erased", 0) or 0)
+                    except (ValueError, TypeError):
+                        n_erased = 0
+                return True, n_erased, elapsed_ms
+
+            if resp.status_code == 501:
+                # Server explicitly reports `/slots/:id` actions disabled (no `--slot-save-path`).
+                # Perform serialized RAM-only slot KV overwrite via `cache_prompt=False, n_predict=0`.
+                wipe_resp = await self._client.post(
+                    "/completion",
+                    json={
+                        "prompt": ".",
+                        "n_predict": 0,
+                        "id_slot": int(id_slot),
+                        "cache_prompt": False,
+                        "temperature": 0.0,
+                    },
+                    timeout=timeout,
+                )
+                total_ms = (time.perf_counter() - t0) * 1000.0
+                if 200 <= wipe_resp.status_code < 300:
+                    return True, 1, total_ms
+                return False, 0, total_ms
+
+            return False, 0, elapsed_ms
+        except (httpx.HTTPError, TimeoutError, OSError):
+            return False, 0, (time.perf_counter() - t0) * 1000.0
+
+    async def tokenize(
+        self,
+        content: str,
+        *,
+        add_special: bool = False,
+        parse_special: bool | None = None,
+        timeout_sec: float | None = None,
+    ) -> list[int]:
+        payload: dict[str, Any] = {"content": content, "add_special": add_special}
+        if parse_special is not None:
+            payload["parse_special"] = parse_special
+        timeout = httpx.USE_CLIENT_DEFAULT if timeout_sec is None else max(timeout_sec, 0.01)
+        resp = await self._client.post("/tokenize", json=payload, timeout=timeout)
         resp.raise_for_status()
         return list(resp.json().get("tokens", []))
+
+    async def count_rendered_tokens_strict(
+        self,
+        *,
+        messages: list[dict[str, Any]] | None = None,
+        prompt: str | None = None,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool = False,
+        reasoning_effort: str | None = None,
+        extra_suffix: str = "",
+        timeout_sec: float | None = None,
+        abort_event: asyncio.Event | None = None,
+        allow_mock_fallback: bool = False,
+    ) -> tuple[int, bool]:
+        """
+        Authoritative full-rendered token accounting (`H1`, `P2-H1`):
+        1. Renders `messages` via `POST /apply-template` (when supplied) and appends `extra_suffix`
+           (e.g. Stage 2 suffix or Pass-2 continuation framing).
+        2. Tokenizes the exact serialized prompt via `POST /tokenize` (`add_special=True`,
+           `parse_special=True`) matching backend submission.
+        3. On a live server (or when `allow_mock_fallback=False`), raises
+           `TokenizationUnavailableError` on ANY HTTP/transport/decode failure — NEVER falling
+           back to `chars / 2.8` or `1 char = 1 token`.
+        4. Returns `(token_count, is_exact)`.
+        """
+        if messages is None and prompt is None:
+            raise ValueError("Either messages or prompt must be supplied")
+        try:
+            if messages is not None:
+                rendered = await self.apply_template(
+                    messages,
+                    add_generation_prompt=add_generation_prompt,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                    timeout_sec=timeout_sec,
+                    abort_event=abort_event,
+                )
+                if not rendered and abort_event is not None and abort_event.is_set():
+                    raise TokenizationUnavailableError(
+                        "Template rendering aborted before completion"
+                    )
+                if (
+                    not enable_thinking
+                    and add_generation_prompt
+                    and not extra_suffix
+                    and is_muse_spark_rendered_prompt(rendered)
+                    and (not messages or messages[-1].get("role") != "assistant")
+                ):
+                    # Matches llama-server's muse-glimmer continue_final_message="content" framing
+                    rendered = (
+                        f"{rendered} to=self<|message|>\n<|eom|>"
+                        "<|start|>assistant to=user<|message|>"
+                    )
+                full_text = f"{rendered}{extra_suffix}"
+            else:
+                full_text = f"{prompt or ''}{extra_suffix}"
+            tokens = await self.tokenize(
+                full_text,
+                add_special=True,
+                parse_special=True,
+                timeout_sec=timeout_sec,
+            )
+            return len(tokens), True
+        except TokenizationUnavailableError:
+            raise
+        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, OSError, AssertionError) as exc:
+            if allow_mock_fallback and self.is_mock_transport:
+                if messages is not None:
+                    return (
+                        SyntheticMockTokenizer.count_messages(
+                            messages, extra_suffix=extra_suffix
+                        ),
+                        False,
+                    )
+                return SyntheticMockTokenizer.count_text(f"{prompt or ''}{extra_suffix}"), False
+            raise TokenizationUnavailableError(
+                f"Authoritative rendered tokenization failed: {type(exc).__name__}: {exc}"
+            ) from exc
 
     async def count_tokens(
         self,
@@ -478,16 +802,20 @@ class LlamaServerClient:
         *,
         add_generation_prompt: bool = True,
         enable_thinking: bool = True,
+        reasoning_effort: str | None = None,
         timeout_sec: float | None = None,
         abort_event: asyncio.Event | None = None,
     ) -> str:
         """Render messages using llama-server's native POST /apply-template endpoint."""
+        template_kwargs: dict[str, Any] = {"enable_thinking": enable_thinking}
+        if reasoning_effort is not None:
+            template_kwargs["reasoning_effort"] = reasoning_effort
         resp = await self._post_abortable(
             "/apply-template",
             json={
                 "messages": messages,
                 "add_generation_prompt": add_generation_prompt,
-                "chat_template_kwargs": {"enable_thinking": enable_thinking},
+                "chat_template_kwargs": template_kwargs,
             },
             timeout_sec=timeout_sec,
             abort_event=abort_event,
@@ -506,11 +834,14 @@ class LlamaServerClient:
         temperature: float = 0.3,
         json_schema: dict[str, Any] | None = None,
         grammar: str | None = None,
+        n_probs: int | None = None,
+        stop: list[str] | None = None,
         cache_prompt: bool = True,
         abort_event: asyncio.Event | None = None,
         timeout_sec: float | None = None,
+        extra_params: dict[str, Any] | None = None,
     ) -> CompletionResult:
-        """Execute a raw POST /completion request with optional json_schema or GBNF grammar."""
+        """Execute a raw POST /completion request with optional json_schema, GBNF, or logprobs."""
         payload: dict[str, Any] = {
             "prompt": prompt,
             "n_predict": n_predict,
@@ -524,6 +855,13 @@ class LlamaServerClient:
             payload["json_schema"] = json_schema
         if grammar is not None:
             payload["grammar"] = grammar
+        if n_probs is not None and n_probs > 0:
+            payload["n_probs"] = int(n_probs)
+            payload["post_sampling_probs"] = False
+        if stop:
+            payload["stop"] = list(stop)
+        if extra_params:
+            payload.update(extra_params)
 
         t0 = time.perf_counter()
         if abort_event is not None and abort_event.is_set():
@@ -563,6 +901,7 @@ class LlamaServerClient:
                 ttft_ms=None,
                 raw_timings=data.get("timings"),
             ),
+            first_token_top_logprobs=_extract_completion_top_logprobs(data),
         )
 
     async def raw_stream(
@@ -574,9 +913,11 @@ class LlamaServerClient:
         temperature: float = 0.3,
         json_schema: dict[str, Any] | None = None,
         grammar: str | None = None,
+        stop: list[str] | None = None,
         cache_prompt: bool = True,
         abort_event: asyncio.Event | None = None,
         timeout_sec: float | None = None,
+        extra_params: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamDelta]:
         """Stream SSE deltas from raw POST /completion with optional json_schema or GBNF grammar."""
         if abort_event is not None and abort_event.is_set():
@@ -594,6 +935,10 @@ class LlamaServerClient:
             payload["json_schema"] = json_schema
         if grammar is not None:
             payload["grammar"] = grammar
+        if stop:
+            payload["stop"] = list(stop)
+        if extra_params:
+            payload.update(extra_params)
 
         async with self._open_stream_abortable(
             "POST",
@@ -635,7 +980,10 @@ class LlamaServerClient:
         response_format: dict[str, Any] | None = None,
         grammar: str | None = None,
         reasoning_budget: int | None = None,
+        reasoning_effort: str | None = None,
         cache_prompt: bool = True,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: str | bool | None = None,
         extra_params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -648,8 +996,17 @@ class LlamaServerClient:
         }
         if id_slot is not None:
             payload["id_slot"] = id_slot
-        if enable_thinking is not None:
-            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+        if add_generation_prompt is not None:
+            payload["add_generation_prompt"] = add_generation_prompt
+        if continue_final_message is not None:
+            payload["continue_final_message"] = continue_final_message
+        if enable_thinking is not None or reasoning_effort is not None:
+            ctk: dict[str, Any] = {}
+            if enable_thinking is not None:
+                ctk["enable_thinking"] = enable_thinking
+            if reasoning_effort is not None:
+                ctk["reasoning_effort"] = reasoning_effort
+            payload["chat_template_kwargs"] = ctk
         if logprobs:
             payload["logprobs"] = True
             if top_logprobs is not None:
@@ -680,26 +1037,94 @@ class LlamaServerClient:
         response_format: dict[str, Any] | None = None,
         grammar: str | None = None,
         reasoning_budget: int | None = None,
+        reasoning_effort: str | None = None,
         cache_prompt: bool = True,
         abort_event: asyncio.Event | None = None,
         timeout_sec: float | None = None,
         extra_params: dict[str, Any] | None = None,
     ) -> CompletionResult:
         """Execute a non-streaming /v1/chat/completions request with explicit id_slot."""
+        add_generation_prompt_opt: bool | None = None
+        continue_final_message_opt: str | bool | None = None
+        effective_messages = messages
+        effective_enable_thinking = enable_thinking
+
+        if enable_thinking is False and await self._uses_muse_spark_template(
+            timeout_sec=timeout_sec, abort_event=abort_event
+        ):
+            if grammar is not None:
+                # Raw GBNF grammars without response_format need direct /completion prefill.
+                t0 = time.perf_counter()
+                rendered = await self.apply_template(
+                    messages,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                    reasoning_effort=reasoning_effort,
+                    timeout_sec=timeout_sec,
+                    abort_event=abort_event,
+                )
+                if not rendered and abort_event is not None and abort_event.is_set():
+                    return CompletionResult(
+                        content="",
+                        reasoning_content=None,
+                        finish_reason="aborted",
+                        id_slot=id_slot,
+                        timings=LlamaTimings(wall_ms=(time.perf_counter() - t0) * 1000.0),
+                        aborted=True,
+                    )
+                direct_prompt = (
+                    f"{rendered} to=user<|message|>"
+                    if is_muse_spark_rendered_prompt(rendered)
+                    else rendered
+                )
+                json_schema: dict[str, Any] | None = None
+                if response_format is not None and response_format.get("type") == "json_schema":
+                    json_schema = response_format.get("json_schema", {}).get("schema")
+                return await self.raw_complete(
+                    prompt=direct_prompt,
+                    id_slot=id_slot,
+                    n_predict=max_tokens,
+                    temperature=temperature,
+                    json_schema=json_schema,
+                    grammar=grammar,
+                    n_probs=(top_logprobs or 5) if logprobs else None,
+                    stop=["<|eot|>", "<|eom|>"],
+                    cache_prompt=cache_prompt,
+                    abort_event=abort_event,
+                    timeout_sec=timeout_sec,
+                    extra_params=extra_params,
+                )
+            # Native Muse Spark Open /v1/chat/completions continuation:
+            # Non-empty reasoning_content (`"\n"`) satisfies `continue_msg.empty() == false` so
+            # llama-server advances past `to=self<|message|>\n<|eom|><|start|>assistant to=user<|message|>`,
+            # landing token 1 directly on S/N/E or JSON schema while preserving `message_spans`
+            # SWA context checkpointing at the last user message boundary (~90% cache reuse).
+            if not messages or messages[-1].get("role") != "assistant":
+                effective_messages = [
+                    *messages,
+                    {"role": "assistant", "reasoning_content": "\n", "content": ""},
+                ]
+            add_generation_prompt_opt = False
+            continue_final_message_opt = "content"
+            effective_enable_thinking = None
+
         payload = self._build_chat_payload(
-            messages=messages,
+            messages=effective_messages,
             model=model,
             id_slot=id_slot,
             max_tokens=max_tokens,
             temperature=temperature,
-            enable_thinking=enable_thinking,
+            enable_thinking=effective_enable_thinking,
             stream=False,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             response_format=response_format,
             grammar=grammar,
             reasoning_budget=reasoning_budget,
+            reasoning_effort=reasoning_effort,
             cache_prompt=cache_prompt,
+            add_generation_prompt=add_generation_prompt_opt,
+            continue_final_message=continue_final_message_opt,
             extra_params=extra_params,
         )
         t0 = time.perf_counter()
@@ -760,6 +1185,7 @@ class LlamaServerClient:
         response_format: dict[str, Any] | None = None,
         grammar: str | None = None,
         reasoning_budget: int | None = None,
+        reasoning_effort: str | None = None,
         cache_prompt: bool = True,
         abort_event: asyncio.Event | None = None,
         timeout_sec: float | None = None,
@@ -771,20 +1197,72 @@ class LlamaServerClient:
         """
         if abort_event is not None and abort_event.is_set():
             return
+        add_generation_prompt_opt: bool | None = None
+        continue_final_message_opt: str | bool | None = None
+        effective_messages = messages
+        effective_enable_thinking = enable_thinking
+        if enable_thinking is False and await self._uses_muse_spark_template(
+            timeout_sec=timeout_sec, abort_event=abort_event
+        ):
+            if grammar is not None:
+                rendered = await self.apply_template(
+                    messages,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                    reasoning_effort=reasoning_effort,
+                    timeout_sec=timeout_sec,
+                    abort_event=abort_event,
+                )
+                if not rendered and abort_event is not None and abort_event.is_set():
+                    return
+                direct_prompt = (
+                    f"{rendered} to=user<|message|>"
+                    if is_muse_spark_rendered_prompt(rendered)
+                    else rendered
+                )
+                json_schema: dict[str, Any] | None = None
+                if response_format is not None and response_format.get("type") == "json_schema":
+                    json_schema = response_format.get("json_schema", {}).get("schema")
+                async for delta in self.raw_stream(
+                    prompt=direct_prompt,
+                    id_slot=id_slot,
+                    n_predict=max_tokens,
+                    temperature=temperature,
+                    json_schema=json_schema,
+                    grammar=grammar,
+                    stop=["<|eot|>", "<|eom|>"],
+                    cache_prompt=cache_prompt,
+                    abort_event=abort_event,
+                    timeout_sec=timeout_sec,
+                    extra_params=extra_params,
+                ):
+                    yield delta
+                return
+            if not messages or messages[-1].get("role") != "assistant":
+                effective_messages = [
+                    *messages,
+                    {"role": "assistant", "reasoning_content": "\n", "content": ""},
+                ]
+            add_generation_prompt_opt = False
+            continue_final_message_opt = "content"
+            effective_enable_thinking = None
         payload = self._build_chat_payload(
-            messages=messages,
+            messages=effective_messages,
             model=model,
             id_slot=id_slot,
             max_tokens=max_tokens,
             temperature=temperature,
-            enable_thinking=enable_thinking,
+            enable_thinking=effective_enable_thinking,
             stream=True,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             response_format=response_format,
             grammar=grammar,
             reasoning_budget=reasoning_budget,
+            reasoning_effort=reasoning_effort,
             cache_prompt=cache_prompt,
+            add_generation_prompt=add_generation_prompt_opt,
+            continue_final_message=continue_final_message_opt,
             extra_params=extra_params,
         )
         async with self._open_stream_abortable(
@@ -839,22 +1317,27 @@ class LlamaServerClient:
         temperature: float = 0.3,
         response_format: dict[str, Any] | None = None,
         grammar: str | None = None,
+        reasoning_effort: str | None = None,
         abort_event: asyncio.Event | None = None,
         timeout_sec: float | None = None,
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_before_pass2: Callable[[], None] | None = None,
+        extra_params: dict[str, Any] | None = None,
     ) -> CompletionResult:
         """
-        Unified thinking-cap execution (Phase 0 Bug #1 & E1/E2):
+        Unified thinking-cap execution (Phase 0 Bug #1 & E1/E2; supports Qwen3 `<think>` and
+        Muse Spark Open / Muse-Glimmer `to=self` -> `to=user` templates):
         - If thinking_cap_tokens <= 0: single constrained non-thinking pass (streamed via
           chat_stream when `on_content_delta` is supplied).
         - If thinking_cap_tokens > 0:
           1. Stream reasoning on `id_slot` wrapped in `contextlib.aclosing(...)` so the
              HTTP stream closes immediately upon break, stopping at the first answer token
              OR when `thinking_cap_tokens` is reached.
-          2. Render the prompt via `/apply-template`, pre-fill sanitized reasoning strictly
-             inside the **assistant's** `<think>...</think>\\n\\n` block (Qwen3 template uses two
-             newlines after `</think>`), and finish via `/completion` (`raw_stream` when
-             `on_content_delta` is supplied) with `json_schema` / `grammar` on the SAME `id_slot`.
+          2. Render the prompt via `/apply-template`, pre-fill sanitized reasoning in the
+             template's native assistant reasoning channel (`<think>...</think>\\n\\n` for Qwen3
+             or ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>` for
+             Muse-Glimmer), and finish via `/completion` (`raw_stream` when `on_content_delta`
+             is supplied) with `json_schema` / `grammar` on the SAME `id_slot`.
         """
         t0 = time.perf_counter()
         if abort_event is not None and abort_event.is_set():
@@ -877,8 +1360,10 @@ class LlamaServerClient:
                     enable_thinking=False,
                     response_format=response_format,
                     grammar=grammar,
+                    reasoning_effort=reasoning_effort,
                     abort_event=abort_event,
                     timeout_sec=timeout_sec,
+                    extra_params=extra_params,
                 )
             content_parts: list[str] = []
             ttft_ms: float | None = None
@@ -894,8 +1379,10 @@ class LlamaServerClient:
                 enable_thinking=False,
                 response_format=response_format,
                 grammar=grammar,
+                reasoning_effort=reasoning_effort,
                 abort_event=abort_event,
                 timeout_sec=timeout_sec,
+                extra_params=extra_params,
             )
             async with contextlib.aclosing(gen) as stream:
                 async for delta in stream:
@@ -939,8 +1426,10 @@ class LlamaServerClient:
             max_tokens=thinking_cap_tokens + 16,
             temperature=temperature,
             enable_thinking=True,
+            reasoning_effort=reasoning_effort,
             abort_event=abort_event,
             timeout_sec=timeout_sec,
+            extra_params=extra_params,
         )
         async with contextlib.aclosing(stream_gen) as stream:
             async for delta in stream:
@@ -970,15 +1459,18 @@ class LlamaServerClient:
                         capped = True
                         break
 
-                # Stop Pass 1 as soon as the model transitions past </think> into answer tokens
+                # Stop Pass 1 as soon as the model transitions past reasoning into answer tokens
                 if delta.content:
                     break
 
-        # Check abort_event immediately after Pass 1 / before /apply-template (M6 / P10)
+        # Check abort_event and optional Checkpoint-4 context revalidation immediately before Pass 2 (`M6`, `P2-C4`)
+        if on_before_pass2 is not None:
+            on_before_pass2()
+        raw_thought = "".join(reasoning_parts)
         if abort_event is not None and abort_event.is_set():
             return CompletionResult(
                 content="",
-                reasoning_content="".join(reasoning_parts) or None,
+                reasoning_content=raw_thought or None,
                 finish_reason="aborted",
                 id_slot=id_slot,
                 timings=LlamaTimings.from_raw(
@@ -991,28 +1483,19 @@ class LlamaServerClient:
             )
 
         # Pass 2 (Unified for BOTH capped and uncapped turns):
-        # Pre-fill reasoning strictly as assistant `<think>...</think>\n\n` (Qwen3 template closing)
-        partial_thought = _sanitize_thinking_prefill("".join(reasoning_parts))
-        if abort_event is not None and abort_event.is_set():
-            return CompletionResult(
-                content="",
-                reasoning_content=partial_thought or None,
-                finish_reason="aborted",
-                id_slot=id_slot,
-                timings=LlamaTimings.from_raw(
-                    wall_ms=(time.perf_counter() - t0) * 1000.0,
-                    ttft_ms=ttft_ms,
-                    raw_timings=last_timings,
-                ),
-                thinking_capped=capped,
-                aborted=True,
-            )
+        # Render via /apply-template and pre-fill sanitized reasoning in the template's native format.
         rendered_prompt = await self.apply_template(
             messages,
             add_generation_prompt=True,
             enable_thinking=True,
+            reasoning_effort=reasoning_effort,
             timeout_sec=timeout_sec,
             abort_event=abort_event,
+        )
+        full_prompt, partial_thought = build_pass2_thinking_prompt(
+            rendered_prompt,
+            raw_thought,
+            capped=capped,
         )
         # Re-check abort_event AFTER /apply-template and BEFORE launching Pass 2 /completion (M6 / P10)
         if abort_event is not None and abort_event.is_set():
@@ -1029,17 +1512,11 @@ class LlamaServerClient:
                 thinking_capped=capped,
                 aborted=True,
             )
-        suffix_note = "\n[Thinking budget reached.]" if capped else ""
-        if rendered_prompt.endswith("<think>\n"):
-            full_prompt = f"{rendered_prompt}{partial_thought}{suffix_note}\n</think>\n\n"
-        elif rendered_prompt.rstrip().endswith("<think>"):
-            full_prompt = f"{rendered_prompt}\n{partial_thought}{suffix_note}\n</think>\n\n"
-        else:
-            full_prompt = f"{rendered_prompt}<think>\n{partial_thought}{suffix_note}\n</think>\n\n"
 
         json_schema: dict[str, Any] | None = None
         if response_format is not None and response_format.get("type") == "json_schema":
             json_schema = response_format.get("json_schema", {}).get("schema")
+        pass2_stop = ["<|eot|>", "<|eom|>"] if is_muse_spark_rendered_prompt(rendered_prompt) else None
 
         if on_content_delta is None:
             follow_up = await self.raw_complete(
@@ -1049,8 +1526,10 @@ class LlamaServerClient:
                 temperature=temperature,
                 json_schema=json_schema,
                 grammar=grammar,
+                stop=pass2_stop,
                 abort_event=abort_event,
                 timeout_sec=timeout_sec,
+                extra_params=extra_params,
             )
             total_wall = (time.perf_counter() - t0) * 1000.0
             return CompletionResult(
@@ -1084,8 +1563,10 @@ class LlamaServerClient:
             temperature=temperature,
             json_schema=json_schema,
             grammar=grammar,
+            stop=pass2_stop,
             abort_event=abort_event,
             timeout_sec=timeout_sec,
+            extra_params=extra_params,
         )
         async with contextlib.aclosing(raw_gen) as raw_stream:
             async for delta in raw_stream:

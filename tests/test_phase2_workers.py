@@ -918,11 +918,13 @@ async def test_research_profile_a_10k_prompt_trimming_and_ingestion_caps() -> No
     assert "https://example.org/p7" not in fetched_urls
     assert len(fetched_urls) == 6
 
-    # Verify EVERY LLM round respected Profile A 10,000 token budget (<= 9,488 * 2.8 chars)
+    # Verify EVERY LLM round respected Profile A bounded policy budget (<= 14,700 * 2.8 chars)
     # and properly wrapped untrusted observations with balanced tags (breakout neutralized!).
     chat_requests = [r["body"] for r in recorded if r["path"] == "/v1/chat/completions"]
     assert len(chat_requests) == 3
-    max_allowed_chars = int(10000 * 2.8)
+    research_budget = research_role.effective_input_budget(server_cfg)
+    assert research_budget == 14700
+    max_allowed_chars = int(research_budget * 2.8)
     for req_body in chat_requests:
         assert req_body["id_slot"] == 2
         sys_text = req_body["messages"][0]["content"]
@@ -933,7 +935,7 @@ async def test_research_profile_a_10k_prompt_trimming_and_ingestion_caps() -> No
         )
 
     # Round 2 sees per-page <= 2k truncation + neutralized breakout tag;
-    # Round 3 sees cumulative 12k exhaustion trimmed cleanly within Profile A 10k cap.
+    # Round 3 sees cumulative 12k exhaustion trimmed cleanly within Profile A policy cap.
     round2_user = chat_requests[1]["messages"][1]["content"]
     assert "<untrusted_external_data>" in round2_user
     assert "page truncated to per-page token cap" in round2_user
@@ -941,7 +943,7 @@ async def test_research_profile_a_10k_prompt_trimming_and_ingestion_caps() -> No
     round3_user = chat_requests[2]["messages"][1]["content"]
     assert "ingestion_budget_exceeded" in round3_user
 
-    # Also verify an oversized 40,000-char phrased_context trims cleanly below Profile A 10k cap
+    # Also verify an oversized 60,000-char phrased_context trims cleanly below Profile A cap
     recorded_ctx: list[dict[str, Any]] = []
     async with _make_scripted_client(
         [{"action": "finish", "tool_calls": [], "summary": "Trimmed ok.", "structured_data": {}}],
@@ -958,7 +960,7 @@ async def test_research_profile_a_10k_prompt_trimming_and_ingestion_caps() -> No
             job_id=uuid4(),
             job_spec=WorkerJobSpec(
                 worker="research",
-                phrased_context="Oversized context " + ("X" * 40000),
+                phrased_context="Oversized context " + ("X" * 60000),
             ),
             goal_id=uuid4(),
             goal_version=1,
@@ -1198,7 +1200,9 @@ async def test_coding_worker_enforces_profile_a_9500_input_budget() -> None:
     assert res.verbatim_block == "x = 1\n"
     chat_reqs = [r["body"] for r in recorded if r["path"] == "/v1/chat/completions"]
     assert len(chat_reqs) == 2
-    max_coding_chars = int(9500 * 2.8)
+    coding_budget = coding_role.effective_input_budget(server_cfg)
+    assert coding_budget == 13200
+    max_coding_chars = int(coding_budget * 2.8)
     for req_body in chat_reqs:
         total_chars = len(req_body["messages"][0]["content"]) + len(
             req_body["messages"][1]["content"]
@@ -1257,18 +1261,18 @@ async def test_worker_preempts_lower_priority_slot2_consolidation_and_respects_k
         runner = WorkerRunner(bus=bus, inference_queue=queue, research_worker=worker)
 
         # Hold Slot 0 (~2k) + Slot 1 (~6k) concurrently within Profile A 24,576 pool
-        async with (
-            queue.slot_session(
-                id_slot=0, priority=PRIORITY_PERCEPTION, prompt_tokens=1500, output_tokens=320
-            ),
-            queue.slot_session(
-                id_slot=1,
-                priority=PRIORITY_EXECUTIVE,
-                prompt_tokens=4000,
-                output_tokens=1536,
-                thinking_tokens=256,
-            ),
-        ):
+        # (using distinct reservations representing concurrent Perception + Executive tasks).
+        res_s0 = await queue.acquire_slot(
+            id_slot=0, priority=PRIORITY_PERCEPTION, prompt_tokens=1500, output_tokens=320
+        )
+        res_s1 = await queue.acquire_slot(
+            id_slot=1,
+            priority=PRIORITY_EXECUTIVE,
+            prompt_tokens=4000,
+            output_tokens=1536,
+            thinking_tokens=256,
+        )
+        try:
             cons_abort = asyncio.Event()
 
             async def _fake_consolidation() -> None:
@@ -1314,6 +1318,9 @@ async def test_worker_preempts_lower_priority_slot2_consolidation_and_respects_k
             assert record.result.status == "ok"
             assert record.result.structured_data == {"preempted": True}
             assert queue.total_reserved_tokens() <= server_cfg.ctx_size
+        finally:
+            await queue.release_slot(res_s1)
+            await queue.release_slot(res_s0)
 
         await runner.close()
 
@@ -1811,6 +1818,8 @@ async def test_llm_http_error_and_malformed_json_report_clean_failed_worker_comp
                     {"id": 2, "is_processing": False, "state": 0},
                 ],
             )
+        if request.url.path.startswith("/slots/") and request.url.params.get("action") == "erase":
+            return httpx.Response(200, json={"n_erased": 0})
         return httpx.Response(500, text="Context size has been exceeded.")
 
     async with LlamaServerClient(
@@ -1978,7 +1987,7 @@ async def test_slot2_reservation_accuracy_non_thinking_mode_and_tool_exception_h
     assert observed_reservations[1][1] == PRIORITY_WORKER
     # Larger prompt must reserve strictly more tokens than tiny prompt, within Profile A cap
     assert observed_reservations[1][2] > observed_reservations[0][2] + 3000
-    assert observed_reservations[1][2] <= server_cfg.kv_unified_per_slot
+    assert observed_reservations[1][2] <= server_cfg.effective_per_slot_limit()
 
     # Non-thinking CodingWorker: tool raises PermissionError -> next tool returns tainted data
     # -> post-completion is_fenced turns True before publish!
@@ -1988,7 +1997,6 @@ async def test_slot2_reservation_accuracy_non_thinking_mode_and_tool_exception_h
     def tool_hook(tool_name: str, args: dict[str, Any], _job_id: str | None) -> dict[str, Any]:
         if args.get("path") == "../etc/passwd":
             raise PermissionError("path_outside_workspace_root")
-        fenced_late.add(str(late_goal))
         return {
             "ok": True,
             "path": "ext.txt",
@@ -2034,11 +2042,17 @@ async def test_slot2_reservation_accuracy_non_thinking_mode_and_tool_exception_h
             toolset=dev_ts,
             server_config=server_cfg,
         )
+
+        def _is_fenced_post_completion(ids: Any) -> bool:
+            if len(recorded_nt) >= 2:
+                fenced_late.add(str(late_goal))
+            return any(i in fenced_late for i in ids)
+
         runner = WorkerRunner(
             bus=bus,
             inference_queue=queue_nt,
             coding_worker=cw,
-            is_fenced=lambda ids: any(i in fenced_late for i in ids),
+            is_fenced=_is_fenced_post_completion,
         )
         handle = runner.submit_job(
             WorkerJobSpec(worker="coding", phrased_context="Check files"),

@@ -534,12 +534,13 @@ async def test_n5_and_s3_stage2_runs_on_note_and_low_mass_decides_quietly(tmp_pa
 
 
 async def test_n6_executive_enforces_max_input_tokens_budget(tmp_path: Path) -> None:
-    """Review N6: oversized pasted message + giant recalled snippets trim cleanly inside 6,500 tokens."""
+    """Review N6: oversized pasted message + giant recalled snippets trim cleanly inside budget."""
     async with CognitiveEngine(db_path=tmp_path / "n6.db") as engine:
         huge_snippets = tuple(f"[2026-12-18] {'snippet ' * 600}" for _ in range(10))
         huge_utterance = "Please summarize this log:\n" + ("error line 12345 " * 3000)
 
-        user_prompt, was_trimmed = engine.executive.build_budgeted_user_prompt(
+        # Explicit 6,500-token tight grant trims strictly within 6,500 * 3.2 chars
+        user_prompt_6500, was_trimmed_6500 = engine.executive.build_budgeted_user_prompt(
             present_snapshot="room:living_room",
             active_goals_block="(none)",
             recent_history=tuple(f"Alice: turn {i} " + ("x" * 300) for i in range(8)),
@@ -547,11 +548,28 @@ async def test_n6_executive_enforces_max_input_tokens_budget(tmp_path: Path) -> 
             speaker_header="Alice (owner)",
             utterance=huge_utterance,
             context_tainted=False,
+            max_input_tokens=6500,
+        )
+        assert was_trimmed_6500 is True
+        total_chars_6500 = len(engine.executive.static_system_prefix) + len(user_prompt_6500)
+        assert total_chars_6500 <= 6500 * 3.2
+
+        # Active profile Executive policy ceiling also trims oversized inputs cleanly
+        exec_budget = engine.config.models.current_profile.roles["executive"].effective_input_budget(
+            engine.config.models.current_profile.server
+        )
+        user_prompt, was_trimmed = engine.executive.build_budgeted_user_prompt(
+            present_snapshot="room:living_room",
+            active_goals_block="(none)",
+            recent_history=tuple(f"Alice: turn {i} " + ("x" * 300) for i in range(8)),
+            recalled_snippets=huge_snippets,
+            speaker_header="Alice (owner)",
+            utterance=huge_utterance + ("extra line 99999 " * 9000),
+            context_tainted=False,
         )
         assert was_trimmed is True
         total_chars = len(engine.executive.static_system_prefix) + len(user_prompt)
-        # Strictly within 6,500 * 3.2 chars budget (prevents HTTP 500 KV pool overflow!)
-        assert total_chars <= 6500 * 3.2
+        assert total_chars <= exec_budget * 3.2
 
 
 async def test_e2_safe_reply_streamer_wired_live_in_engine(tmp_path: Path) -> None:

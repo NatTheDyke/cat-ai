@@ -43,6 +43,7 @@ from cat_ai.output.coordinator import (
 from cat_ai.perception.identity import ResolvedIdentity
 from cat_ai.runtime.deliberation import ExecutiveDeliberation
 from cat_ai.runtime.goal_context import GoalContextRenderer
+from cat_ai.runtime.inference_queue import PRIORITY_EXECUTIVE_ASYNC
 from cat_ai.runtime.stance_handlers import grounded_reply_text, receipt_reply_text
 from cat_ai.runtime.turn_control import TurnControl
 from cat_ai.runtime.turn_types import (
@@ -742,6 +743,7 @@ class WorkerReentry:
             owner_person_id=adm.owner_person_id,
             turn_abort=turn_abort,
             now=wctx.now,
+            priority=PRIORITY_EXECUTIVE_ASYNC,
         )
         live_post_delib = await _goal_still_active_for_reentry()
         if exec_res.aborted or live_post_delib is None:

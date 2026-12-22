@@ -758,8 +758,11 @@ async def test_unconfirmed_server_release_timeout_quarantines_slot_and_recovers_
 
 async def test_profile_a_kv_budget_rejection_preemption_and_server_confirmed_wait() -> None:
     cfg = load_config("config")
-    profile_a_server = cfg.models.profiles["profile_a_4090_moe"].server
-    assert profile_a_server is not None
+    base_server = cfg.models.profiles["profile_a_4090_moe"].server
+    assert base_server is not None
+    profile_a_server = base_server.model_copy(
+        update={"scheduler_mode": "legacy_pinned", "kv_unified_per_slot": 16384}
+    )
 
     slot2_poll_seen = asyncio.Event()
     allow_slot2_idle = asyncio.Event()

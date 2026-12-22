@@ -43,6 +43,7 @@ from cat_ai.runtime.embeddings import (
 )
 from cat_ai.runtime.inference_queue import InferenceQueue, SlotReleaseChecker
 from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.runtime.resource_allocator import PriorityResourceAllocator
 from cat_ai.security.context_assembler import resolve_untrusted_retention_days
 from cat_ai.security.policy import SecurityPolicyEngine
 from cat_ai.state.attention_agenda import AttentionAgendaManager
@@ -57,6 +58,7 @@ class EngineComponents:
     config: AppConfig
     client: LlamaServerClient
     owns_client: bool
+    resource_allocator: PriorityResourceAllocator
     inference_queue: InferenceQueue
     store: SqliteCognitiveStore
     bus: EventBus
@@ -204,16 +206,27 @@ def build_engine_components(
     if effective_checker is None and llama_client is not None and is_mock_transport:
         effective_checker = make_mock_aware_slot_checker(current_client, current_queue)
 
+    aging_interval = (
+        profile.server.scheduler.aging_interval_sec
+        if profile.server is not None
+        else 10.0
+    )
+    resource_allocator = PriorityResourceAllocator(
+        max_queue_depth=32,
+        aging_interval_sec=aging_interval,
+    )
     if profile.server is not None:
         inference_queue = InferenceQueue.from_server_config(
             profile.server,
             slot_release_checker=effective_checker,
             client=client,
+            allocator=resource_allocator,
         )
     else:
         inference_queue = InferenceQueue(
             slot_release_checker=effective_checker,
             client=client,
+            allocator=resource_allocator,
         )
 
     store = SqliteCognitiveStore(db_path)
@@ -393,6 +406,7 @@ def build_engine_components(
         config=app_config,
         client=client,
         owns_client=owns_client,
+        resource_allocator=resource_allocator,
         inference_queue=inference_queue,
         store=store,
         bus=bus,

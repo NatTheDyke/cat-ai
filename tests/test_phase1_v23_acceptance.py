@@ -2466,10 +2466,13 @@ async def test_p10_scheduler_interrupt_and_slot_safety(tmp_path: Path) -> None:
             id_slot=1, priority=PRIORITY_EXECUTIVE, prompt_tokens=100, output_tokens=64
         )
 
-    # Part C: Profile A KV admission, per-slot cap, preemption, and bounded queue
-    cfg = load_config("config")
+    # Part C: Profile A-MoE legacy-pinned KV admission, per-slot cap, preemption, and bounded queue
+    cfg = load_config("config", profile_override="profile_a_4090_moe")
     assert cfg.models.current_profile.server is not None
-    q_prof = InferenceQueue.from_server_config(cfg.models.current_profile.server, max_queue_depth=1)
+    legacy_server = cfg.models.current_profile.server.model_copy(
+        update={"scheduler_mode": "legacy_pinned", "kv_unified_per_slot": 16384}
+    )
+    q_prof = InferenceQueue.from_server_config(legacy_server, max_queue_depth=1)
     assert q_prof.ctx_size == 24576
     assert q_prof.per_slot_limit == 16384
 

@@ -213,6 +213,7 @@ class _SlotRoutedMockHarness:
         self.slot_processing: dict[int, bool] = {0: False, 1: False, 2: False}
         self.recorded_prompts: dict[int, list[str]] = {0: [], 1: [], 2: []}
         self.slots_poll_count: int = 0
+        self.erased_slots: list[int] = []
         self.client = LlamaServerClient(
             base_url="http://mock-phase2.local",
             transport=httpx.MockTransport(self._handler),
@@ -237,6 +238,13 @@ class _SlotRoutedMockHarness:
         if path == "/slots":
             self.slots_poll_count += 1
             return httpx.Response(200, json=self._current_slots())
+        if path.startswith("/slots/") and request.url.params.get("action") == "erase":
+            try:
+                erased_id = int(path.rsplit("/", 1)[-1])
+            except ValueError:
+                erased_id = -1
+            self.erased_slots.append(erased_id)
+            return httpx.Response(200, json={"n_erased": 1})
         if path == "/tokenize":
             body_tok = json.loads(request.content.decode("utf-8"))
             txt = str(body_tok.get("content", ""))
@@ -248,7 +256,44 @@ class _SlotRoutedMockHarness:
             return httpx.Response(200, json={"prompt": f"{rendered}\n<|im_start|>assistant\n"})
 
         slot_id = int(body.get("id_slot", 0))
-        q = self.queues.setdefault(slot_id, [])
+        # Determine logical role slot (0=perception, 1=executive, 2=worker/consolidator) so
+        # dynamic_pooled overflow onto another physical slot still pops the right role queue.
+        schema_name = (
+            body.get("response_format", {}).get("json_schema", {}).get("name")
+            if isinstance(body.get("response_format"), dict)
+            else None
+        )
+        logical_slot: int | None = None
+        if body.get("logprobs") or schema_name == "full_parse":
+            logical_slot = 0
+        elif schema_name == "executive_output":
+            logical_slot = 1
+        elif schema_name in ("research_worker", "coding_worker", "consolidation_batch"):
+            logical_slot = 2
+        elif path == "/completion":
+            prompt_text = str(body.get("prompt", ""))
+            if (
+                "TASK CONTEXT" in prompt_text
+                or "TOOL OBSERVATIONS" in prompt_text
+                or "BATCH METADATA" in prompt_text
+                or "web research worker" in prompt_text
+                or "read-only coding worker" in prompt_text
+            ):
+                logical_slot = 2
+            else:
+                logical_slot = 1
+        elif body.get("stream") and body.get("chat_template_kwargs", {}).get("enable_thinking"):
+            msgs_txt = json.dumps(body.get("messages", ""))
+            if "TASK CONTEXT" in msgs_txt or "BATCH METADATA" in msgs_txt:
+                logical_slot = 2
+            else:
+                logical_slot = 1
+
+        route_slot = logical_slot if logical_slot is not None else slot_id
+        q = self.queues.setdefault(route_slot, [])
+        if not q and route_slot != slot_id:
+            q = self.queues.setdefault(slot_id, [])
+            route_slot = slot_id
 
         # Handle 2-pass thinking-cap Pass 1 (`POST /v1/chat/completions` with stream=True + enable_thinking=True)
         if (
@@ -259,7 +304,7 @@ class _SlotRoutedMockHarness:
             if q and "pass1_stream_factory" in q[0]:
                 spec = q[0] if q[0].get("keep_for_pass2") else q.pop(0)
                 full_prompt = json.dumps(body.get("messages", ""), ensure_ascii=False)
-                self.recorded_prompts.setdefault(slot_id, []).append(full_prompt)
+                self.recorded_prompts.setdefault(route_slot, []).append(full_prompt)
                 self._check_prompt_assertions(spec, full_prompt)
                 self.slot_processing[slot_id] = True
                 stream = spec["pass1_stream_factory"](slot_id)
@@ -283,12 +328,12 @@ class _SlotRoutedMockHarness:
 
         if not q:
             raise AssertionError(
-                f"Unexpected extra LLM request on slot {slot_id} ({path}): "
+                f"Unexpected extra LLM request on slot {slot_id} (logical {route_slot}, {path}): "
                 f"{json.dumps(body)[:400]}"
             )
         spec = q.pop(0)
         full_prompt = json.dumps(body.get("messages", body.get("prompt", "")), ensure_ascii=False)
-        self.recorded_prompts.setdefault(slot_id, []).append(full_prompt)
+        self.recorded_prompts.setdefault(route_slot, []).append(full_prompt)
 
         if "before_return" in spec:
             await spec["before_return"]()
@@ -3278,7 +3323,9 @@ async def test_p2_7_worker_isolation_caps_and_coding_verbatim_block(
     assert rw_res.status == "ok"
     assert rw_res.provenance == "external_untrusted"
     assert rw_lbl.context_tainted is True
-    assert admitted_prompt_tokens and all(tok <= 10000 for tok in admitted_prompt_tokens)
+    research_budget = profile.roles["worker_research"].effective_input_budget(profile.server)
+    assert research_budget == profile.roles["worker_research"].policy_max_input_tokens
+    assert admitted_prompt_tokens and all(tok <= research_budget for tok in admitted_prompt_tokens)
 
     # 3. dev_readonly jail: traversal, symlink escape, and write/shell calls blocked!
     ws = tmp_path / "workspace"

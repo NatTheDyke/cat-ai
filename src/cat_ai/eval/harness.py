@@ -551,8 +551,9 @@ def cli_main() -> None:
     )
     parser.add_argument("--dataset-dir", type=Path, default=Path("tests/eval_conversations"))
     parser.add_argument("--config-dir", type=Path, default=Path("config"))
-    parser.add_argument("--base-url", default="http://127.0.0.1:8080")
-    parser.add_argument("--model", default="qwen3-30b-a3b")
+    parser.add_argument("--profile", default=None)
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument("--model", default=None)
     parser.add_argument(
         "--show-errors",
         action="store_true",
@@ -573,7 +574,16 @@ def cli_main() -> None:
             "'--allow-test-error-inspection' for final post-mortem auditing only."
         )
 
-    cfg = load_config(args.config_dir)
+    cfg = load_config(args.config_dir, profile_override=args.profile)
+    server_cfg = cfg.models.current_profile.server
+    micro_role = cfg.models.current_profile.roles.get("perception_micro")
+    exec_role = cfg.models.current_profile.roles.get("executive")
+    base_url = args.base_url or (server_cfg.base_url if server_cfg else "http://127.0.0.1:8080")
+    model_name = args.model or (
+        micro_role.model
+        if micro_role is not None
+        else (exec_role.model if exec_role is not None else "qwen3-30b-a3b")
+    )
     split_dir = args.dataset_dir / args.split
 
     async def _run() -> list[EvalReport]:
@@ -587,10 +597,10 @@ def cli_main() -> None:
             )
             return reports
 
-        async with LlamaServerClient(base_url=args.base_url) as client:
+        async with LlamaServerClient(base_url=base_url) as client:
             if args.runner in ("micro_gate", "both"):
                 mg = Stage01MicroGateRunner(
-                    client=client, salience_config=cfg.salience, model=args.model
+                    client=client, salience_config=cfg.salience, model=model_name
                 )
                 reports.append(
                     await evaluate_split(
@@ -602,7 +612,7 @@ def cli_main() -> None:
                 )
             if args.runner in ("baseline", "both"):
                 bl = SingleMoEBaselineRunner(
-                    client=client, salience_config=cfg.salience, model=args.model
+                    client=client, salience_config=cfg.salience, model=model_name
                 )
                 reports.append(
                     await evaluate_split(

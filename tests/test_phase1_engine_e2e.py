@@ -36,6 +36,17 @@ def _mock_client(script: list[dict]) -> LlamaServerClient:
     queue = list(script)
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/slots":
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 0, "is_processing": False, "state": 0},
+                    {"id": 1, "is_processing": False, "state": 0},
+                    {"id": 2, "is_processing": False, "state": 0},
+                ],
+            )
+        if request.url.path.startswith("/slots/") and request.url.params.get("action") == "erase":
+            return httpx.Response(200, json={"n_erased": 0})
         if not queue:
             raise AssertionError(f"Unexpected extra LLM request: {request.content.decode()}")
         spec = queue.pop(0)

@@ -37,16 +37,41 @@ from cat_ai.schemas import (
 
 
 def test_load_project_configs() -> None:
-    cfg = load_config("config")
+    # Default profile is profile_a_4090_glimmer (Muse-Glimmer-1.5-30B + DFlash-2)
+    cfg_default = load_config("config")
+    assert cfg_default.models.active_profile == "profile_a_4090_glimmer"
+    glimmer_prof = cfg_default.models.current_profile
+    assert glimmer_prof.server is not None
+    assert glimmer_prof.server.ctx_size == 131072
+    assert glimmer_prof.server.effective_per_slot_limit() == 131072
+    assert glimmer_prof.server.slot_save_path is None
+    assert glimmer_prof.server.scheduler_mode == "dynamic_pooled"
+    assert glimmer_prof.server.cache_ram_mib == 0
+    assert glimmer_prof.server.context_shift is False
+    assert glimmer_prof.server.speculative is not None
+    assert glimmer_prof.roles["executive"].effective_input_budget(glimmer_prof.server) == 49152
+    assert glimmer_prof.roles["worker_research"].effective_input_budget(glimmer_prof.server) == 32768
+    assert cfg_default.salience.stage1_micro_gate.provisional_thresholds.engage_min_prob == 0.90
+    assert cfg_default.salience.stage1_micro_gate.provisional_thresholds.note_min_prob == 0.35
+
+    # Qwen3-30B-A3B profile remains fully intact and selectable via profile_override
+    cfg = load_config("config", profile_override="profile_a_4090_moe")
     assert cfg.models.active_profile == "profile_a_4090_moe"
     profile = cfg.models.current_profile
-    assert profile.roles["perception_micro"].id_slot == 0
-    assert profile.roles["perception_full"].id_slot == 0
-    assert profile.roles["executive"].id_slot == 1
-    assert profile.roles["worker_research"].id_slot == 2
-    assert profile.roles["consolidator"].id_slot == 2
+    assert profile.roles["perception_micro"].effective_preferred_slot == 0
+    assert profile.roles["perception_full"].effective_preferred_slot == 0
+    assert profile.roles["executive"].effective_preferred_slot == 1
+    assert profile.roles["worker_research"].effective_preferred_slot == 2
+    assert profile.roles["consolidator"].effective_preferred_slot == 2
     assert profile.server is not None
     assert profile.server.slot_save_path is None
+    assert profile.server.scheduler_mode == "dynamic_pooled"
+    assert profile.server.kv_unified_per_slot is None
+    assert profile.server.effective_per_slot_limit() == 24576
+    assert profile.server.cache_ram_mib == 0
+    assert profile.server.context_shift is False
+    assert profile.server.scheduler.perception_reserve_tokens == 2560
+    assert profile.server.scheduler.executive_reserve_tokens == 5632
     assert cfg.security.bootstrap_persons["alice"].permission_tier == PermissionTier.OWNER
 
     # ServerLaunchConfig.build_command() wires every server YAML field into CLI args
@@ -54,24 +79,37 @@ def test_load_project_configs() -> None:
     assert "--ctx-size" in cmd and cmd[cmd.index("--ctx-size") + 1] == "24576"
     assert "--parallel" in cmd and cmd[cmd.index("--parallel") + 1] == "3"
     assert "--kv-unified" in cmd
-    assert "--kv-unified-per-slot" in cmd and cmd[cmd.index("--kv-unified-per-slot") + 1] == "16384"
+    assert "--kv-unified-per-slot" not in cmd
+    assert "--cache-ram" in cmd and cmd[cmd.index("--cache-ram") + 1] == "0"
+    assert "--no-context-shift" in cmd
     assert "--cache-type-k" in cmd and cmd[cmd.index("--cache-type-k") + 1] == "q8_0"
     assert "--slot-save-path" not in cmd
 
-    # RoleModelConfig.max_input_tokens budget helper is actively wired & sums safely < 24,576 pool
+    # Legacy pinned rollback configuration preserves --kv-unified-per-slot and hard pinning
+    legacy_srv = profile.server.model_copy(
+        update={"scheduler_mode": "legacy_pinned", "kv_unified_per_slot": 16384}
+    )
+    assert legacy_srv.effective_per_slot_limit() == 16384
+    legacy_cmd = legacy_srv.build_command("./models/Qwen3-30B-A3B-Q4_K_M.gguf")
+    assert "--kv-unified-per-slot" in legacy_cmd
+    assert legacy_cmd[legacy_cmd.index("--kv-unified-per-slot") + 1] == "16384"
+    assert profile.roles["executive"].effective_pinned_slot("legacy_pinned") == 1
+    assert profile.roles["executive"].effective_pinned_slot("dynamic_pooled") is None
+
+    # Bounded role policy ceilings remain enforced even when kv_unified_per_slot is lifted
     worker = profile.roles["worker_research"]
     exec_role = profile.roles["executive"]
-    assert worker.effective_input_budget(profile.server) == 10000
-    assert exec_role.effective_input_budget(profile.server) == 6500
+    assert worker.effective_input_budget(profile.server) == 14700
+    assert exec_role.effective_input_budget(profile.server) == 19500
     assert (
         worker.effective_input_budget(profile.server)
         + worker.max_tokens
-        + exec_role.effective_input_budget(profile.server)
-        + exec_role.max_tokens
-        + 2048
+        + worker.reserved_thinking_tokens()
+        + profile.server.scheduler.perception_reserve_tokens
+        + profile.server.scheduler.executive_reserve_tokens
         <= profile.server.ctx_size
     )
-    huge = "x" * 60000
+    huge = "x" * 120000
     truncated = worker.truncate_to_input_budget(huge, server=profile.server)
     assert len(truncated) < len(huge)
     assert "truncated" in truncated

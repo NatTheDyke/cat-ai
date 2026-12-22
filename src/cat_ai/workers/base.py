@@ -34,7 +34,8 @@ from cat_ai.runtime.inference_queue import (
     InferenceQueueError,
     ReservationAbortedError,
 )
-from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.runtime.llama_client import LlamaServerClient, TokenizationUnavailableError
+from cat_ai.runtime.resource_allocator import InterruptionCause
 from cat_ai.schemas.common import (
     CapturePolicy,
     FrozenModel,
@@ -471,19 +472,28 @@ class BaseWorker:
     def _admitted_prompt_token_budget(self, inference_queue: InferenceQueue) -> int:
         """
         Compute admitted prompt token cap respecting:
-        1. `role_config.effective_input_budget(server_config)` minus thinking headroom
-           (`<= 10,000` research / `<= 9,500` coding in Profile A), AND
-        2. `inference_queue` per-slot / unified KV limits so `ContextBudgetExceededError`
+        1. Dynamic pooled headroom (`plan_input_budget`) when `scheduler_mode == "dynamic_pooled"`,
+        2. `role_config.effective_input_budget(server_config)` minus thinking headroom in
+           `legacy_pinned` mode (`<= 10,000` research / `<= 9,500` coding in Profile A), AND
+        3. `inference_queue` per-slot / unified KV limits so `ContextBudgetExceededError`
            never occurs from oversized tool output.
         """
         thinking = self._role.reserved_thinking_tokens()
-        role_budget = self._role.effective_input_budget(
-            self._server, template_overhead_tokens=_TEMPLATE_OVERHEAD_TOKENS
-        )
         queue_cap = min(inference_queue.per_slot_limit, inference_queue.ctx_size)
         queue_max_prompt = max(
             queue_cap - self._role.max_tokens - thinking - _TEMPLATE_OVERHEAD_TOKENS,
             1,
+        )
+        if inference_queue.scheduler_mode == "dynamic_pooled":
+            plan = inference_queue.plan_input_budget(
+                priority=PRIORITY_WORKER,
+                role=self._role,
+                thinking_tokens=thinking,
+                template_overhead=_TEMPLATE_OVERHEAD_TOKENS,
+            )
+            return min(max(plan.recommended_input_tokens, plan.min_input_tokens), queue_max_prompt)
+        role_budget = self._role.effective_input_budget(
+            self._server, template_overhead_tokens=_TEMPLATE_OVERHEAD_TOKENS
         )
         if role_budget is None:
             return queue_max_prompt
@@ -601,19 +611,23 @@ class BaseWorker:
                     "\n...[truncated to role input token budget]",
                 )
 
-        # Ensure role-level truncate_to_input_budget invariant is also satisfied.
+        # Enforce role-level truncate_to_input_budget invariant when a tighter explicit cap applies.
         role_budget = self._role.effective_input_budget(
             self._server, template_overhead_tokens=_TEMPLATE_OVERHEAD_TOKENS
         )
-        if role_budget is not None:
-            role_max_chars = int(role_budget * _CHARS_PER_TOKEN)
-            if len(self._system_prompt) + len(rendered) > role_max_chars:
-                allow_user = max(role_max_chars - len(self._system_prompt), 64)
-                rendered = _truncate_preserving_untrusted_tag(
-                    rendered,
-                    allow_user,
-                    "\n...[truncated to role input token budget]",
-                )
+        effective_budget = (
+            min(role_budget, admitted_prompt_tokens)
+            if role_budget is not None
+            else admitted_prompt_tokens
+        )
+        role_max_chars = int(effective_budget * _CHARS_PER_TOKEN)
+        if len(self._system_prompt) + len(rendered) > role_max_chars:
+            allow_user = max(role_max_chars - len(self._system_prompt), 64)
+            rendered = _truncate_preserving_untrusted_tag(
+                rendered,
+                allow_user,
+                "\n...[truncated to role input token budget]",
+            )
 
         messages = [
             {"role": "system", "content": self._system_prompt},
@@ -655,8 +669,20 @@ class BaseWorker:
         handoff_label: InformationLabel,
         inference_queue: InferenceQueue,
         abort_event: asyncio.Event,
+        is_fenced: Callable[[Collection[str]], bool] | None = None,
+        stream_id: str | None = None,
+        audience_revision: int | None = None,
+        max_preempt_retries_per_round: int = 3,
     ) -> tuple[WorkerResult, InformationLabel]:
-        """Execute one isolated worker job on Slot 2 with cooperative abort & timeout."""
+        """
+        Execute one isolated worker job with cooperative abort, timeout, dynamic slot
+        acquisition, and typed interruption precedence (`H4`):
+        - Retries an interrupted LLM round ONLY on `InterruptionCause.SCHEDULER_PREEMPT`
+          (up to `max_preempt_retries_per_round`, within deadline, preserving prior tool
+          observations with zero tool replay).
+        - Higher-precedence causes (`PRIVACY_INVALIDATION`, `AUTH_REVOCATION`, `USER_CANCEL`,
+          `DEADLINE_EXCEEDED`, `BACKEND_FAILURE`) terminate immediately without retry.
+        """
         if job_spec.worker != self._worker_name:
             raise ValueError(
                 f"Worker '{self._worker_name}' cannot run job_spec.worker={job_spec.worker!r}"
@@ -684,6 +710,21 @@ class BaseWorker:
         observations: list[str] = []
         last_parsed: ResearchWorkerLLMOutput | CodingWorkerLLMOutput | None = None
         tool_rounds_used = 0
+        preempt_retries_this_round = 0
+
+        fence_deps = frozenset({str(job_id), str(goal_id), *validated_label.source_ids})
+        context_stamp = inference_queue.stamp_context(
+            stream_id=stream_id or f"worker:{job_id}",
+            audience_revision=audience_revision or 1,
+            capture_policy=validated_label.capture_policy.value,
+            allowed_scopes=validated_label.visibility_constraints,
+            source_dependency_ids=fence_deps,
+            content_expires_at=validated_label.content_expires_at,
+        )
+        validate_context = inference_queue.build_context_validator(
+            context_stamp,
+            is_fenced=is_fenced,
+        )
 
         def _build_result(
             *,
@@ -714,7 +755,7 @@ class BaseWorker:
             return res, out_label
 
         try:
-            if abort_event.is_set():
+            if abort_event.is_set() or validate_context() is not None:
                 return _build_result(
                     status="failed" if timed_out else "cancelled",
                     summary=(
@@ -726,14 +767,17 @@ class BaseWorker:
                 )
 
             thinking_tokens = self._role.reserved_thinking_tokens()
-            admitted_prompt_tokens = self._admitted_prompt_token_budget(inference_queue)
+            pass2_overhead_suffix = (
+                "\n[Thinking budget reached.]\n</think>\n\n" if thinking_tokens > 0 else ""
+            )
 
             while True:
                 remaining_sec = deadline_mono - time.monotonic()
                 if remaining_sec <= 0.0:
                     timed_out = True
                     abort_event.set()
-                if abort_event.is_set():
+                ctx_cause = validate_context()
+                if abort_event.is_set() or ctx_cause is not None:
                     return _build_result(
                         status="failed" if timed_out else "cancelled",
                         summary=(
@@ -748,7 +792,8 @@ class BaseWorker:
                         error="worker_timeout" if timed_out else "aborted",
                     )
 
-                messages, prompt_tokens = self._build_budgeted_prompt(
+                admitted_prompt_tokens = self._admitted_prompt_token_budget(inference_queue)
+                messages, est_prompt_tokens = self._build_budgeted_prompt(
                     phrased_context=job_spec.phrased_context,
                     observations=observations,
                     tool_rounds_used=tool_rounds_used,
@@ -756,28 +801,158 @@ class BaseWorker:
                 )
                 round_timeout = max(min(self._role.timeout_sec, remaining_sec), 0.001)
 
+                # Live strict rendered tokenization (`P2-H1`): live servers fail closed on error;
+                # offline MockTransport tests use `/apply-template` + `/tokenize` when stubbed or
+                # `SyntheticMockTokenizer` for unstubbed legacy mocks.
+                if not self._client.is_mock_transport:
+                    try:
+                        exact_tokens, _ = await self._client.count_rendered_tokens_strict(
+                            messages=messages,
+                            add_generation_prompt=True,
+                            enable_thinking=(thinking_tokens > 0),
+                            reasoning_effort=self._role.reasoning_effort,
+                            extra_suffix=pass2_overhead_suffix,
+                            timeout_sec=min(round_timeout, 10.0),
+                            abort_event=abort_event,
+                            allow_mock_fallback=False,
+                        )
+                    except TokenizationUnavailableError as exc:
+                        logger.warning(
+                            "Worker '%s' job %s live tokenization unavailable: %s",
+                            self._worker_name,
+                            job_id,
+                            exc,
+                        )
+                        return _build_result(
+                            status="failed",
+                            summary="Worker could not verify prompt token budget.",
+                            error=f"tokenization_unavailable: {exc}",
+                        )
+                    desired_prompt_tokens = max(exact_tokens, 1)
+                else:
+                    desired_prompt_tokens = est_prompt_tokens
+
+                # If rendered tokens exceed admitted cap, trim and re-verify once before acquire.
+                if desired_prompt_tokens > admitted_prompt_tokens:
+                    shrink_ratio = max(admitted_prompt_tokens / max(desired_prompt_tokens, 1), 0.25)
+                    tighter_budget = max(int(admitted_prompt_tokens * shrink_ratio * 0.92), 128)
+                    messages, est_prompt_tokens = self._build_budgeted_prompt(
+                        phrased_context=job_spec.phrased_context,
+                        observations=observations,
+                        tool_rounds_used=tool_rounds_used,
+                        admitted_prompt_tokens=tighter_budget,
+                    )
+                    if not self._client.is_mock_transport:
+                        try:
+                            exact_tokens, _ = await self._client.count_rendered_tokens_strict(
+                                messages=messages,
+                                add_generation_prompt=True,
+                                enable_thinking=(thinking_tokens > 0),
+                                reasoning_effort=self._role.reasoning_effort,
+                                extra_suffix=pass2_overhead_suffix,
+                                timeout_sec=min(round_timeout, 10.0),
+                                abort_event=abort_event,
+                                allow_mock_fallback=False,
+                            )
+                        except TokenizationUnavailableError as exc:
+                            return _build_result(
+                                status="failed",
+                                summary="Worker could not verify trimmed prompt token budget.",
+                                error=f"tokenization_unavailable: {exc}",
+                            )
+                        if exact_tokens > admitted_prompt_tokens:
+                            return _build_result(
+                                status="failed",
+                                summary="Worker prompt exceeded admitted token budget after trim.",
+                                error="context_budget_exceeded",
+                            )
+                        desired_prompt_tokens = max(exact_tokens, 1)
+                    else:
+                        desired_prompt_tokens = min(est_prompt_tokens, admitted_prompt_tokens)
+
+                pinned_slot = self._role.effective_pinned_slot(inference_queue.scheduler_mode)
+                preferred_slot = self._role.effective_preferred_slot
+                min_prompt_arg: int | None = None
+                if inference_queue.scheduler_mode == "dynamic_pooled":
+                    min_prompt_arg = min(
+                        max(self._role.min_input_tokens, 256), desired_prompt_tokens
+                    )
+
+                retry_round = False
+                completion = None
                 try:
                     async with inference_queue.slot_session(
-                        id_slot=self._role.id_slot,
+                        id_slot=pinned_slot,
+                        preferred_slot=preferred_slot,
                         priority=PRIORITY_WORKER,
-                        prompt_tokens=prompt_tokens,
+                        prompt_tokens=desired_prompt_tokens,
+                        min_prompt_tokens=min_prompt_arg,
                         output_tokens=self._role.max_tokens,
                         thinking_tokens=thinking_tokens,
                         template_overhead=_TEMPLATE_OVERHEAD_TOKENS,
                         prefix_key=f"worker:{self._worker_name}",
                         abort_event=abort_event,
                         preempt_lower_priority=True,
+                        preempt_policy="graceful_yield",
                         timeout_sec=round_timeout,
+                        wipe_on_release=True,
+                        context_stamp=context_stamp,
+                        validate_context=validate_context,
+                        telemetry_persistable=(
+                            validated_label.capture_policy != CapturePolicy.NO_STORE
+                        ),
+                        requester=f"worker:{self._worker_name}:{job_id.hex[:8]}",
                     ) as slot_res:
+                        # Elastic post-grant trim if granted prompt budget < desired (`H1`)
+                        if (
+                            slot_res.granted_prompt_tokens > 0
+                            and slot_res.granted_prompt_tokens < desired_prompt_tokens
+                        ):
+                            messages, _ = self._build_budgeted_prompt(
+                                phrased_context=job_spec.phrased_context,
+                                observations=observations,
+                                tool_rounds_used=tool_rounds_used,
+                                admitted_prompt_tokens=slot_res.granted_prompt_tokens,
+                            )
+                            if not self._client.is_mock_transport:
+                                exact_trimmed, _ = await self._client.count_rendered_tokens_strict(
+                                    messages=messages,
+                                    add_generation_prompt=True,
+                                    enable_thinking=(thinking_tokens > 0),
+                                    reasoning_effort=self._role.reasoning_effort,
+                                    extra_suffix=pass2_overhead_suffix,
+                                    timeout_sec=min(round_timeout, 10.0),
+                                    abort_event=slot_res.interrupt_event,
+                                    allow_mock_fallback=False,
+                                )
+                                if exact_trimmed > slot_res.granted_prompt_tokens:
+                                    inference_queue.set_release_hint(
+                                        slot_res, aborted=False, resident_tokens=0
+                                    )
+                                    return _build_result(
+                                        status="failed",
+                                        summary="Worker prompt exceeded granted token budget.",
+                                        error="context_budget_exceeded",
+                                    )
+
+                        # Checkpoint 3: Pre-dispatch context revalidation & active transition (`P2-C4`)
+                        inference_queue.mark_reservation_active(slot_res)
+
+                        def _checkpoint4_pass2() -> None:
+                            c4 = validate_context()
+                            if c4 is not None and slot_res.lease is not None:
+                                slot_res.lease.record_interruption(c4)
+
                         t_call = time.perf_counter()
                         try:
                             completion = await self._client.chat_complete_with_thinking_cap(
                                 messages=messages,
                                 thinking_cap_tokens=thinking_tokens,
                                 model=self._role.model,
-                                id_slot=self._role.id_slot,
+                                id_slot=slot_res.id_slot,
                                 max_tokens=self._role.max_tokens,
                                 temperature=self._role.temperature,
+                                reasoning_effort=self._role.reasoning_effort,
                                 response_format={
                                     "type": "json_schema",
                                     "json_schema": {
@@ -786,8 +961,10 @@ class BaseWorker:
                                         "schema": self._output_schema,
                                     },
                                 },
-                                abort_event=slot_res.abort_event,
+                                abort_event=slot_res.interrupt_event,
                                 timeout_sec=round_timeout,
+                                on_before_pass2=_checkpoint4_pass2,
+                                extra_params=self._role.sampling_extra_params() or None,
                             )
                         except (httpx.HTTPError, TimeoutError) as exc:
                             close_ms = (time.perf_counter() - t_call) * 1000.0
@@ -796,8 +973,19 @@ class BaseWorker:
                                 aborted=True,
                                 resident_tokens=0,
                                 client_close_ms=close_ms,
+                                wipe_on_release=True,
                             )
-                            if abort_event.is_set() or slot_res.abort_event.is_set():
+                            cause = slot_res.interruption_cause()
+                            if (
+                                cause == InterruptionCause.SCHEDULER_PREEMPT
+                                and not abort_event.is_set()
+                                and not timed_out
+                                and validate_context() is None
+                                and preempt_retries_this_round < max_preempt_retries_per_round
+                                and (deadline_mono - time.monotonic()) > 0.05
+                            ):
+                                retry_round = True
+                            elif abort_event.is_set() or slot_res.interrupt_event.is_set():
                                 return _build_result(
                                     status="failed" if timed_out else "cancelled",
                                     summary=(
@@ -807,58 +995,76 @@ class BaseWorker:
                                     ),
                                     error="worker_timeout" if timed_out else "aborted",
                                 )
-                            is_timeout = isinstance(exc, (TimeoutError, httpx.TimeoutException))
-                            logger.warning(
-                                "Worker '%s' job %s inference error: %s",
-                                self._worker_name,
-                                job_id,
-                                exc,
-                            )
-                            return _build_result(
-                                status="failed",
-                                summary="Worker inference request failed.",
-                                error=(
-                                    "worker_timeout"
-                                    if is_timeout
-                                    else f"{type(exc).__name__}: {exc}"
-                                ),
-                            )
+                            else:
+                                is_timeout = isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                                logger.warning(
+                                    "Worker '%s' job %s inference error: %s",
+                                    self._worker_name,
+                                    job_id,
+                                    exc,
+                                )
+                                return _build_result(
+                                    status="failed",
+                                    summary="Worker inference request failed.",
+                                    error=(
+                                        "worker_timeout"
+                                        if is_timeout
+                                        else f"{type(exc).__name__}: {exc}"
+                                    ),
+                                )
 
-                        was_aborted = (
-                            completion.aborted
-                            or abort_event.is_set()
-                            or slot_res.abort_event.is_set()
-                        )
-                        if was_aborted:
-                            close_ms = (time.perf_counter() - t_call) * 1000.0
-                            inference_queue.set_release_hint(
-                                slot_res,
-                                aborted=True,
-                                resident_tokens=0,
-                                client_close_ms=close_ms,
+                        if not retry_round and completion is not None:
+                            was_interrupted = (
+                                completion.aborted
+                                or abort_event.is_set()
+                                or slot_res.interrupt_event.is_set()
                             )
-                            return _build_result(
-                                status="failed" if timed_out else "cancelled",
-                                summary=(
-                                    "Worker timed out during inference."
-                                    if timed_out
-                                    else "Worker aborted during inference."
-                                ),
-                                structured_data=(
-                                    dict(last_parsed.structured_data)
-                                    if last_parsed is not None
-                                    else {}
-                                ),
-                                verbatim_block=self._extract_verbatim_block(last_parsed),
-                                error="worker_timeout" if timed_out else "aborted",
-                            )
-
-                        # Release Slot 2 without pinning worker cache across unrelated jobs/NO_STORE.
-                        inference_queue.set_release_hint(
-                            slot_res,
-                            aborted=False,
-                            resident_tokens=0,
-                        )
+                            if was_interrupted:
+                                close_ms = (time.perf_counter() - t_call) * 1000.0
+                                inference_queue.set_release_hint(
+                                    slot_res,
+                                    aborted=True,
+                                    resident_tokens=0,
+                                    client_close_ms=close_ms,
+                                    wipe_on_release=True,
+                                )
+                                cause = slot_res.interruption_cause()
+                                if (
+                                    cause == InterruptionCause.SCHEDULER_PREEMPT
+                                    and not abort_event.is_set()
+                                    and not timed_out
+                                    and validate_context() is None
+                                    and preempt_retries_this_round < max_preempt_retries_per_round
+                                    and (deadline_mono - time.monotonic()) > 0.05
+                                ):
+                                    retry_round = True
+                                else:
+                                    return _build_result(
+                                        status="failed" if timed_out else "cancelled",
+                                        summary=(
+                                            "Worker timed out during inference."
+                                            if timed_out
+                                            else "Worker aborted during inference."
+                                        ),
+                                        structured_data=(
+                                            dict(last_parsed.structured_data)
+                                            if last_parsed is not None
+                                            else {}
+                                        ),
+                                        verbatim_block=self._extract_verbatim_block(last_parsed),
+                                        error="worker_timeout" if timed_out else "aborted",
+                                    )
+                            else:
+                                inference_queue.report_completion_occupancy(
+                                    slot_res, timings=completion.timings
+                                )
+                                # Release slot without pinning worker cache across unrelated jobs/NO_STORE.
+                                inference_queue.set_release_hint(
+                                    slot_res,
+                                    aborted=False,
+                                    resident_tokens=0,
+                                    wipe_on_release=True,
+                                )
                 except ReservationAbortedError:
                     return _build_result(
                         status="failed" if timed_out else "cancelled",
@@ -875,7 +1081,7 @@ class BaseWorker:
                         summary="Worker timed out waiting for Slot 2.",
                         error="worker_timeout",
                     )
-                except InferenceQueueError as exc:
+                except (InferenceQueueError, TokenizationUnavailableError) as exc:
                     logger.warning(
                         "Worker '%s' job %s slot admission failed: %s",
                         self._worker_name,
@@ -887,6 +1093,12 @@ class BaseWorker:
                         summary="Worker failed to acquire Slot 2.",
                         error=f"{type(exc).__name__}: {exc}",
                     )
+
+                if retry_round:
+                    preempt_retries_this_round += 1
+                    continue
+                assert completion is not None
+                preempt_retries_this_round = 0
 
                 try:
                     parsed = self._parse_llm_output(completion.content)
@@ -1188,6 +1400,9 @@ class WorkerRunner:
                             handoff_label=validated_label,
                             inference_queue=self._inference_queue,
                             abort_event=abort_event,
+                            is_fenced=self._check_fenced,
+                            stream_id=stream_id,
+                            audience_revision=audience_revision,
                         )
                     except asyncio.CancelledError:
                         self._suppressed_job_ids.add(job_id)

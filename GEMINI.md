@@ -1,6 +1,6 @@
 # cat-ai — AI Agent Context (`GEMINI.md`)
 
-Hardware-calibrated, security-hardened local cognitive AI companion (`v0.1.0`, normative spec v2.3). Stateful async Python runtime coupling deterministic present-tense state, code-enforced `InformationLabel` lattices, policy-gated MCP dispatch, and 4-tier bi-temporal SQLite memory to a single `llama-server` process (`Qwen3-30B-A3B` across 3 pinned unified-KV slots).
+Hardware-calibrated, security-hardened local cognitive AI companion (`v0.1.0`, normative spec v2.3). Stateful async Python runtime coupling deterministic present-tense state, code-enforced `InformationLabel` lattices, policy-gated MCP dispatch, and 4-tier bi-temporal SQLite memory to a single `llama-server` process (`Muse-Glimmer-1.5-30B` + `DFlash-2` speculative default `profile_a_4090_glimmer`, or `Qwen3-30B-A3B` via `--profile profile_a_4090_moe`, across a 3-slot dynamic pooled unified-KV scheduler backed by `PriorityResourceAllocator`).
 
 ## Tech Stack & Verification Commands
 
@@ -11,11 +11,11 @@ Hardware-calibrated, security-hardened local cognitive AI companion (`v0.1.0`, n
 - **Branch-Arm Coverage (CPython 3.14+ `sys.monitoring`):** `.venv/bin/python tools/branch_coverage.py` (custom target: `--target src/cat_ai/output/coordinator.py`)
 - **Build Wheel:** `.venv/bin/pip wheel --no-deps -w dist .`
 - **Runtime & CLI Entry Points:**
-  - Headless / Sim runtime: `.venv/bin/python -m cat_ai.main [--db data/cat_ai.db] [--config-dir config] [--no-consolidation] [--sim] [--log-level {DEBUG,INFO,WARNING,ERROR}]`
-  - Interactive room & DM simulator: `.venv/bin/cat-ai-sim [--db data/cat_ai_sim.db] [--config-dir config]`
-  - Replay eval harness: `.venv/bin/cat-ai-eval [--runner {mock,micro_gate,baseline,both}] [--split {calibration,test}] [--mode {closed_loop,teacher_forced}] [--dataset-dir tests/eval_conversations] [--config-dir config] [--base-url http://127.0.0.1:8080] [--model qwen3-30b-a3b] [--show-errors] [--allow-test-error-inspection] [--json-out <path>]`
-  - Live `llama-server` probes: `.venv/bin/cat-ai-probes [--config-dir config] [--base-url <url>] [--model <name>] [--probe {all,vram,logprobs,prefix,thinking,contention,kv_pool,slot2_contention} ...] [--contention-samples 50] [--json-out <path>]`
-  - Trap-guarded live GPU gate (requires no running `llama-server` and desktop VRAM `< 3000 MiB`): `tools/live_gate.sh [OUT_DIR]`
+  - Headless / Sim runtime: `.venv/bin/python -m cat_ai.main [--db data/cat_ai.db] [--config-dir config] [--profile <name>] [--no-consolidation] [--sim] [--log-level {DEBUG,INFO,WARNING,ERROR}]`
+  - Interactive room & DM simulator: `.venv/bin/cat-ai-sim [--db data/cat_ai_sim.db] [--config-dir config] [--profile <name>]`
+  - Replay eval harness: `.venv/bin/cat-ai-eval [--runner {mock,micro_gate,baseline,both}] [--split {calibration,test}] [--mode {closed_loop,teacher_forced}] [--dataset-dir tests/eval_conversations] [--config-dir config] [--profile <name>] [--base-url http://127.0.0.1:8080] [--model qwen3-30b-a3b] [--show-errors] [--allow-test-error-inspection] [--json-out <path>]`
+  - Live `llama-server` probes: `.venv/bin/cat-ai-probes [--config-dir config] [--profile <name>] [--base-url <url>] [--model <name>] [--probe {all,vram,logprobs,prefix,thinking,contention,kv_pool,slot2_contention,dynamic_context} ...] [--contention-samples 50] [--json-out <path>]`
+  - Trap-guarded live GPU gate (requires no running `llama-server` and desktop VRAM `< 3000 MiB`): `tools/live_gate.sh [OUT_DIR] [PROFILE]` (optional `PROBES=...`, `RUN_CALIBRATION_EVAL=1`)
 
 ## Codebase Conventions & Invariants
 
@@ -53,7 +53,7 @@ Hardware-calibrated, security-hardened local cognitive AI companion (`v0.1.0`, n
 - **Documentation:** `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/README.md`
 - **Schemas:** `src/cat_ai/schemas/common.py`, `src/cat_ai/schemas/perception.py`, `src/cat_ai/schemas/state.py`, `src/cat_ai/schemas/executive.py`
 - **Bootstrap & Ingress:** `src/cat_ai/main.py`, `src/cat_ai/bus/event_bus.py`, `src/cat_ai/sensory/text_sim.py`
-- **Engine, Lanes & Scheduler:** `src/cat_ai/runtime/engine.py`, `src/cat_ai/runtime/wiring.py`, `src/cat_ai/runtime/turn_control.py`, `src/cat_ai/runtime/turn_types.py`, `src/cat_ai/runtime/control_lane.py`, `src/cat_ai/runtime/perception_turn.py`, `src/cat_ai/runtime/private_watch_lane.py`, `src/cat_ai/runtime/executive_turn.py`, `src/cat_ai/runtime/stance_handlers.py`, `src/cat_ai/runtime/worker_reentry.py`, `src/cat_ai/runtime/forget_flow.py`, `src/cat_ai/runtime/deliberation.py`, `src/cat_ai/runtime/inference_queue.py`, `src/cat_ai/runtime/llama_client.py`, `src/cat_ai/runtime/json_streamer.py`, `src/cat_ai/runtime/embeddings.py`
+- **Engine, Lanes & Scheduler:** `src/cat_ai/runtime/engine.py`, `src/cat_ai/runtime/wiring.py`, `src/cat_ai/runtime/turn_control.py`, `src/cat_ai/runtime/turn_types.py`, `src/cat_ai/runtime/control_lane.py`, `src/cat_ai/runtime/perception_turn.py`, `src/cat_ai/runtime/private_watch_lane.py`, `src/cat_ai/runtime/executive_turn.py`, `src/cat_ai/runtime/stance_handlers.py`, `src/cat_ai/runtime/worker_reentry.py`, `src/cat_ai/runtime/forget_flow.py`, `src/cat_ai/runtime/deliberation.py`, `src/cat_ai/runtime/resource_allocator.py`, `src/cat_ai/runtime/inference_queue.py`, `src/cat_ai/runtime/llama_client.py`, `src/cat_ai/runtime/json_streamer.py`, `src/cat_ai/runtime/embeddings.py`
 - **Perception & State:** `src/cat_ai/perception/pre_gate.py`, `src/cat_ai/perception/micro_gate.py`, `src/cat_ai/perception/full_parser.py`, `src/cat_ai/perception/identity.py`, `src/cat_ai/state/world_state.py`, `src/cat_ai/state/attention_agenda.py`
 - **Security & Policy:** `src/cat_ai/security/policy.py`, `src/cat_ai/security/context_assembler.py`, `src/cat_ai/security/commitment_labels.py`, `src/cat_ai/security/efference_labels.py`
 - **Executive, MCP & Workers:** `src/cat_ai/executive/planner.py`, `src/cat_ai/executive/goals.py`, `src/cat_ai/executive/actions.py`, `src/cat_ai/executive/tool_outcomes.py`, `src/cat_ai/mcp/registry.py`, `src/cat_ai/mcp/builtin_servers/{personal,virtual_home,readability_fetch,dev_readonly}.py`, `src/cat_ai/workers/{base,research,coding}.py`

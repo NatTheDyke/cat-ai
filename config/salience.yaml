@@ -47,11 +47,19 @@ stage1_micro_gate:
     silent: "S"
     note: "N"
     engage: "E"
-  # Provisional probability cutoffs tuned via Phase 0 calibration split
+  # Provisional probability cutoffs tuned via Phase 0 calibration split (Qwen3-30B-A3B default)
   provisional_thresholds:
     engage_min_prob: 0.95
     note_min_prob: 0.50
     min_candidate_mass: 0.50
     proactive_cooldown_sec: 30
+  # Per-profile calibrated overrides (auto-applied by load_config based on active_profile)
+  profile_thresholds:
+    profile_a_4090_glimmer:
+      # Calibrated strictly on --split calibration for Muse-Glimmer-1.5-30B
+      engage_min_prob: 0.90
+      note_min_prob: 0.35
+      min_candidate_mass: 0.50
+      proactive_cooldown_sec: 30
   adjacency_window_turns: 8
   max_watch_items: 12

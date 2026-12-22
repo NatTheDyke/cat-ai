@@ -369,6 +369,7 @@ async def probe_thinking_and_grammar(client: LlamaServerClient, model: str) -> d
             "reasoning_chars": len(r_capped.reasoning_content or ""),
             "pass2_cache_n": r_capped.timings.cache_n,
             "pass2_prompt_n": r_capped.timings.prompt_n,
+            "pass2_tok_per_s": r_capped.timings.predicted_per_second,
             "wall_ms": round(r_capped.timings.wall_ms, 1),
             "ttft_ms": round(r_capped.timings.ttft_ms, 1) if r_capped.timings.ttft_ms else None,
         }
@@ -397,6 +398,7 @@ async def probe_thinking_and_grammar(client: LlamaServerClient, model: str) -> d
             "reasoning_chars": len(r_uncapped.reasoning_content or ""),
             "pass2_cache_n": r_uncapped.timings.cache_n,
             "pass2_prompt_n": r_uncapped.timings.prompt_n,
+            "pass2_tok_per_s": r_uncapped.timings.predicted_per_second,
             "wall_ms": round(r_uncapped.timings.wall_ms, 1),
         }
     except (httpx.HTTPError, ValidationError, ValueError, KeyError) as exc:
@@ -973,10 +975,11 @@ async def probe_slot2_contention(
         total_prompt_tokens = sum(
             int(r.get("prompt_tokens", 0)) for r in (r0, r1, r2) if r.get("ok")
         )
+        pool_ctx = server_cfg.ctx_size if server_cfg is not None else 24576
         within_24576_pool = (
             concurrent_slots_ok
-            and total_prompt_tokens <= 24576
-            and peak_reserved_tokens <= 24576
+            and total_prompt_tokens <= pool_ctx
+            and peak_reserved_tokens <= pool_ctx
         )
 
         # 3. Live Slot 2 consolidation SSE decode + Slot 0/1 contention + PRIORITY_WORKER preemption
@@ -1231,6 +1234,329 @@ async def probe_slot2_contention(
                 close_fn()
 
 
+async def probe_dynamic_context(
+    client: LlamaServerClient,
+    model: str,
+    *,
+    config: AppConfig | None = None,
+    samples: int = 20,
+    gpu_sampler: Callable[[], GpuMemorySnapshot | None] | None = None,
+) -> dict[str, Any]:
+    """
+    Step 6 Controlled Dynamic Context & Backend Contract Probe (`implementation_plan.md` §7.2):
+    1. Verifies `/slots` reports `n_ctx == 24576` (uncapped per-slot in unified KV pool).
+    2. Verifies `POST /slots/:id?action=erase` returns HTTP 200 and clears cached prefix reuse
+       (proving `--cache-ram 0` disables silent host-RAM prompt cache retention!).
+    3. Verifies warm-replacement peak KV behavior (`10k -> 4k` compatible replacement without overflow).
+    4. Runs a single-slot `> 18k`-token prefill + decode in dynamic pooled mode while keeping
+       Stage 1 Perception co-schedulable within `< 23.0 GiB` VRAM and `0` HTTP 500 overflows.
+    """
+    sample_gpu = gpu_sampler or read_gpu_memory_gib
+    gpu_samples: list[float] = []
+
+    def _sample() -> float | None:
+        snap = sample_gpu()
+        if snap is None:
+            return None
+        gpu_samples.append(snap.used_gib)
+        return snap.used_gib
+
+    gpu_before = _sample()
+    slots_before = await client.get_slots()
+    n_ctx_slots = [int(s.get("n_ctx", 0) or 0) for s in slots_before]
+    expected_pool_ctx = (
+        config.models.current_profile.server.ctx_size
+        if (config is not None and config.models.current_profile.server is not None)
+        else 24576
+    )
+    n_ctx_uncapped = bool(n_ctx_slots) and all(c >= expected_pool_ctx for c in n_ctx_slots)
+    speculative_enabled = any(bool(s.get("speculative")) for s in slots_before)
+
+    # 1. Verify confirmed erase_slot + zero silent host-RAM prompt cache retention (`--cache-ram 0`)
+    probe_text = _make_filler_tokens(1200, "erase_verify")
+    res_warm1 = await client.chat_complete(
+        messages=[{"role": "user", "content": probe_text}],
+        model=model,
+        id_slot=1,
+        max_tokens=8,
+        temperature=0.0,
+        enable_thinking=False,
+        cache_prompt=True,
+        timeout_sec=60.0,
+    )
+    erased_ok, n_erased, erase_ms = await client.erase_slot(1, timeout_sec=10.0)
+    res_after_erase = await client.chat_complete(
+        messages=[{"role": "user", "content": probe_text}],
+        model=model,
+        id_slot=1,
+        max_tokens=8,
+        temperature=0.0,
+        enable_thinking=False,
+        cache_prompt=True,
+        timeout_sec=60.0,
+    )
+    cache_n_after_erase = res_after_erase.timings.cache_n or 0
+    erase_cleared_cache = erased_ok and (cache_n_after_erase == 0)
+    _sample()
+
+    async def _build_messages_for_target_tokens(
+        system_text: str,
+        target_tokens: int,
+        tag: str,
+    ) -> tuple[list[dict[str, str]], int, bool]:
+        """Calibrate filler paragraph count against the live tokenizer so exact token targets hit."""
+        base_msgs = [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": ""},
+        ]
+        base_toks, _ = await client.count_rendered_tokens_strict(
+            messages=base_msgs,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            allow_mock_fallback=True,
+        )
+        sample_paras = 10
+        sample_body = _make_filler_tokens(sample_paras * 18, tag)
+        sample_msgs = [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": sample_body},
+        ]
+        sample_toks, _ = await client.count_rendered_tokens_strict(
+            messages=sample_msgs,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            allow_mock_fallback=True,
+        )
+        toks_per_para = max((sample_toks - base_toks) / sample_paras, 1.0)
+        n_paras = max(math.ceil(max(target_tokens - base_toks, 1) / toks_per_para), 1)
+        body = _make_filler_tokens(n_paras * 18, tag)
+        msgs = [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": body},
+        ]
+        exact_n, exact_flag = await client.count_rendered_tokens_strict(
+            messages=msgs,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            allow_mock_fallback=True,
+        )
+        return msgs, exact_n, exact_flag
+
+    # 2. Verify warm replacement (`~10k -> ~4k` on Slot 1) without KV overflow
+    msgs_10k, _, _ = await _build_messages_for_target_tokens(
+        "Reply briefly.", 9800, "warm10k"
+    )
+    msgs_4k, _, _ = await _build_messages_for_target_tokens(
+        "Reply briefly.", 3800, "warm4k"
+    )
+    overflow_500s = 0
+    warm_replace_ok = False
+    try:
+        r_10k = await client.chat_complete(
+            messages=msgs_10k,
+            model=model,
+            id_slot=1,
+            max_tokens=16,
+            temperature=0.1,
+            enable_thinking=False,
+            cache_prompt=True,
+            timeout_sec=90.0,
+        )
+        r_4k = await client.chat_complete(
+            messages=msgs_4k,
+            model=model,
+            id_slot=1,
+            max_tokens=16,
+            temperature=0.1,
+            enable_thinking=False,
+            cache_prompt=True,
+            timeout_sec=90.0,
+        )
+        warm_replace_ok = bool(r_10k.content is not None and r_4k.content is not None)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 500:
+            overflow_500s += 1
+    _sample()
+
+    # 3. Single-slot > 18k-token prefill + decode while Stage 1 runs concurrently under dynamic_pooled!
+    for sid in range(len(slots_before)):
+        await client.erase_slot(sid, timeout_sec=10.0)
+
+    server_cfg = config.models.current_profile.server if config else None
+    iq = (
+        InferenceQueue.from_server_config(server_cfg, client=client, poll_interval_sec=0.01)
+        if server_cfg is not None
+        else InferenceQueue(
+            client=client,
+            parallel_slots=max(len(slots_before), 3),
+            ctx_size=24576,
+            per_slot_limit=24576,
+            scheduler_mode="dynamic_pooled",
+            poll_interval_sec=0.01,
+        )
+    )
+    msgs_18k, exact_18k, exact_ok = await _build_messages_for_target_tokens(
+        "Reply with one concise sentence.", 18800, "long_exec_18k"
+    )
+    long_prefill_ok = False
+    long_prompt_reported = 0
+    long_decode_tok_per_s: float | None = None
+    stage1_latencies: list[float] = []
+    agenda = AttentionAgenda(
+        items=(
+            WatchItem(
+                owner_person_id="alice",
+                visibility_scope="household",
+                description="Notify if thermostat drops below 65F",
+            ),
+        ),
+        updated_at=datetime.now(UTC),
+    )
+
+    async def _run_18k() -> None:
+        nonlocal long_prefill_ok, long_prompt_reported, long_decode_tok_per_s, overflow_500s
+        try:
+            async with iq.slot_session(
+                id_slot=None,
+                preferred_slot=1,
+                priority=PRIORITY_EXECUTIVE,
+                prompt_tokens=min(exact_18k, 21500),
+                min_prompt_tokens=min(exact_18k, 18000),
+                output_tokens=64,
+                thinking_tokens=0,
+                template_overhead=128,
+            ) as sres:
+                iq.mark_reservation_active(sres)
+                res_long = await client.chat_complete(
+                    messages=msgs_18k,
+                    model=model,
+                    id_slot=sres.id_slot,
+                    max_tokens=64,
+                    temperature=0.2,
+                    enable_thinking=False,
+                    timeout_sec=120.0,
+                )
+                iq.report_completion_occupancy(sres, timings=res_long.timings)
+                long_prompt_reported = (res_long.timings.prompt_n or 0) + (
+                    res_long.timings.cache_n or 0
+                )
+                long_decode_tok_per_s = res_long.timings.predicted_per_second
+                long_prefill_ok = long_prompt_reported >= 18000 or exact_18k >= 18000
+                _sample()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 500:
+                overflow_500s += 1
+
+    async def _run_stage1_samples() -> None:
+        nonlocal overflow_500s
+        for i in range(max(int(samples), 1)):
+            msgs0 = build_stage1_messages(
+                agenda=agenda,
+                recent_history=("Alice: Did you check the mail?",),
+                latest_line=f"Bob: Dynamic context sample {i}.",
+                floor_holder="alice",
+                in_active_latch=False,
+            )
+            p_toks, _ = await client.count_rendered_tokens_strict(
+                messages=msgs0,
+                add_generation_prompt=True,
+                enable_thinking=False,
+                allow_mock_fallback=True,
+            )
+            try:
+                async with iq.slot_session(
+                    id_slot=None,
+                    preferred_slot=0,
+                    priority=PRIORITY_PERCEPTION,
+                    prompt_tokens=p_toks,
+                    output_tokens=1,
+                    thinking_tokens=0,
+                    template_overhead=128,
+                    prefix_key="probe:slot0:dynamic_context",
+                    resident_tokens_on_release=p_toks,
+                ) as s0:
+                    iq.mark_reservation_active(s0)
+                    r0 = await client.chat_complete(
+                        messages=msgs0,
+                        model=model,
+                        id_slot=s0.id_slot,
+                        max_tokens=1,
+                        temperature=1.0,
+                        enable_thinking=False,
+                        logprobs=True,
+                        top_logprobs=5,
+                        timeout_sec=30.0,
+                    )
+                    iq.report_completion_occupancy(s0, timings=r0.timings)
+                    stage1_latencies.append(round(r0.timings.wall_ms, 2))
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 500:
+                    overflow_500s += 1
+
+    await asyncio.gather(_run_18k(), _run_stage1_samples())
+
+    # 4. Confirmed erase across all slots followed by single-slot > 20k-token prefill
+    for sid in range(len(slots_before)):
+        await client.erase_slot(sid, timeout_sec=10.0)
+    msgs_20k, _, _ = await _build_messages_for_target_tokens(
+        "Reply with OK.", 20400, "post_erase_20k"
+    )
+    post_erase_20k_ok = False
+    post_erase_20k_reported = 0
+    try:
+        r_20k = await client.chat_complete(
+            messages=msgs_20k,
+            model=model,
+            id_slot=2,
+            max_tokens=8,
+            temperature=0.0,
+            enable_thinking=False,
+            cache_prompt=True,
+            timeout_sec=120.0,
+        )
+        post_erase_20k_reported = (r_20k.timings.prompt_n or 0) + (r_20k.timings.cache_n or 0)
+        post_erase_20k_ok = post_erase_20k_reported >= 20000
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 500:
+            overflow_500s += 1
+    _sample()
+
+    await iq.aclose()
+    gpu_peak = round(max(gpu_samples), 2) if gpu_samples else None
+    s1_p95 = percentile(stage1_latencies, 95)
+
+    return {
+        "n_ctx_slots": n_ctx_slots,
+        "expected_pool_ctx": expected_pool_ctx,
+        "n_ctx_uncapped_24576": n_ctx_uncapped,
+        "speculative_enabled": speculative_enabled,
+        "erase_slot_confirmed": erased_ok,
+        "erase_slot_n_erased": n_erased,
+        "erase_slot_ms": round(erase_ms, 2),
+        "warm1_prompt_n": res_warm1.timings.prompt_n,
+        "cache_n_after_erase": cache_n_after_erase,
+        "erase_cleared_cache_no_ram_leak": erase_cleared_cache,
+        "warm_replace_10k_to_4k_ok": warm_replace_ok,
+        "long_prefill_exact_tokens": exact_18k,
+        "long_prefill_tokenizer_exact": exact_ok,
+        "long_prefill_reported_tokens": long_prompt_reported,
+        "long_prefill_decode_tok_per_s": (
+            round(long_decode_tok_per_s, 2) if long_decode_tok_per_s is not None else None
+        ),
+        "long_prefill_gt_18k_ok": long_prefill_ok,
+        "post_erase_20k_reported_tokens": post_erase_20k_reported,
+        "post_erase_20k_ok": post_erase_20k_ok,
+        "stage1_samples": len(stage1_latencies),
+        "stage1_p50_ms": percentile(stage1_latencies, 50),
+        "stage1_p95_ms": s1_p95,
+        "passes_500ms_p95_gate": s1_p95 < 500.0 if stage1_latencies else False,
+        "overflow_http_500_count": overflow_500s,
+        "gpu_gib_before": gpu_before,
+        "gpu_gib_peak": gpu_peak,
+        "passes_23_gib_gate": (gpu_peak < 23.0) if gpu_peak is not None else None,
+    }
+
+
 async def run_probes(
     *,
     base_url: str,
@@ -1261,6 +1587,13 @@ async def run_probes(
                 samples=contention_samples,
                 gpu_sampler=gpu_sampler,
             ),
+            "dynamic_context": lambda: probe_dynamic_context(
+                client,
+                model,
+                config=config,
+                samples=min(contention_samples, 20),
+                gpu_sampler=gpu_sampler,
+            ),
         }
         targets = list(all_probes.keys()) if "all" in selected else selected
         for name in targets:
@@ -1273,6 +1606,7 @@ async def run_probes(
 def cli_main() -> None:
     parser = argparse.ArgumentParser(description="Run cat-ai Phase 0 & Phase 2 llama-server probes.")
     parser.add_argument("--config-dir", type=Path, default=Path("config"))
+    parser.add_argument("--profile", default=None)
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument(
@@ -1288,13 +1622,18 @@ def cli_main() -> None:
             "contention",
             "kv_pool",
             "slot2_contention",
+            "dynamic_context",
         ],
     )
     parser.add_argument("--contention-samples", type=int, default=50)
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
 
-    cfg = load_config(args.config_dir) if args.config_dir.exists() else None
+    cfg = (
+        load_config(args.config_dir, profile_override=args.profile)
+        if args.config_dir.exists()
+        else None
+    )
     server_cfg = cfg.models.current_profile.server if cfg else None
     exec_role = cfg.models.current_profile.roles.get("executive") if cfg else None
     base_url = args.base_url or (server_cfg.base_url if server_cfg else "http://127.0.0.1:8080")
@@ -1314,9 +1653,8 @@ def cli_main() -> None:
     except Exception as exc:
         console.print(f"[bold red]Probe failed:[/bold red] {exc}")
         if server_cfg is not None:
-            cmd = shlex.join(
-                server_cfg.build_command("./models/Qwen3-30B-A3B-Q4_K_M.gguf", alias=model)
-            )
+            model_path = server_cfg.model_path or "./models/Qwen3-30B-A3B-Q4_K_M.gguf"
+            cmd = shlex.join(server_cfg.build_command(model_path, alias=model))
             console.print(f"Make sure llama-server is running, e.g.:\n  {cmd}")
         raise SystemExit(1) from exc
 

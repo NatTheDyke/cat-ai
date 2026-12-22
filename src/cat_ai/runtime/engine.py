@@ -75,6 +75,7 @@ from cat_ai.runtime.inference_queue import (
 from cat_ai.runtime.llama_client import LlamaServerClient
 from cat_ai.runtime.perception_turn import PerceptionTurn, is_forget_candidate
 from cat_ai.runtime.private_watch_lane import PrivateWatchLane, ensure_private_dm_situation
+from cat_ai.runtime.resource_allocator import InterruptionCause, PriorityResourceAllocator
 from cat_ai.runtime.stance_handlers import StanceHandlers, grounded_reply_text
 from cat_ai.runtime.turn_control import TurnControl
 from cat_ai.runtime.turn_types import (
@@ -208,6 +209,7 @@ class CognitiveEngine:
 
         self._owns_client = components.owns_client
         self._owns_embedder = components.owns_embedder
+        self._resource_allocator: PriorityResourceAllocator = components.resource_allocator
         self._untrusted_retention_days: int = components.untrusted_retention_days
         self._enable_background_consolidation = components.enable_background_consolidation
 
@@ -224,6 +226,8 @@ class CognitiveEngine:
             inference_queue=self.inference_queue,
             output=self.output,
             turns=self._turns,
+            privacy=self.privacy,
+            world_state=self.world_state,
         )
         self._goal_context = GoalContextRenderer(goals=self.goals)
         # The goal-operation bridge and the forget flow (C11).
@@ -396,6 +400,12 @@ class CognitiveEngine:
         self.agenda.evict_ids(all_ids)
         self.actions.evict_ids(all_ids)
         self.personal_mcp.evict_ids(all_ids)
+        self.inference_queue.invalidate_scopes(
+            scope_tags={*(f"src:{sid}" for sid in all_ids)},
+            cause=InterruptionCause.PRIVACY_INVALIDATION,
+            signal_active=True,
+            cancel_queued=True,
+        )
         self.inference_queue.evict_resident_cache()
         for gid in list(self._goal_handoff_confidence):
             if str(gid) in all_ids:
@@ -433,6 +443,12 @@ class CognitiveEngine:
                 self.agenda._items[wid] = watch.model_copy(update=updates)
         self.actions.evict_ids(wiped_ids, cascade=False)
         self.personal_mcp.evict_ids(wiped_ids, cascade=False)
+        self.inference_queue.invalidate_scopes(
+            scope_tags={*(f"src:{sid}" for sid in wiped_ids)},
+            cause=InterruptionCause.PRIVACY_INVALIDATION,
+            signal_active=True,
+            cancel_queued=True,
+        )
         self.inference_queue.evict_resident_cache()
         for gid in list(self._goal_handoff_confidence):
             if str(gid) in wiped_ids:
@@ -480,6 +496,8 @@ class CognitiveEngine:
             await self.consolidator.stop()
             await self.workers.close()
             await self._turns.cancel_tasks()
+            await self.inference_queue.aclose()
+            await self._resource_allocator.aclose()
 
             await self.personal_mcp.aclose()
             if self.store.is_open:
@@ -541,6 +559,12 @@ class CognitiveEngine:
         )
         if existed and new_sit.audience_revision != old_rev:
             self._turns.abort_stream_turns(stream_id)
+            self.inference_queue.invalidate_scopes(
+                scope_tags={f"stream:{stream_id}"},
+                cause=InterruptionCause.AUTH_REVOCATION,
+                signal_active=True,
+                cancel_queued=True,
+            )
             self.inference_queue.evict_resident_cache()
             try:
                 loop = asyncio.get_running_loop()
@@ -573,6 +597,12 @@ class CognitiveEngine:
         if existed and new_sit.audience_revision != old_rev:
             self._turns.abort_stream_turns(stream_id)
             await self.output.invalidate_stream(stream_id, reason="stream_config_changed")
+            self.inference_queue.invalidate_scopes(
+                scope_tags={f"stream:{stream_id}"},
+                cause=InterruptionCause.AUTH_REVOCATION,
+                signal_active=True,
+                cancel_queued=True,
+            )
             self.inference_queue.evict_resident_cache()
         if self.store.is_open:
             await self.world_state.persist_situation(stream_id)

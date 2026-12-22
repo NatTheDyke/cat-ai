@@ -200,15 +200,19 @@ class FullParser:
         messages: list[dict[str, str]],
         *,
         abort_event: asyncio.Event | None = None,
+        id_slot: int | None = None,
     ) -> FullParseLLMOutput:
+        effective_slot = id_slot if id_slot is not None else self._role.effective_preferred_slot
+        sampling_extra = self._role.sampling_extra_params() or None
         try:
             res = await self._client.chat_complete(
                 messages=messages,
                 model=self._role.model,
-                id_slot=self._role.id_slot,
+                id_slot=effective_slot,
                 max_tokens=self._role.max_tokens,
                 temperature=self._role.temperature,
                 enable_thinking=False,
+                reasoning_effort=self._role.reasoning_effort,
                 response_format={
                     "type": "json_schema",
                     "json_schema": {
@@ -219,6 +223,7 @@ class FullParser:
                 },
                 abort_event=abort_event,
                 timeout_sec=self._role.timeout_sec,
+                extra_params=sampling_extra,
             )
         except (httpx.HTTPError, TimeoutError) as exc:
             logger.warning("Stage 2 FullParser inference failed; using fallback parse: %s", exc)
@@ -237,6 +242,7 @@ class FullParser:
         stage1_messages: list[dict[str, str]],
         include_private_watches: bool = True,
         abort_event: asyncio.Event | None = None,
+        id_slot: int | None = None,
     ) -> FullParseLLMOutput:
         """
         Append Stage 2 extraction instructions to `stage1_messages`.
@@ -247,7 +253,7 @@ class FullParser:
             stage1_messages,
             include_private_watches=include_private_watches,
         )
-        return await self._execute_parse(extended, abort_event=abort_event)
+        return await self._execute_parse(extended, abort_event=abort_event, id_slot=id_slot)
 
     async def parse_public(
         self,
@@ -259,6 +265,7 @@ class FullParser:
         in_active_latch: bool = False,
         allowed_scopes: Sequence[str] | None = None,
         abort_event: asyncio.Event | None = None,
+        id_slot: int | None = None,
     ) -> FullParseLLMOutput:
         """Run a fresh clean public Stage 2 parse with ZERO private watch hints (M1 / A1)."""
         messages = build_public_stage2_messages(
@@ -270,4 +277,4 @@ class FullParser:
             allowed_scopes=allowed_scopes,
             include_private_watches=False,
         )
-        return await self._execute_parse(messages, abort_event=abort_event)
+        return await self._execute_parse(messages, abort_event=abort_event, id_slot=id_slot)

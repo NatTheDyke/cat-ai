@@ -32,6 +32,7 @@ from pathlib import Path
 
 from rich.console import Console
 
+from cat_ai.config import load_config
 from cat_ai.runtime.engine import CognitiveEngine
 from cat_ai.runtime.llama_client import LlamaServerClient
 from cat_ai.schemas.common import CapturePolicy, InformationLabel, Modality, utc_now
@@ -50,6 +51,7 @@ async def run_cli_simulator(
     *,
     db_path: Path,
     config_dir: Path,
+    profile: str | None = None,
     read_line: LineReader | None = None,
     llama_client: LlamaServerClient | None = None,
     console: Console | None = None,
@@ -103,8 +105,12 @@ async def run_cli_simulator(
             console.print(f"[bold red]cat-ai turn error:[/bold red] {exc}")
 
     exited_via_eof = False
+    loaded_cfg = load_config(config_dir, profile_override=profile) if profile else None
     async with CognitiveEngine(
-        db_path=db_path, config_dir=config_dir, llama_client=llama_client
+        db_path=db_path,
+        config=loaded_cfg,
+        config_dir=config_dir,
+        llama_client=llama_client,
     ) as engine:
         engine.register_stream_sink(_print_delta, on_end=_on_stream_end)
         engine.register_output_sink(_print_output)
@@ -265,8 +271,11 @@ def cli_main() -> None:
     parser = argparse.ArgumentParser(description="Run cat-ai Phase 2 CLI room simulator.")
     parser.add_argument("--db", type=Path, default=Path("data/cat_ai_sim.db"))
     parser.add_argument("--config-dir", type=Path, default=Path("config"))
+    parser.add_argument("--profile", default=None)
     args = parser.parse_args()
-    asyncio.run(run_cli_simulator(db_path=args.db, config_dir=args.config_dir))
+    asyncio.run(
+        run_cli_simulator(db_path=args.db, config_dir=args.config_dir, profile=args.profile)
+    )
 
 
 if __name__ == "__main__":

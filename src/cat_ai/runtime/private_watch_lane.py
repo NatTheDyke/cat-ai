@@ -32,6 +32,7 @@ from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.output.coordinator import OutputCoordinator
 from cat_ai.perception.full_parser import select_thinking_budget
 from cat_ai.perception.identity import ResolvedIdentity
+from cat_ai.runtime.inference_queue import PRIORITY_EXECUTIVE_ASYNC
 from cat_ai.schemas.common import (
     CapturePolicy,
     ContextFragment,
@@ -341,6 +342,7 @@ class PrivateWatchLane:
                 owner_person_id=owner_pid,
                 turn_abort=turn_abort,
                 now=percept.timestamp,
+                priority=PRIORITY_EXECUTIVE_ASYNC,
             )
             if exec_res.aborted or self.privacy.any_parent_fenced(owner_source_ids):
                 continue

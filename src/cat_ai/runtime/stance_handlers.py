@@ -30,6 +30,7 @@ from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.output.coordinator import OutputCoordinator
 from cat_ai.runtime.deliberation import ExecutiveDeliberation
 from cat_ai.runtime.goal_context import GoalContextRenderer
+from cat_ai.runtime.inference_queue import PRIORITY_EXECUTIVE_CONTINUATION
 from cat_ai.runtime.turn_control import TurnControl
 from cat_ai.runtime.turn_types import (
     ExecutiveContext,
@@ -283,6 +284,7 @@ class StanceHandlers:
             owner_person_id=ctx.ident.person_id,
             turn_abort=ctx.turn_abort,
             now=ctx.percept.timestamp,
+            priority=PRIORITY_EXECUTIVE_CONTINUATION,
         )
         receipt_fenced = self.privacy.any_parent_fenced(
             [*receipt_source_ids, str(st.active_goal.goal_id)]

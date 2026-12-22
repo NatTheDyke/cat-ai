@@ -44,6 +44,7 @@ def build_engine(
     db_path: Path | str = Path("data/cat_ai.db"),
     config: AppConfig | None = None,
     config_dir: Path | str = Path("config"),
+    profile: str | None = None,
     llama_client: LlamaServerClient | None = None,
     embedder: EmbeddingProvider | None = None,
     research_toolset: WorkerToolset | None = None,
@@ -53,7 +54,7 @@ def build_engine(
     stream_sinks: tuple[StreamDeltaSink, ...] = (),
 ) -> CognitiveEngine:
     """Build a fully wired Phase 2 `CognitiveEngine` without starting it yet."""
-    cfg = config if config is not None else load_config(config_dir)
+    cfg = config if config is not None else load_config(config_dir, profile_override=profile)
     if str(db_path) != ":memory:":
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     return CognitiveEngine(
@@ -75,6 +76,7 @@ async def run_runtime(
     db_path: Path | str = Path("data/cat_ai.db"),
     config: AppConfig | None = None,
     config_dir: Path | str = Path("config"),
+    profile: str | None = None,
     llama_client: LlamaServerClient | None = None,
     embedder: EmbeddingProvider | None = None,
     research_toolset: WorkerToolset | None = None,
@@ -95,6 +97,7 @@ async def run_runtime(
         db_path=db_path,
         config=config,
         config_dir=config_dir,
+        profile=profile,
         llama_client=llama_client,
         embedder=embedder,
         research_toolset=research_toolset,
@@ -154,6 +157,11 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
         help="Directory containing models.yaml, salience.yaml, security.yaml, and mcp_servers.yaml.",
     )
     parser.add_argument(
+        "--profile",
+        default=None,
+        help="Override models.yaml active_profile (e.g. profile_a_4090_moe or profile_a_4090_glimmer).",
+    )
+    parser.add_argument(
         "--no-consolidation",
         action="store_true",
         help="Disable the background idle Slot 2 consolidation loop.",
@@ -178,13 +186,16 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
 
     try:
         if args.sim:
-            asyncio.run(run_cli_simulator(db_path=args.db, config_dir=args.config_dir))
+            asyncio.run(
+                run_cli_simulator(db_path=args.db, config_dir=args.config_dir, profile=args.profile)
+            )
         else:
             enable_bg = False if args.no_consolidation else None
             asyncio.run(
                 run_runtime(
                     db_path=args.db,
                     config_dir=args.config_dir,
+                    profile=args.profile,
                     enable_background_consolidation=enable_bg,
                 )
             )

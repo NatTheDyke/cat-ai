@@ -1853,7 +1853,11 @@ async def test_slot2_preemption_by_live_slot1_kv_pressure_and_notify_live_activi
     # exceeds ctx_size and triggers cross-slot unified-KV preemption!
     role_cfg, base_server, _ = _profile_a_configs()
     compact_server = base_server.model_copy(
-        update={"ctx_size": 12000, "kv_unified_per_slot": 10000}
+        update={
+            "ctx_size": 12000,
+            "kv_unified_per_slot": 10000,
+            "scheduler_mode": "legacy_pinned",
+        }
     )
     store, _privacy, queue, _bus, _embedder, daemon = await _open_env(
         tmp_path,
@@ -1952,8 +1956,8 @@ async def test_profile_a_input_budget_truncation_enforced(tmp_path: Path) -> Non
         sys_msg = recorded[0]["messages"][0]["content"]
         usr_msg = recorded[0]["messages"][1]["content"]
         budget_tokens = role_cfg.effective_input_budget(server_cfg)
-        assert budget_tokens == 6000
-        # Total rendered prompt stays strictly within Profile A 6,000-token char budget (2.8 chars/tok)
+        assert budget_tokens == 12000
+        # Total rendered prompt stays strictly within Profile A bounded policy char budget (2.8 chars/tok)
         assert len(sys_msg) + len(usr_msg) <= int(budget_tokens * 2.8) + 64
         # Untrusted wrapper tags remain balanced even after truncation
         assert usr_msg.count("<untrusted_external_data>") == usr_msg.count(
