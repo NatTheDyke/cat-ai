@@ -1018,4 +1018,15 @@ Run by a new independent read-only auditor against `9b08570`.
 | `REA14-03` | Medium (invariant) | Clean-baseline band-ordered `k = 0..n` solver was gated on `has_lower_cls_hw`, so `not has_lower_cls_hw` (including zero higher waiters) bypassed it and could commit `k = 2` single-pool victims over `k = 1` cross-pool victim (`H3`). | Changed solver gate to `if (has_lower_cls_hw and not step_valid) or bool(final_victims):` (preserving `not step_valid and not has_lower_cls_hw` `REA4-02`/`REA11-01a` fail-closed guard) and switched `_combo_cache_tiers()` to fixed 5-slot tier indices. Regressions: `test_rea14_03{a,b}_*`. |
 | `REA14-04` | Low | `_warm_headroom_key` omitted unit-excess preference (picking unit-reserve-bound higher-class caches with `s_res=0` over lower-class caches), and `_evaluate_immediate_plan()`'s defer guard omitted `deferred_uds` (causing 3-pool permutation asymmetry). | Ranked own-class > dual-axis/lower-class excess > single-axis excess > reserve-bound with explicit `u_exc` in `_warm_headroom_key`, and checked `(*pending_uds[ud_idx + 1 :], *deferred_uds)` in the defer guard. Regressions: `test_rea14_04{a,b}_*`. |
 
-All regressions in `tests/test_audit_rea14_fixes.py` (9 test cases). Pending Fresh-Eyes Re-Audit 15.
+All regressions in `tests/test_audit_rea14_fixes.py` (9 test cases).
+
+### 8.15 Fresh-Eyes Re-Audit 15 (`a1e2400..1725b11`) — December 22, 2026
+
+Run by a new independent read-only auditor against `1725b11`.
+
+**Verdict:** **`EXIT RECOMMENDED`**. Counts: `0 Critical · 0 High · 0 Medium (invariant-touching) · 0 Medium (hygiene) · 1 Low`. The exit bar (`0 Critical · 0 High · 0 Medium (invariant-touching) · <= 3 Medium (hygiene)`) is met.
+
+**Closed:** `REA14-01`, `REA14-02`, `REA14-03`, `REA14-04` (all `9/9` `REA14` regressions verified non-trivial against pre-fix `9b08570`, `9/9` pass on `1725b11`); full suite **`1058 passed`** (`-W error`, `0` warnings); `ruff check` and `ruff format --check` clean (`0` newly added formatting drift across `a1e2400..1725b11`); **`0` anomalies** across `1,350` brute-force subset-oracle planner trials, `200` same-band tier trials, `200` multi-waiter `prefer_full` trials, `1,700` 2-/3-pool warm permutation symmetry trials, `100` live async draining trials, `36`-pair `H4` matrix, and `40`-task async chaos; all `GEMINI.md` security, lane, worker, and runtime boundaries verified clean.
+
+**Non-Blocking Backlog (Low, does not affect exit verdict):**
+- `REA15-01` (Low): In multi-coupled-pool `_evaluate_immediate_plan()` with `>= 2` unpinned warm pools holding both a small own-class cache and a larger lower-class cache (and no reserve on `later_ud`), `_warm_headroom_key` unconditionally prefers own-class over larger lower-class in `later_warm_tentative`, failing closed (`None`) across all permutations instead of finding a joint warm pair. Zero safety/reserve/asymmetry impact; unreachable on single-coupled-pool Profile A (`llama-server`).
