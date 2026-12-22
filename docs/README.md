@@ -14,7 +14,8 @@ This directory maintains the active architecture specification, SDK/MCP/CLI refe
 
 | Document | Purpose & Audience |
 | :--- | :--- |
-| **[OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md)** | **Phase 2 Audit Ledger:** Historical audit record tracking Pass 3/Pass 4 findings (`H1-P3`, `M1-P3`, `L1-P3`, `L2-P3`, `R-*`, `P4-*`), baseline `file:line` evidence, approved deviations, fixing commits, and earlier resolved findings (`D1`–`D3`, `R1`–`R13`). |
+| **[OUTSTANDING_ISSUES.md](OUTSTANDING_ISSUES.md)** | **Phase 2 & 2.5 Audit Ledger:** Historical audit record tracking Pass 3/Pass 4 findings (`H1-P3`, `M1-P3`, `L1-P3`, `L2-P3`, `R-*`, `P4-*`) and Phase 2.5 fresh-eyes audits (`AUD`–`REA15`, `EXIT RECOMMENDED`). |
+| **[POSTMORTEM_ALLOCATOR_AUDIT_LOOP.md](POSTMORTEM_ALLOCATOR_AUDIT_LOOP.md)** | **Allocator Audit-Loop Post-Mortem (`AUD`–`REA15`):** Root-cause analysis of the 16-pass `PriorityResourceAllocator` review loop, empirical growth/phase breakdown, Phase 3+ engineering guardrails, and deferred cleanup triggers. |
 | **[REMAINING_WORK.md](REMAINING_WORK.md)** | **Phase 2 Close-Out & Phase 3 Entry Tracker:** Historical Phase 2 close-out checklist, Pass 4 re-run exit log, deferred TODOs, and sequenced Phase 3 entry plan. |
 | **[phase2_runtime_refactor_plan.md](phase2_runtime_refactor_plan.md)** | **Phase 2 Runtime & Privacy Refactor Plan (`C0`–`C14`):** Historical commit-by-commit plan and close-out record decomposing `runtime/engine.py` and `PrivacyManager.sweep_expired_retention` under invariants `I-01`–`I-10` and decision register `D-A`–`D-I`. |
 | **[phase2_refactor_c0_branch_inventory.md](phase2_refactor_c0_branch_inventory.md)** | **C0 Baseline Record & Branch-Difference Inventory:** Historical baseline revision/coverage metrics, foreground vs. worker re-entry branch-difference inventory, characterization test map, and `C8` alignment decisions. |
