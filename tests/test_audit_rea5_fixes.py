@@ -505,7 +505,7 @@ async def test_rea5_03a_grace_fire_directly_enforces_h4_precedence_over_abort_ev
         seq=1,
         enqueued_at_mono=now_m,
         deadline_mono=now_m + 5.0,
-        owner_task_id=None,
+        owner_task=None,
         ready_event=asyncio.Event(),
         invalidation_event=asyncio.Event(),
     )
@@ -597,7 +597,7 @@ async def test_rea5_03b_grace_fire_hooks_none_sync_eviction_dispatches_waiter() 
         seq=2,
         enqueued_at_mono=now_m,
         deadline_mono=now_m + 5.0,
-        owner_task_id=None,
+        owner_task=None,
         ready_event=asyncio.Event(),
         invalidation_event=asyncio.Event(),
     )

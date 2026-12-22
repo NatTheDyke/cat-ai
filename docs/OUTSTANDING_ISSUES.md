@@ -951,4 +951,21 @@ Run by a new independent read-only auditor against `93719ae`.
 | `REA10-04` | Low | `_evaluate_immediate_plan()` ordered all warm-pool demands equally, so a dual-pool caller with unpinned `slot` (oversized cache + `"available"`) before pinned warm `aux:0` failed whereas `(aux, slot)` succeeded. | Ordered pinned warm-candidate pools (rank `0`) ahead of unpinned warm-candidate pools (rank `1`) ahead of non-warm pools (rank `2`) in `ordered_uds`. Regression: `test_rea10_04_*`. |
 | `REA10-05` | Low | `_post_check()` cache fallback sort omitted `soft_hw_pinned_plan`, evicting an older soft-pinned cached slot before an unpinned equal-sized own-class cached slot. | Prepended `soft_hw_pinned_plan` preference (`0` non-soft-pinned, `1` soft-pinned) to `_post_check()`'s cache reconciliation sort key. Regression: `test_rea10_05_*`. |
 
-All regressions in `tests/test_audit_rea10_fixes.py` (13 test cases). Pending Fresh-Eyes Re-Audit 11.
+All regressions in `tests/test_audit_rea10_fixes.py` (13 test cases).
+
+### 8.11 Fresh-Eyes Re-Audit 11 (`a1e2400..7b0d482`) — December 22, 2026
+
+Run by a new independent read-only auditor against `7b0d482`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 3 Medium (invariant-touching) · 0 Medium (hygiene) · 2 Low`.
+**Closed:** `REA10-01`, `REA10-03`, `REA10-04`, `REA10-05`; verified clean across `103/103` pin-protection fuzz trials, `80/80` multi-pool `H3` fuzz trials, and all `GEMINI.md` boundaries.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA11-01` | Medium (invariant) | Asymmetric `has_lower_cls_hw` gating between `reconcile_caches` and `reconcile_victims` let lower-class backfillers behind `H(preempt_lower_priority=False)` bypass idle caches and spuriously `hard_abort` active leases (`H3`), and `cs.owner_class >= req.scheduling_class` excluded above-reserve higher-class idle caches (`PERCEPTION`). | Gated `reconcile_victims` symmetrically on `has_lower_cls_hw` and replaced `owner_class >= req.scheduling_class` with exact `_cache_is_reserve_bound()` checking across unit & coupled scalar reserves (sorting own/lower-class caches ahead of above-reserve higher-class caches). Regressions: `test_rea11_01a_*`, `test_rea11_01b_*`. |
+| `REA11-02` | Medium (invariant) | Single-item `t_res_pin` filtering in Phases 1–3 dropped multi-pinned and mixed-pinned own-class reserve holders before they could clear jointly (`P2-C3`/`H2`). | Pre-filtered only `hard_protected_pins` (higher/equal-class waiter pins), allowed Phases 1/2/3 (`eligible_cache_chain` + `reconcile_victims`) to clear joint reserve holders verified atomically by `_post_check_with()`, and applied backward greedy pruning. Regressions: `test_rea11_02_*` (3 modes). |
+| `REA11-03` | Medium (invariant) | `_task_owned_leases: dict[int, set[str]]` keyed by raw `id(task)` caused false `NestedLeaseAcquisitionError` when CPython recycled memory addresses of GC'd `asyncio.Task` objects (`H5`, live flake in `test_resource_allocator.py`). | Replaced `dict[int, set[str]]` with `weakref.WeakKeyDictionary[asyncio.Task[Any], set[str]]` and stored `weakref.ref(owner_task)` on `ResourceLease` with `_discard_task_owned_lease()` cleanup. Regression: `test_rea11_03_*`. |
+| `REA11-04` | Low | Phase 3 committed all `acc_caches`, over-evicting unrelated idle caches (`WORKER` Slot 3) alongside needed own-class cache eviction + preemption. | Added backward greedy pruning after resolution (pruning redundant active preemptions first per `H3`, then redundant idle cache evictions). Regression: `test_rea11_04_*`. |
+| `REA11-05` | Low | Dual-unpinned multi-pool warm requests in `_evaluate_immediate_plan()` depended on `req.unit_demands` order when the first unpinned warm pool's cache exceeded backfill bounds while the second unpinned warm pool unlocked `constraints_satisfied`. | Added bounded deferred-pass loop in `_evaluate_immediate_plan()` so an unpinned warm pool with `chosen is None` defers when remaining warm pools can still flip `constraints_satisfied = True`. Regression: `test_rea11_05_*`. |
+
+All regressions in `tests/test_audit_rea11_fixes.py` (9 test cases). Pending Fresh-Eyes Re-Audit 12.
