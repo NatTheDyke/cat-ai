@@ -1023,11 +1023,13 @@ class PriorityResourceAllocator:
         now_mono: float,
         *,
         req_effective_priority: int | None = None,
+        caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
+        exclude_leases: frozenset[str] = frozenset(),
     ) -> tuple[bool, dict[ResourceId, set[UnitId]], dict[ResourceId, int]]:
         """
         Evaluate head-of-line fairness, non-starvation backfill bounds, and higher-waiter
         `pinned_unit` reservations shared by immediate admission AND reclaim/preemption
-        (`AUD-06`, `REA-04`, `REA2-03`, `REA2-04`).
+        (`AUD-06`, `REA-04`, `REA2-03`, `REA2-04`, `REA3-02`, `REA3-03`).
 
         Returns `(allowed_to_proceed, reserved_pinned_units_by_pool, max_backfill_scalars)`.
         """
@@ -1069,9 +1071,10 @@ class PriorityResourceAllocator:
                         if sd.resource_id == hsd.resource_id:
                             return False, reserved_pinned_units, max_backfill_scalars
 
-            # REA2-04: Non-starvation backfill ceiling — reserve higher waiter's `min_units` +
-            # other non-preemptible charges + higher-class reserves withheld against `hw`,
-            # excluding only `hw`'s own pinned slot occupant (which must vacate before `hw` runs).
+            # REA2-04 / REA3-02 / REA3-03: Non-starvation backfill ceiling — reserve higher
+            # waiter's `min_units` + non-preemptible charges (honoring `hw.preempt_lower_priority`)
+            # + higher-class reserves withheld against `hw`, excluding only `hw`'s own pinned slot
+            # occupant (which must vacate before `hw` runs) and any caller-preempted leases.
             for sd in req.scalar_demands:
                 for hsd in hw.request.scalar_demands:
                     if sd.resource_id != hsd.resource_id:
@@ -1087,6 +1090,10 @@ class PriorityResourceAllocator:
                         sd.resource_id,
                         hw.request.base_priority,
                         exclude_units=excl_units,
+                        can_preempt=hw.request.preempt_lower_priority,
+                        caller_priority=req.base_priority,
+                        caller_preempt_policies=caller_preempt_policies,
+                        exclude_leases=exclude_leases,
                     )
                     if req.scheduling_class < hw.request.scheduling_class:
                         hw_withheld = sum(
@@ -1116,6 +1123,10 @@ class PriorityResourceAllocator:
                         ud.resource_id,
                         hw.request.base_priority,
                         exclude_units=excl_u,
+                        can_preempt=hw.request.preempt_lower_priority,
+                        caller_priority=req.base_priority,
+                        caller_preempt_policies=caller_preempt_policies,
+                        exclude_leases=exclude_leases,
                     )
                     sim_u_by_class = dict(np_u_by_class)
                     sim_u_by_class[req.scheduling_class] = (
@@ -1405,13 +1416,49 @@ class PriorityResourceAllocator:
 
         return assigned, granted_scalars, charged_scalars
 
+    @staticmethod
+    def _lease_is_non_preemptible_for(
+        lease: ResourceLease,
+        *,
+        hw_priority: int,
+        hw_can_preempt: bool,
+        caller_priority: int | None,
+        caller_preempt_policies: frozenset[PreemptPolicy],
+        exclude_leases: frozenset[str],
+    ) -> bool:
+        """Return True if `lease` cannot be cleared by `hw` (nor by `caller` in reclaim planning)."""
+        if lease.lease_id in exclude_leases:
+            return False
+        hw_preempts = (
+            hw_can_preempt
+            and lease.preempt_policy != "non_preemptible"
+            and lease.base_priority > hw_priority
+        )
+        if hw_preempts:
+            return False
+        caller_preempts = (
+            caller_priority is not None
+            and lease.preempt_policy in caller_preempt_policies
+            and lease.base_priority > caller_priority
+        )
+        return not caller_preempts
+
     def _non_preemptible_scalar_usage_by_class(
         self,
         pool_id: ResourceId,
-        caller_priority: int,
+        hw_priority: int,
         *,
         exclude_units: set[UnitId] | None = None,
+        can_preempt: bool = True,
+        caller_priority: int | None = None,
+        caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
+        exclude_leases: frozenset[str] = frozenset(),
     ) -> tuple[int, dict[SchedulingClass, int]]:
+        """
+        Compute non-preemptible scalar charge total and healthy-only `by_class` map (`P2-C3`,
+        `REA3-02`, `REA3-03`). Quarantined/releasing/evicting slots contribute to `total` only
+        and NEVER receive `by_class` reserve credit (matching `_scalar_charges`).
+        """
         sp = self._scalar_pools[pool_id]
         total = 0
         by_class: dict[SchedulingClass, int] = {}
@@ -1421,25 +1468,21 @@ class PriorityResourceAllocator:
             for slot in up.units.values():
                 if slot.state == "quarantined":
                     total += slot.scalar_charge
-                    if slot.owner_class is not None:
-                        by_class[slot.owner_class] = (
-                            by_class.get(slot.owner_class, 0) + slot.scalar_charge
-                        )
                 elif slot.state in ("releasing", "evicting"):
                     if exclude_units and slot.unit_id in exclude_units:
                         continue
                     total += slot.scalar_charge
-                    if slot.owner_class is not None:
-                        by_class[slot.owner_class] = (
-                            by_class.get(slot.owner_class, 0) + slot.scalar_charge
-                        )
                 elif slot.state in ("reserved", "active") and slot.lease_id is not None:
                     if exclude_units and slot.unit_id in exclude_units:
                         continue
                     lease = self._active_leases.get(slot.lease_id)
-                    if lease is not None and (
-                        lease.preempt_policy == "non_preemptible"
-                        or lease.base_priority <= caller_priority
+                    if lease is not None and self._lease_is_non_preemptible_for(
+                        lease,
+                        hw_priority=hw_priority,
+                        hw_can_preempt=can_preempt,
+                        caller_priority=caller_priority,
+                        caller_preempt_policies=caller_preempt_policies,
+                        exclude_leases=exclude_leases,
                     ):
                         total += slot.scalar_charge
                         by_class[lease.scheduling_class] = (
@@ -1447,8 +1490,13 @@ class PriorityResourceAllocator:
                         )
         for lease_id, (cls, units) in sp.uncoupled_charges.items():
             lease = self._active_leases.get(lease_id)
-            if lease is not None and (
-                lease.preempt_policy == "non_preemptible" or lease.base_priority <= caller_priority
+            if lease is not None and self._lease_is_non_preemptible_for(
+                lease,
+                hw_priority=hw_priority,
+                hw_can_preempt=can_preempt,
+                caller_priority=caller_priority,
+                caller_preempt_policies=caller_preempt_policies,
+                exclude_leases=exclude_leases,
             ):
                 total += units
                 by_class[cls] = by_class.get(cls, 0) + units
@@ -1457,31 +1505,40 @@ class PriorityResourceAllocator:
     def _non_preemptible_unit_usage_by_class(
         self,
         pool_id: ResourceId,
-        caller_priority: int,
+        hw_priority: int,
         *,
         exclude_units: set[UnitId] | None = None,
+        can_preempt: bool = True,
+        caller_priority: int | None = None,
+        caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
+        exclude_leases: frozenset[str] = frozenset(),
     ) -> tuple[int, dict[SchedulingClass, int]]:
+        """
+        Compute non-preemptible unit charge total and healthy-only `by_class` map (`P2-C3`,
+        `REA3-02`, `REA3-03`). Quarantined/releasing/evicting slots contribute to `total` only
+        and NEVER receive `by_class` reserve credit (matching `_unit_charges`).
+        """
         up = self._unit_pools[pool_id]
         total = 0
         by_class: dict[SchedulingClass, int] = {}
         for slot in up.units.values():
             if slot.state == "quarantined":
                 total += 1
-                if slot.owner_class is not None:
-                    by_class[slot.owner_class] = by_class.get(slot.owner_class, 0) + 1
             elif slot.state in ("releasing", "evicting"):
                 if exclude_units and slot.unit_id in exclude_units:
                     continue
                 total += 1
-                if slot.owner_class is not None:
-                    by_class[slot.owner_class] = by_class.get(slot.owner_class, 0) + 1
             elif slot.state in ("reserved", "active") and slot.lease_id is not None:
                 if exclude_units and slot.unit_id in exclude_units:
                     continue
                 lease = self._active_leases.get(slot.lease_id)
-                if lease is not None and (
-                    lease.preempt_policy == "non_preemptible"
-                    or lease.base_priority <= caller_priority
+                if lease is not None and self._lease_is_non_preemptible_for(
+                    lease,
+                    hw_priority=hw_priority,
+                    hw_can_preempt=can_preempt,
+                    caller_priority=caller_priority,
+                    caller_preempt_policies=caller_preempt_policies,
+                    exclude_leases=exclude_leases,
                 ):
                     total += 1
                     by_class[lease.scheduling_class] = by_class.get(lease.scheduling_class, 0) + 1
@@ -1516,8 +1573,20 @@ class PriorityResourceAllocator:
         Returns `(feasible, idle_units_to_evict, active_leases_to_preempt)`.
         """
         eff_now = time.monotonic() if now_mono is None else now_mono
+        allowed_policies: set[PreemptPolicy] = set()
+        if include_hard_abort:
+            allowed_policies.add("hard_abort")
+        if include_graceful_yield:
+            allowed_policies.add("graceful_yield")
+        caller_preempt_pols = (
+            frozenset(allowed_policies) if req.preempt_lower_priority else frozenset()
+        )
         backfill_ok, reserved_pinned_units, max_backfill_scalars = self._higher_waiter_constraints(
-            req, higher_waiters, eff_now, req_effective_priority=req_effective_priority
+            req,
+            higher_waiters,
+            eff_now,
+            req_effective_priority=req_effective_priority,
+            caller_preempt_policies=caller_preempt_pols,
         )
         if not backfill_ok:
             return False, [], []
@@ -1623,11 +1692,8 @@ class PriorityResourceAllocator:
             )
             return cands
 
-        allowed_policies: set[PreemptPolicy] = set()
-        if include_hard_abort:
-            allowed_policies.add("hard_abort")
-        if include_graceful_yield:
-            allowed_policies.add("graceful_yield")
+        # Track warm-reused pinned slots per coupled scalar pool (`REA3-04`)
+        warm_reused_pinned: dict[ResourceId, tuple[ResourceId, _UnitSlot]] = {}
 
         # Step 1: Ensure every UnitDemand has an available unit (via idle eviction or preemption)
         for ud in req.unit_demands:
@@ -1644,6 +1710,11 @@ class PriorityResourceAllocator:
                         up.spec.proven_inplace_peak_bound or pslot.scalar_charge == 0
                     ):
                         pinned_warm_reuse = True
+                        if up.spec.coupled_scalar_pool is not None and pslot.scalar_charge > 0:
+                            warm_reused_pinned[up.spec.coupled_scalar_pool] = (
+                                ud.resource_id,
+                                pslot,
+                            )
                     else:
                         _simulate_evict_slot(ud.resource_id, pslot)
                 elif pslot.state in ("reserved", "active") and pslot.lease_id is not None:
@@ -1759,6 +1830,39 @@ class PriorityResourceAllocator:
                         key=lambda s: (-(s.base_priority or 999), s.last_used_mono, str(s.unit_id)),
                     )
                     for cs in cached_slots:
+                        # REA3-05: Skip reserve-bound higher-class cached slots unless evicting
+                        # them actually supplies a missing free unit while reserves already pass.
+                        if (
+                            cs.owner_class is not None
+                            and cs.owner_class < req.scheduling_class
+                            and unit_classes[ud.resource_id].get(cs.owner_class, 0)
+                            <= up.reserves_by_class.get(cs.owner_class, 0)
+                        ):
+                            has_free_already = any(
+                                s.unit_id not in excluded_u
+                                and (
+                                    s.state == "available"
+                                    or (ud.resource_id, s.unit_id) in idle_to_evict
+                                )
+                                for s in up.units.values()
+                            ) or any(
+                                ud.resource_id in lv._assigned_units
+                                and lv._assigned_units[ud.resource_id] not in excluded_u
+                                for lv in leases_to_preempt.values()
+                            )
+                            post_c_chk = dict(unit_classes[ud.resource_id])
+                            post_c_chk[req.scheduling_class] = (
+                                post_c_chk.get(req.scheduling_class, 0) + 1
+                            )
+                            reserve_fails = not self._check_post_grant_reserves(
+                                capacity=len(up.units),
+                                reserves=up.reserves_by_class,
+                                total_post=unit_totals[ud.resource_id] + 1,
+                                class_post=post_c_chk,
+                                caller_class=req.scheduling_class,
+                            )
+                            if has_free_already or reserve_fails:
+                                continue
                         _simulate_evict_slot(ud.resource_id, cs)
                         if _unit_ok():
                             break
@@ -1774,59 +1878,224 @@ class PriorityResourceAllocator:
                 if not _unit_ok():
                     return False, [], []
 
-        # Step 2: Ensure every ScalarDemand meets target (`desired` or `min`)
+        # Step 2: Ensure every ScalarDemand meets target (`desired` or `min`) honoring P2-C2
+        # warm-reuse transition peak, scalar ClassReserves, and backfill ceilings (`REA3-04`, `REA3-05`).
+        warm_peaks_retained: dict[ResourceId, int] = {}
         for sd in req.scalar_demands:
+            sid = sd.resource_id
             target = sd.desired_units if target_desired else sd.min_units
-            if (
-                sd.resource_id in max_backfill_scalars
-                and target > max_backfill_scalars[sd.resource_id]
-            ):
+            backfill_cap = max_backfill_scalars.get(sid)
+            if backfill_cap is not None and target > backfill_cap:
                 return False, [], []
-            sp = self._scalar_pools[sd.resource_id]
+            sp = self._scalar_pools[sid]
+            warm_info = warm_reused_pinned.get(sid)
+            if warm_info is not None and (warm_info[0], warm_info[1].unit_id) in idle_to_evict:
+                warm_info = None
 
-            def _scalar_avail(
-                _sd: ScalarDemand = sd,
+            def _cold_avail(
+                _sid: ResourceId = sid,
                 _sp: _ScalarPoolState = sp,
+                _cap: int | None = backfill_cap,
             ) -> int:
                 withheld = sum(
-                    max(0, r_b - scalar_classes[_sd.resource_id].get(b, 0))
+                    max(0, r_b - scalar_classes[_sid].get(b, 0))
                     for b, r_b in _sp.reserves_by_class.items()
                     if b < req.scheduling_class
                 )
-                return max(_sp.spec.capacity - withheld - scalar_totals[_sd.resource_id], 0)
+                av = max(_sp.spec.capacity - withheld - scalar_totals[_sid], 0)
+                return min(av, _cap) if _cap is not None else av
 
-            if _scalar_avail() < target:
-                coupled_up_id = self._scalar_to_unit_pool.get(sd.resource_id)
-                if coupled_up_id is not None:
-                    up = self._unit_pools[coupled_up_id]
-                    excluded_coupled = reserved_pinned_units.get(coupled_up_id, set())
-                    cached_slots = sorted(
-                        (
-                            s
-                            for s in up.units.values()
-                            if s.state == "cached"
-                            and s.scalar_charge > 0
-                            and s.unit_id not in excluded_coupled
-                        ),
-                        key=lambda s: (
-                            -(s.base_priority or 999),
-                            -s.scalar_charge,
-                            s.last_used_mono,
-                        ),
+            def _warm_state(
+                _warm_pslot: _UnitSlot,
+                _sid: ResourceId = sid,
+                _sp: _ScalarPoolState = sp,
+                _cap: int | None = backfill_cap,
+            ) -> tuple[int, dict[SchedulingClass, int]]:
+                old_c = _warm_pslot.scalar_charge
+                base_tot = scalar_totals[_sid] - old_c
+                base_cls = dict(scalar_classes[_sid])
+                if _warm_pslot.owner_class is not None:
+                    base_cls[_warm_pslot.owner_class] = max(
+                        0, base_cls.get(_warm_pslot.owner_class, 0) - old_c
                     )
-                    for cs in cached_slots:
-                        _simulate_evict_slot(coupled_up_id, cs)
-                        if _scalar_avail() >= target:
+                withheld = sum(
+                    max(0, r_b - base_cls.get(b, 0))
+                    for b, r_b in _sp.reserves_by_class.items()
+                    if b < req.scheduling_class
+                )
+                av = max(_sp.spec.capacity - withheld - base_tot, 0)
+                if _cap is not None:
+                    av = min(av, _cap)
+                return av, base_cls
+
+            coupled_up_id = self._scalar_to_unit_pool.get(sid)
+
+            def _eligible_other_cached(
+                *,
+                exclude_uid: UnitId | None,
+                _coupled_up_id: ResourceId | None = coupled_up_id,
+            ) -> list[_UnitSlot]:
+                if _coupled_up_id is None:
+                    return []
+                up_c = self._unit_pools[_coupled_up_id]
+                excl_c = set(reserved_pinned_units.get(_coupled_up_id, set()))
+                if exclude_uid is not None:
+                    excl_c.add(exclude_uid)
+                return sorted(
+                    (
+                        s
+                        for s in up_c.units.values()
+                        if s.state == "cached"
+                        and s.scalar_charge > 0
+                        and (_coupled_up_id, s.unit_id) not in idle_to_evict
+                        and s.unit_id not in excl_c
+                    ),
+                    key=lambda s: (
+                        -(s.base_priority or 999),
+                        -s.scalar_charge,
+                        s.last_used_mono,
+                    ),
+                )
+
+            def _is_scalar_reserve_bound(
+                cs: _UnitSlot,
+                cls_map: dict[SchedulingClass, int],
+                _sp: _ScalarPoolState = sp,
+            ) -> bool:
+                return (
+                    cs.owner_class is not None
+                    and cs.owner_class < req.scheduling_class
+                    and cls_map.get(cs.owner_class, 0)
+                    <= _sp.reserves_by_class.get(cs.owner_class, 0)
+                )
+
+            if warm_info is not None:
+                warm_up_id, warm_pslot = warm_info
+                old_cached = warm_pslot.scalar_charge
+                min_peak = max(old_cached, target)
+                warm_av, warm_cls = _warm_state(warm_pslot)
+
+                if warm_av < min_peak:
+                    # If warm peak > target and cannot fit backfill_cap (or caller forbids
+                    # touching other slots), cold-evict the pinned slot right away so we only
+                    # need `target` instead of livelocking on `old_cached`.
+                    if old_cached > target and (
+                        (backfill_cap is not None and old_cached > backfill_cap)
+                        or (not req.preempt_lower_priority)
+                    ):
+                        _simulate_evict_slot(warm_up_id, warm_pslot)
+                        warm_info = None
+                    else:
+                        # Check whether evicting other non-reserve-bound idle caches can reach
+                        # `min_peak` while preserving `warm_pslot`'s warm cache.
+                        other_caches = _eligible_other_cached(exclude_uid=warm_pslot.unit_id)
+                        if old_cached > target and warm_av >= target:
+                            # Cold-evicting `warm_pslot` alone already suffices for `target`;
+                            # only evict other idle caches if they genuinely achieve `min_peak`!
+                            sim_tot = scalar_totals[sid] - old_cached
+                            sim_cls = dict(warm_cls)
+                            can_preserve_warm = False
+                            for cs in other_caches:
+                                if _is_scalar_reserve_bound(cs, sim_cls):
+                                    continue
+                                sim_tot = max(0, sim_tot - cs.scalar_charge)
+                                if cs.owner_class is not None:
+                                    sim_cls[cs.owner_class] = max(
+                                        0, sim_cls.get(cs.owner_class, 0) - cs.scalar_charge
+                                    )
+                                w_sim = sum(
+                                    max(0, r_b - sim_cls.get(b, 0))
+                                    for b, r_b in sp.reserves_by_class.items()
+                                    if b < req.scheduling_class
+                                )
+                                av_sim = max(sp.spec.capacity - w_sim - sim_tot, 0)
+                                if backfill_cap is not None:
+                                    av_sim = min(av_sim, backfill_cap)
+                                if av_sim >= min_peak:
+                                    can_preserve_warm = True
+                                    break
+                            if can_preserve_warm:
+                                for cs in other_caches:
+                                    warm_av, warm_cls = _warm_state(warm_pslot)
+                                    if warm_av >= min_peak:
+                                        break
+                                    if _is_scalar_reserve_bound(cs, warm_cls):
+                                        continue
+                                    assert coupled_up_id is not None
+                                    _simulate_evict_slot(coupled_up_id, cs)
+                            else:
+                                _simulate_evict_slot(warm_up_id, warm_pslot)
+                                warm_info = None
+                        else:
+                            for cs in other_caches:
+                                warm_av, warm_cls = _warm_state(warm_pslot)
+                                if warm_av >= min_peak:
+                                    break
+                                if _is_scalar_reserve_bound(cs, warm_cls):
+                                    continue
+                                assert coupled_up_id is not None
+                                _simulate_evict_slot(coupled_up_id, cs)
+                            warm_av, _ = _warm_state(warm_pslot)
+                            # If idle caches alone couldn't fit `old_cached > target`, cold-evict
+                            # our own idle pinned slot BEFORE preempting active running leases!
+                            if warm_av < min_peak and old_cached > target:
+                                _simulate_evict_slot(warm_up_id, warm_pslot)
+                                warm_info = None
+
+                if warm_info is not None:
+                    warm_av, _ = _warm_state(warm_pslot)
+                    if warm_av < min_peak and allowed_policies:
+                        for victim in _eligible_active_victims(
+                            policy_filter=allowed_policies, on_scalar_pool=sid
+                        ):
+                            _simulate_preempt_lease(victim)
+                            warm_av, _ = _warm_state(warm_pslot)
+                            if warm_av >= min_peak:
+                                break
+                    warm_av, _ = _warm_state(warm_pslot)
+                    if warm_av < min_peak:
+                        return False, [], []
+                    warm_peaks_retained[sid] = min_peak
+
+            if warm_info is None:
+                if _cold_avail() < target and coupled_up_id is not None:
+                    for cs in _eligible_other_cached(exclude_uid=None):
+                        if _cold_avail() >= target:
                             break
-            if _scalar_avail() < target and allowed_policies:
-                for victim in _eligible_active_victims(
-                    policy_filter=allowed_policies, on_scalar_pool=sd.resource_id
-                ):
-                    _simulate_preempt_lease(victim)
-                    if _scalar_avail() >= target:
-                        break
-            if _scalar_avail() < target:
+                        if _is_scalar_reserve_bound(cs, scalar_classes[sid]):
+                            continue
+                        _simulate_evict_slot(coupled_up_id, cs)
+                if _cold_avail() < target and allowed_policies:
+                    for victim in _eligible_active_victims(
+                        policy_filter=allowed_policies, on_scalar_pool=sid
+                    ):
+                        _simulate_preempt_lease(victim)
+                        if _cold_avail() >= target:
+                            break
+                if _cold_avail() < target:
+                    return False, [], []
+
+        # REA3-03 post-simulation verification: confirm that ONLY the actually-preempted victims
+        # (not speculative unpreempted lower-priority leases) satisfy every higher waiter's
+        # non-starvation constraints!
+        if higher_waiters and caller_preempt_pols:
+            post_ok, _, post_backfill = self._higher_waiter_constraints(
+                req,
+                higher_waiters,
+                eff_now,
+                req_effective_priority=req_effective_priority,
+                caller_preempt_policies=frozenset(),
+                exclude_leases=frozenset(leases_to_preempt.keys()),
+            )
+            if not post_ok:
                 return False, [], []
+            for sd in req.scalar_demands:
+                sid = sd.resource_id
+                eff_need = warm_peaks_retained.get(
+                    sid, sd.desired_units if target_desired else sd.min_units
+                )
+                if sid in post_backfill and eff_need > post_backfill[sid]:
+                    return False, [], []
 
         return True, idle_to_evict, list(leases_to_preempt.values())
 
@@ -1900,7 +2169,7 @@ class PriorityResourceAllocator:
             slot.owner_class = req.scheduling_class
             slot.base_priority = req.base_priority
             slot.scope_tags = req.scope_tags
-            slot.backend_epoch = b_epoch
+            slot.backend_epoch = b_epochs.get(up_id, b_epoch)
             slot.last_used_mono = now_mono
             csid = up.spec.coupled_scalar_pool
             if csid is not None and csid in charged_scalars:
@@ -2211,7 +2480,33 @@ class PriorityResourceAllocator:
                 return
             if waiter not in self._waiters or waiter.ready_event.is_set():
                 return
-            # Revalidate waiter context before signaling victims (`P2-C4`, `REA-03`)
+            grace_now = time.monotonic()
+            # Re-check deadline, external abort, invalidation event, and context validator
+            # before signaling victims (`P2-C4`, `REA-03`, `REA3-06`).
+            if waiter.deadline_mono is not None and grace_now >= waiter.deadline_mono:
+                waiter.ready_event.set()
+                self._waiters.remove(waiter)
+                self._dispatch_waiters()
+                return
+            if waiter.request.abort_event is not None and waiter.request.abort_event.is_set():
+                waiter.error = LeaseAbortedError(
+                    f"Waiter {waiter.request.requester!r} aborted during grace wait",
+                    cause=InterruptionCause.USER_CANCEL,
+                )
+                waiter.ready_event.set()
+                self._waiters.remove(waiter)
+                self._dispatch_waiters()
+                return
+            if waiter.invalidation_event.is_set():
+                if waiter.error is None:
+                    waiter.error = LeaseAbortedError(
+                        f"Waiter {waiter.request.requester!r} invalidated during grace wait",
+                        cause=InterruptionCause.PRIVACY_INVALIDATION,
+                    )
+                waiter.ready_event.set()
+                self._waiters.remove(waiter)
+                self._dispatch_waiters()
+                return
             if waiter.request.validate_context is not None:
                 cause = self._safe_validate_context(waiter.request.validate_context)
                 if cause is not None:
@@ -2224,7 +2519,6 @@ class PriorityResourceAllocator:
                     self._dispatch_waiters()
                     return
             # Re-verify whole-vector feasibility before signaling victims (`H3`, `REA-04`, `REA2-03`)
-            grace_now = time.monotonic()
             higher_now = self._higher_waiters_for(waiter, grace_now)
             w_eff = self._effective_queue_priority(waiter, grace_now)
             feas, idle_evicts, active_victims = (
@@ -2503,6 +2797,40 @@ class PriorityResourceAllocator:
     # Public Acquire, Release & Lease Context Manager
     # ------------------------------------------------------------------
 
+    def _mark_unstarted_lease_if_invalidated(
+        self,
+        waiter: _AllocatorWaiter,
+        *,
+        ctx_cause: InterruptionCause | None = None,
+    ) -> None:
+        """
+        Mark `waiter.lease._cache_invalidated = True` whenever any privacy/auth/backend
+        invalidation or validator exception applies, without mutating external `abort_event`
+        (`REA2-01`, `REA3-01`).
+        """
+        lease = waiter.lease
+        if lease is None:
+            return
+        invalidating = (
+            InterruptionCause.PRIVACY_INVALIDATION,
+            InterruptionCause.AUTH_REVOCATION,
+            InterruptionCause.BACKEND_FAILURE,
+        )
+        eff_ctx_cause = (
+            ctx_cause
+            if ctx_cause is not None
+            else self._safe_validate_context(waiter.request.validate_context)
+        )
+        lease_cause = lease.interruption_cause()
+        err_cause = waiter.error.cause if isinstance(waiter.error, LeaseAbortedError) else None
+        if (
+            waiter.invalidation_event.is_set()
+            or eff_ctx_cause in invalidating
+            or lease_cause in invalidating
+            or err_cause in invalidating
+        ):
+            lease._cache_invalidated = True
+
     async def acquire(self, request: AllocationRequest) -> ResourceLease:
         """Atomically acquire all resources in `request`, or raise on infeasible/aborted/timeout."""
         owner_task_id = self._current_task_id()
@@ -2600,9 +2928,12 @@ class PriorityResourceAllocator:
             if waiter in self._waiters:
                 self._waiters.remove(waiter)
             if waiter.lease is not None:
+                self._mark_unstarted_lease_if_invalidated(waiter)
                 self._undo_unstarted_lease_sync(waiter.lease)
+                self._dispatch_waiters()
                 await waiter.lease.cleanup_bridges()
-            self._dispatch_waiters()
+            else:
+                self._dispatch_waiters()
             raise
         finally:
             for t in wait_tasks:
@@ -2617,23 +2948,14 @@ class PriorityResourceAllocator:
 
         if waiter.error is not None:
             if waiter.lease is not None:
-                if (
-                    isinstance(waiter.error, LeaseAbortedError)
-                    and waiter.error.cause
-                    in (
-                        InterruptionCause.PRIVACY_INVALIDATION,
-                        InterruptionCause.AUTH_REVOCATION,
-                        InterruptionCause.BACKEND_FAILURE,
-                    )
-                ) or waiter.invalidation_event.is_set():
-                    waiter.lease._cache_invalidated = True
+                self._mark_unstarted_lease_if_invalidated(waiter)
                 self._undo_unstarted_lease_sync(waiter.lease)
                 await waiter.lease.cleanup_bridges()
             self._dispatch_waiters()
             raise waiter.error
 
-        # Checkpoint 2 (`P2-C4`, `AUD-01`, `REA-03`, `REA2-01`): re-verify external abort,
-        # original context stamp (failing closed on validator error), and post-dispatch
+        # Checkpoint 2 (`P2-C4`, `AUD-01`, `REA-03`, `REA2-01`, `REA3-01`): re-verify external
+        # abort, original context stamp (failing closed on validator error), and post-dispatch
         # invalidation on `lease`, forcing eviction of any prior cached KV on invalidation!
         ctx_cause = self._safe_validate_context(request.validate_context)
         lease_cause = waiter.lease.interruption_cause() if waiter.lease is not None else None
@@ -2659,16 +2981,7 @@ class PriorityResourceAllocator:
                 )
             )
             if waiter.lease is not None:
-                if (
-                    resolved_cause
-                    in (
-                        InterruptionCause.PRIVACY_INVALIDATION,
-                        InterruptionCause.AUTH_REVOCATION,
-                        InterruptionCause.BACKEND_FAILURE,
-                    )
-                    or waiter.invalidation_event.is_set()
-                ):
-                    waiter.lease._cache_invalidated = True
+                self._mark_unstarted_lease_if_invalidated(waiter, ctx_cause=resolved_cause)
                 self._undo_unstarted_lease_sync(waiter.lease)
                 await waiter.lease.cleanup_bridges()
             self._dispatch_waiters()

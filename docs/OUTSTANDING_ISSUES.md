@@ -820,4 +820,22 @@ Run by a new independent read-only auditor against `d994ff3`.
 | `REA2-06` | Low | Multi-unit `release()` late-race sweep omitted `_safe_validate_context()` re-check, and `ResourceLease` stored only the first unit pool's `backend_epoch`. | Fixed in `src/cat_ai/runtime/resource_allocator.py`: re-check `_safe_validate_context()` in post-await and post-loop sweeps, and track per-unit-pool `backend_epochs` via `lease.backend_epoch_for(up_id)`. Regressions: `test_rea2_06a_*`, `test_rea2_06b_*`. |
 | `REA2-07` | Low | `PerceptionTurn` `pub_slot` did not `return None` when aborted/invalidated mid-`parse_public`. | Fixed in `src/cat_ai/runtime/perception_turn.py`: mirror `slot0_res` by returning `None` on abort/fence/validator invalidation while preserving fallback only on `pub_transport_err`. Regression: `test_rea2_07_*`. |
 
-All regressions in `tests/test_audit_rea2_fixes.py` (11 test cases). Pending Fresh-Eyes Re-Audit 3.
+All regressions in `tests/test_audit_rea2_fixes.py` (11 test cases).
+
+### 8.3 Fresh-Eyes Re-Audit 3 (`a1e2400..c267fee`) — December 22, 2026
+
+Run by a new independent read-only auditor against `c267fee`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 4 Medium (invariant-touching) · 0 Medium (hygiene) · 2 Low`.
+**Closed:** `REA2-03`, `REA2-05`, `REA2-06`, `REA2-07`; zero regressions across `947 passed`. All remaining findings localized to `src/cat_ai/runtime/resource_allocator.py`.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA3-01` | Medium (invariant) | `except BaseException:` rollback in `acquire()` omitted `_safe_validate_context()` / `invalidation_event` checks, restoring invalidated cached KV on concurrent task cancellation. | Extracted `_mark_unstarted_lease_if_invalidated()` and called it across all 3 rollback paths (`except BaseException:`, `waiter.error`, and Checkpoint 2), dispatching waiters before `cleanup_bridges()`. Regression: `test_rea3_01_*`. |
+| `REA3-02` | Medium (invariant) | `_non_preemptible_*_usage_by_class` credited `quarantined`/`releasing`/`evicting` slots into `by_class` (violating `P2-C3`), masking higher-class reserves during backfill. | Removed `by_class` credit for degraded states (`quarantined`/`releasing`/`evicting`), keeping them in `total` only to match `_scalar_charges` / `_unit_charges`. Regressions: `test_rea3_02a_*`, `test_rea3_02b_*`. |
+| `REA3-03` | Medium (invariant) | `_non_preemptible_*_usage_by_class` ignored `hw.request.preempt_lower_priority == False`, allowing `hard_abort`/`graceful_yield` backfillers to cumulatively starve a non-preempting higher waiter. | Passed `can_preempt=hw.request.preempt_lower_priority` and added post-simulation verification in `_can_achieve_target_with_reclaim_or_hard_preempt` excluding only actually-preempted victims. Regression: `test_rea3_03_*`. |
+| `REA3-04` | Medium (invariant) | Step 1/Step 2 warm-reused pinned-slot interaction double-counted `pslot.scalar_charge` and ignored `max(old_cached, target)`, causing livelock under scalar `ClassReserve`s / `max_backfill_scalars` and warm-cache self-eviction. | Tracked `warm_reused_pinned` into Step 2 with exact `_warm_state` `max(old_cached, target)` peak checking, cold-evicting `warm_pslot` only when `old_cached > target` cannot fit warm (without touching other caches unnecessarily) and excluding `warm_pslot` when other idle caches suffice. Regressions: `test_rea3_04{a,b,c}_*`. |
+| `REA3-05` | Low | Unpinned Step 1 and scalar Step 2 cache loops did not skip reserve-bound higher-class cached slots (`owner_class < req.scheduling_class` and `charge <= reserve`). | Added exact reserve-bound skip in unpinned Step 1 (`has_free_already or reserve_fails`) and scalar Step 2 (`_is_scalar_reserve_bound`). Regression: `test_rea3_05_*`. |
+| `REA3-06` | Low | `_commit_grant_sync` stamped first-pool `b_epoch` onto every slot in multi-backend leases, and `_grace_fire()` did not re-check `deadline_mono`, `abort_event`, or `invalidation_event`. | Stamped `b_epochs.get(up_id, b_epoch)` per unit pool and guarded `_grace_fire()` on deadline, abort, and invalidation events. Regression: `test_rea3_06_*`. |
+
+All regressions in `tests/test_audit_rea3_fixes.py` (11 test cases). Pending Fresh-Eyes Re-Audit 4.

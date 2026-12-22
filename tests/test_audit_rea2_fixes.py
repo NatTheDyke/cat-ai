@@ -470,8 +470,9 @@ async def test_rea2_03b_scalar_only_waiter_respects_higher_waiter_pinned_unit() 
     )
     await alloc.release(s0)
 
-    # Hold 4,000 active KV on Slot 1 (prio=25, hard_abort: preemptible by H so non_preempt=0,
-    # leaving backfill_cap = 10000 - 7000 = 3000 >= L.min=3000, isolating the pinned-unit guard!)
+    # Hold 4,000 active KV on Slot 1 (prio=25, graceful_yield: preemptible by H after grace
+    # so non_preempt=0, leaving backfill_cap = 10000 - 7000 = 3000 >= L.min=3000, strictly
+    # isolating the unconditional reserved_pinned_units guard!)
     h1 = await alloc.acquire(
         AllocationRequest(
             requester="hold1",
@@ -479,13 +480,14 @@ async def test_rea2_03b_scalar_only_waiter_respects_higher_waiter_pinned_unit() 
             base_priority=25,
             unit_demands=(UnitDemand("slot", pinned_unit=1),),
             scalar_demands=(ScalarDemand("kv", min_units=4000, desired_units=4000),),
-            preempt_policy="hard_abort",
+            preempt_policy="graceful_yield",
             track_task_ownership=False,
         )
     )
     h1.mark_active()
 
-    # Higher-priority waiter H pinned to Slot 0 needs 7,000 KV (> 6,000 free on warm reuse)
+    # Higher-priority waiter H pinned to Slot 0 needs 7,000 KV (> 6,000 free on warm reuse);
+    # queues during 5s drain grace while Slot 1 runs.
     h_task = asyncio.create_task(
         alloc.acquire(
             AllocationRequest(
@@ -501,7 +503,8 @@ async def test_rea2_03b_scalar_only_waiter_respects_higher_waiter_pinned_unit() 
                     ),
                 ),
                 scalar_demands=(ScalarDemand("kv", min_units=7000, desired_units=7000),),
-                preempt_lower_priority=False,
+                preempt_lower_priority=True,
+                drain_grace_ms=5000.0,
             )
         )
     )
@@ -653,8 +656,8 @@ async def test_rea2_05_acquire_fast_path_prefer_full_respects_higher_waiters() -
     )
     await alloc.release(s0)
 
-    # Active Slot 2 holds 4,000 KV (prio=25, hard_abort: preemptible by H prio=20 so non_preempt=0,
-    # NOT preemptible by L prio=30!), leaving 2,000 free on Slot 1.
+    # Active Slot 2 holds 4,000 KV (prio=25, graceful_yield: preemptible by H prio=20 after
+    # grace so non_preempt=0, NOT preemptible by L prio=30!), leaving 2,000 free on Slot 1.
     h2 = await alloc.acquire(
         AllocationRequest(
             requester="hold2",
@@ -662,14 +665,14 @@ async def test_rea2_05_acquire_fast_path_prefer_full_respects_higher_waiters() -
             base_priority=25,
             unit_demands=(UnitDemand("slot", pinned_unit=2),),
             scalar_demands=(ScalarDemand("kv", min_units=4000, desired_units=4000),),
-            preempt_policy="hard_abort",
+            preempt_policy="graceful_yield",
             track_task_ownership=False,
         )
     )
     h2.mark_active()
 
-    # High waiter H pinned to Slot 0 needs 7,000 KV (> 6,000 free on warm reuse) -> queues,
-    # filling max_queue_depth=1 (max_backfill for L is 10000 - 0 - 7000 = 3000)
+    # High waiter H pinned to Slot 0 needs 7,000 KV (> 6,000 free on warm reuse) -> queues
+    # during 5s grace, filling max_queue_depth=1 (max_backfill for L is 10000 - 0 - 7000 = 3000)
     h_task = asyncio.create_task(
         alloc.acquire(
             AllocationRequest(
@@ -685,7 +688,8 @@ async def test_rea2_05_acquire_fast_path_prefer_full_respects_higher_waiters() -
                     ),
                 ),
                 scalar_demands=(ScalarDemand("kv", min_units=7000, desired_units=7000),),
-                preempt_lower_priority=False,
+                preempt_lower_priority=True,
+                drain_grace_ms=5000.0,
             )
         )
     )
