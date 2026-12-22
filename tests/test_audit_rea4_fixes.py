@@ -425,7 +425,11 @@ async def test_rea4_02a_un_evictable_cached_slot_prevents_scalar_backfill_starva
         )
     )
     await asyncio.sleep(0.02)
-    assert not l_task.done(), "Backfiller admitted onto Slot 2 while Slot 0 stayed cached!"
+    # L may get in only by evicting Slot 0 itself (H then still has 10,000 - 4,000 = 6,000).
+    assert l_task.done()
+    assert alloc._unit_pools["slot"].units[0].state != "cached", (
+        "Backfiller admitted while Slot 0 stayed cached!"
+    )
 
     # Releasing s1 admits H immediately!
     s1.set_release_disposition(aborted=False, cached_scalars={}, wipe_units=True)

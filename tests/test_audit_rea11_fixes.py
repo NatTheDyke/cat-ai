@@ -188,22 +188,24 @@ async def test_rea11_01a_lower_class_backfiller_does_not_skip_idle_cache_to_hard
 
     # Lower-class WORKER (base=30, unpinned, min=3,000, preempt_lower_priority=True):
     # MUST NOT bypass idle Slot 0 to spuriously hard_abort active CONSOLIDATION on Slot 3!
-    with pytest.raises(TimeoutError):
-        await alloc.acquire(
-            AllocationRequest(
-                requester="l_worker",
-                scheduling_class=SchedulingClass.WORKER,
-                base_priority=30,
-                unit_demands=(UnitDemand("slot", pinned_unit=None),),
-                scalar_demands=(ScalarDemand("kv", min_units=3000, desired_units=3000),),
-                preempt_lower_priority=True,
-                timeout_sec=0.05,
-                track_task_ownership=False,
-            )
+    # Evicting Slot 0 alone admits it and still leaves H its 6,000 KV once Slot 1 frees.
+    l_lease = await alloc.acquire(
+        AllocationRequest(
+            requester="l_worker",
+            scheduling_class=SchedulingClass.WORKER,
+            base_priority=30,
+            unit_demands=(UnitDemand("slot", pinned_unit=None),),
+            scalar_demands=(ScalarDemand("kv", min_units=3000, desired_units=3000),),
+            preempt_lower_priority=True,
+            timeout_sec=0.5,
+            track_task_ownership=False,
         )
+    )
     assert not s3.preempt_event.is_set(), (
         "Lower-class backfiller skipped idle Slot 0 and spuriously hard_aborted active Slot 3!"
     )
+    assert hooks.evict_calls == [0]
+    await alloc.release(l_lease)
 
     h_task.cancel()
     with pytest.raises(asyncio.CancelledError):

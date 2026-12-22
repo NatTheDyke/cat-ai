@@ -9,8 +9,8 @@ there are at most 2**3 * 2**3 = 64 plans and every one of them can be checked.
 
 The ground truth is frozen in `tests/golden/resource_allocator_prod_oracle.json`: per seeded
 scenario, a 64-bit mask with bit `mask_of(evicts, victims)` set iff that plan is valid under the
-semantics signed off at Re-Audit 15 (a port of `_plan_reclaim_or_preempt`'s pure
-`_evaluate_candidate_plan` validator, using the allocator's own fairness and reserve helpers at
+semantics signed off at Re-Audit 15 (`_plan_valid_today`, an independent port of the
+Re-Audit 15 planner's pure validator, using the allocator's own fairness and reserve helpers at
 generation time). Because the mask is frozen, a rewrite of those helpers or of the planners
 cannot move the ground truth; replay depends only on the two planner entry points.
 
@@ -351,7 +351,7 @@ def _plan_valid_today(
     evicts: frozenset[int],
     victims: frozenset[int],
 ) -> bool:
-    """Generation only: port of today's `_evaluate_candidate_plan` for the production shape."""
+    """Generation only: port of the Re-Audit 15 plan validator for the production shape."""
     up = alloc._unit_pools["slot"]
     sp = alloc._scalar_pools["kv"]
     draining = {u for u in SLOTS if up.units[u].state in ("evicting", "releasing")}
@@ -538,8 +538,6 @@ async def _plan_of(built: Built, sc: Scenario) -> tuple[str, int | None]:
         higher_waiters=alloc._waiters,
         now_mono=BASE,
     )
-    if not pre and (victims or any(u != sc["req"]["pin"] for _, u in evicts)):
-        ok = False  # `_drive_waiter_reclaim_and_preempt` refuses to touch another slot
     if not ok:
         return "reclaim", None
     victim_slots = frozenset(u for u, lv in leases.items() if lv in victims)
@@ -620,20 +618,8 @@ async def test_planned_reclaim_is_valid_minimal_and_preempts_least() -> None:
     assert not bad, "\n".join(f"{why}: {json.dumps(sc)}" for why, sc in bad[:5])
 
 
-# Scenarios (golden indices) where a valid plan exists but today's planner returns infeasible:
-# when the greedy Step 1/2 plan fails validation and no lower-class waiter is queued,
-# `_plan_reclaim_or_preempt` gives up without searching (`if not step_valid and not
-# has_lower_cls_hw`). It only delays the request. The planner rewrite (option C) is expected to
-# empty this set; any other miss fails the test.
-KNOWN_MISSES = frozenset({52, 99, 149})
-
-
 async def test_planner_finds_a_plan_whenever_one_exists() -> None:
-    missed = {
-        i
-        for i, (_, valid, kind, plan) in enumerate(await _replay())
-        if kind == "reclaim" and plan is None and valid
-    }
-    assert missed == KNOWN_MISSES, f"new misses {sorted(missed - KNOWN_MISSES)}, " + (
-        f"fixed {sorted(KNOWN_MISSES - missed)}"
-    )
+    missed = [
+        sc for sc, valid, kind, plan in await _replay() if kind == "reclaim" and plan is None and valid
+    ]
+    assert not missed, f"{len(missed)} missed, e.g. {json.dumps(missed[0])}"

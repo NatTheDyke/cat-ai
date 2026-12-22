@@ -26,7 +26,9 @@ import pytest
 from cat_ai.runtime.resource_allocator import (
     AllocationRequest,
     ClassReserve,
+    PreemptPolicy,
     PriorityResourceAllocator,
+    ResourceLease,
     ScalarDemand,
     ScalarPoolSpec,
     SchedulingClass,
@@ -535,3 +537,78 @@ async def test_rea9_01d_soft_pin_preference_evicts_unpinned_own_cache_first() ->
     await alloc.release(wl)
     await alloc.release(perc)
 
+
+# ---------------------------------------------------------------------------
+# REA9-01e: The backfill bound spares an aged waiter's pinned cache
+# ---------------------------------------------------------------------------
+
+
+async def test_rea9_01e_backfill_bound_spares_aged_waiters_cache_and_admits_it() -> None:
+    """Unpinned EXECUTIVE, which can reuse neither idle WORKER cache, evicts small Slot 1 rather
+    than the larger Slot 0 that an aged, queued WORKER is pinned to: evicting Slot 0 would break
+    that waiter's backfill bound. The 1,000 KV freed is what the waiter lacked, so it gets in."""
+    hooks = _TrackingHooks()
+    alloc = _make_prod_alloc(n_slots=3, hooks=hooks, slot_reserves=())
+
+    async def _hold(uid: int, kv: int, policy: PreemptPolicy = "hard_abort") -> ResourceLease:
+        lease = await alloc.acquire(
+            AllocationRequest(
+                requester=f"w{uid}",
+                scheduling_class=SchedulingClass.WORKER,
+                base_priority=30,
+                unit_demands=(UnitDemand("slot", pinned_unit=uid),),
+                scalar_demands=(ScalarDemand("kv", min_units=kv, desired_units=kv),),
+                preempt_policy=policy,
+                timeout_sec=0.5,
+                track_task_ownership=False,
+            )
+        )
+        lease.mark_active()
+        return lease
+
+    for uid, kv in ((0, 4000), (1, 1000)):
+        lease = await _hold(uid, kv)
+        lease.set_release_disposition(
+            aborted=False, cached_scalars={"kv": kv}, cache_identity=f"w{uid}", wipe_units=False
+        )
+        await alloc.release(lease)
+    w2 = await _hold(2, 10000, "non_preemptible")
+    hooks.evict_calls.clear()
+
+    # Aged WORKER pinned to Slot 0 queues: 6,000 KV exceeds the 5,384 general KV it could reach.
+    hw = asyncio.create_task(
+        alloc.acquire(
+            AllocationRequest(
+                requester="hw_pin0",
+                scheduling_class=SchedulingClass.WORKER,
+                base_priority=30,
+                unit_demands=(UnitDemand("slot", pinned_unit=0),),
+                scalar_demands=(ScalarDemand("kv", min_units=6000, desired_units=6000),),
+                preempt_lower_priority=False,
+                timeout_sec=1.0,
+            )
+        )
+    )
+    await asyncio.sleep(0.01)
+    assert len(alloc._waiters) == 1
+    alloc._waiters[0].enqueued_at_mono -= 100.0
+
+    ex = await alloc.acquire(
+        AllocationRequest(
+            requester="exec_fg",
+            scheduling_class=SchedulingClass.EXECUTIVE,
+            base_priority=20,
+            unit_demands=(UnitDemand("slot", reuse_eligible=lambda _ident: False),),
+            scalar_demands=(ScalarDemand("kv", min_units=2000, desired_units=2000),),
+            preempt_lower_priority=True,
+            timeout_sec=0.5,
+            track_task_ownership=False,
+        )
+    )
+    assert hooks.evict_calls == [1], f"Evicted the waiter's soft-pinned cache: {hooks.evict_calls}"
+    assert ex.assigned_unit("slot") == 1
+    # Slot 1's 1,000 KV was what the waiter lacked: it now reuses its own warm Slot 0.
+    hw_lease = await asyncio.wait_for(hw, timeout=0.5)
+    assert hw_lease.assigned_unit("slot") == 0
+    for lease in (hw_lease, ex, w2):
+        await alloc.release(lease)
