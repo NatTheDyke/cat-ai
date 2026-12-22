@@ -356,6 +356,7 @@ class ResourceLease:
 
         self._causes: list[InterruptionCause] = []
         self._cache_invalidated: bool = False
+        self._cache_invalidation_cause: InterruptionCause | None = None
         self._inherited_cache_scopes: dict[
             tuple[ResourceId, UnitId], tuple[frozenset[str], int]
         ] = {}
@@ -442,6 +443,11 @@ class ResourceLease:
             InterruptionCause.BACKEND_FAILURE,
         ):
             self._cache_invalidated = True
+            self._cache_invalidation_cause = (
+                cause
+                if self._cache_invalidation_cause is None
+                else min(self._cache_invalidation_cause, cause)
+            )
         self.interrupt_event.set()
 
     def interruption_cause(self) -> InterruptionCause | None:
@@ -2325,6 +2331,24 @@ class PriorityResourceAllocator:
                     return True
         return False
 
+    def _waiter_interruption_cause(self, waiter: _AllocatorWaiter) -> InterruptionCause | None:
+        """Evaluate all queued-waiter interruption signals and return highest-precedence `H4` cause."""
+        causes: list[InterruptionCause] = []
+        if waiter.request.validate_context is not None:
+            ctx_cause = self._safe_validate_context(waiter.request.validate_context)
+            if ctx_cause is not None:
+                causes.append(ctx_cause)
+        if waiter.invalidation_event.is_set():
+            err_cause = (
+                waiter.error.cause
+                if isinstance(waiter.error, LeaseAbortedError)
+                else InterruptionCause.PRIVACY_INVALIDATION
+            )
+            causes.append(err_cause)
+        if waiter.request.abort_event is not None and waiter.request.abort_event.is_set():
+            causes.append(InterruptionCause.USER_CANCEL)
+        return min(causes) if causes else None
+
     def _mark_lease_active(self, lease: ResourceLease) -> None:
         """Transition lease units `reserved -> active`, re-checking `P2-C4` context & warm-cache validity."""
         if lease._released or lease.lease_id not in self._active_leases:
@@ -2332,29 +2356,43 @@ class PriorityResourceAllocator:
                 f"Lease {lease.lease_id} is no longer active",
                 cause=lease.interruption_cause() or InterruptionCause.USER_CANCEL,
             )
+        causes: list[InterruptionCause] = []
         if lease._validate_context is not None:
             ctx_cause = self._safe_validate_context(lease._validate_context)
             if ctx_cause is not None:
                 lease.record_interruption(ctx_cause)
-                raise LeaseAbortedError(
-                    f"Lease {lease.lease_id} context invalidated pre-dispatch ({ctx_cause.name})",
-                    cause=ctx_cause,
-                )
-        # REA4-01: Refuse to dispatch onto a warm-reused slot whose prior cached KV was invalidated!
+                causes.append(ctx_cause)
+        existing_cause = lease.interruption_cause()
+        if existing_cause is not None:
+            causes.append(existing_cause)
+        # REA4-01 / REA5-02: Refuse to dispatch onto a warm-reused slot whose prior cached KV
+        # was invalidated, preserving existing typed invalidation causes (`AUTH_REVOCATION`,
+        # `BACKEND_FAILURE`) under `H4` precedence instead of clobbering them!
         if self._lease_prior_cache_invalidated(lease) or (
             lease._cache_invalidated and bool(lease._inherited_cache_scopes)
         ):
             lease._cache_invalidated = True
-            lease.record_interruption(InterruptionCause.PRIVACY_INVALIDATION)
-            raise LeaseAbortedError(
-                f"Lease {lease.lease_id} warm-reused cache invalidated pre-dispatch (PRIVACY_INVALIDATION)",
-                cause=InterruptionCause.PRIVACY_INVALIDATION,
+            invalidating = (
+                InterruptionCause.PRIVACY_INVALIDATION,
+                InterruptionCause.AUTH_REVOCATION,
+                InterruptionCause.BACKEND_FAILURE,
             )
-        cause = lease.interruption_cause()
-        if cause is not None:
+            warm_cause = (
+                lease._cache_invalidation_cause
+                if lease._cache_invalidation_cause is not None
+                else (
+                    existing_cause
+                    if existing_cause in invalidating
+                    else InterruptionCause.PRIVACY_INVALIDATION
+                )
+            )
+            lease.record_interruption(warm_cause)
+            causes.append(warm_cause)
+        if causes:
+            best_cause = min(causes)
             raise LeaseAbortedError(
-                f"Lease {lease.lease_id} interrupted pre-dispatch ({cause.name})",
-                cause=cause,
+                f"Lease {lease.lease_id} interrupted pre-dispatch ({best_cause.name})",
+                cause=best_cause,
             )
         for up_id, uid in lease._assigned_units.items():
             slot = self._unit_pools[up_id].units[uid]
@@ -2598,7 +2636,12 @@ class PriorityResourceAllocator:
         waiter.grace_task = None
         waiter.grace_armed_for_victims = frozenset()
         if t is not None and not t.done():
-            t.cancel()
+            try:
+                cur = asyncio.current_task()
+            except RuntimeError:
+                cur = None
+            if t is not cur:
+                t.cancel()
 
     def _arm_grace_preemption(self, waiter: _AllocatorWaiter, victims: list[ResourceLease]) -> None:
         victim_ids = frozenset(v.lease_id for v in victims)
@@ -2621,38 +2664,18 @@ class PriorityResourceAllocator:
             if waiter not in self._waiters or waiter.ready_event.is_set():
                 return
             grace_now = time.monotonic()
-            # Re-check deadline, context validator, invalidation event, external abort, and
-            # pool halts in strict `H4` precedence order before signaling victims (`REA3-06`, `REA4-07`).
+            # Re-check deadline, `H4` interruption causes, and pool halts before signaling victims
+            # (`REA3-06`, `REA4-07`, `REA5-02`).
             if waiter.deadline_mono is not None and grace_now >= waiter.deadline_mono:
                 waiter.ready_event.set()
                 self._waiters.remove(waiter)
                 self._dispatch_waiters()
                 return
-            if waiter.request.validate_context is not None:
-                cause = self._safe_validate_context(waiter.request.validate_context)
-                if cause is not None:
-                    waiter.error = LeaseAbortedError(
-                        f"Waiter {waiter.request.requester!r} invalidated during grace wait",
-                        cause=cause,
-                    )
-                    waiter.ready_event.set()
-                    self._waiters.remove(waiter)
-                    self._dispatch_waiters()
-                    return
-            if waiter.invalidation_event.is_set():
-                if waiter.error is None:
-                    waiter.error = LeaseAbortedError(
-                        f"Waiter {waiter.request.requester!r} invalidated during grace wait",
-                        cause=InterruptionCause.PRIVACY_INVALIDATION,
-                    )
-                waiter.ready_event.set()
-                self._waiters.remove(waiter)
-                self._dispatch_waiters()
-                return
-            if waiter.request.abort_event is not None and waiter.request.abort_event.is_set():
+            w_cause = self._waiter_interruption_cause(waiter)
+            if w_cause is not None:
                 waiter.error = LeaseAbortedError(
-                    f"Waiter {waiter.request.requester!r} aborted during grace wait",
-                    cause=InterruptionCause.USER_CANCEL,
+                    f"Waiter {waiter.request.requester!r} interrupted during grace wait ({w_cause.name})",
+                    cause=w_cause,
                 )
                 waiter.ready_event.set()
                 self._waiters.remove(waiter)
@@ -2852,36 +2875,18 @@ class PriorityResourceAllocator:
             still_waiting: list[_AllocatorWaiter] = []
             sync_freed_any = False
 
-            for w in self._waiters:
-                # 1. Check expired deadline, invalidated context, external abort, or pool halt (`P2-C4`)
+            for idx, w in enumerate(self._waiters):
+                # 1. Check expired deadline, `H4` interruption causes, or pool halt (`P2-C4`, `REA5-02`)
                 if w.deadline_mono is not None and now_mono >= w.deadline_mono:
                     self._cancel_waiter_grace(w)
                     w.ready_event.set()
                     continue
-                if w.request.validate_context is not None:
-                    cause = self._safe_validate_context(w.request.validate_context)
-                    if cause is not None:
-                        self._cancel_waiter_grace(w)
-                        w.error = LeaseAbortedError(
-                            f"Queued request {w.request.requester!r} invalidated ({cause.name})",
-                            cause=cause,
-                        )
-                        w.ready_event.set()
-                        continue
-                if w.invalidation_event.is_set():
-                    self._cancel_waiter_grace(w)
-                    if w.error is None:
-                        w.error = LeaseAbortedError(
-                            f"Queued request {w.request.requester!r} invalidated before admission",
-                            cause=InterruptionCause.PRIVACY_INVALIDATION,
-                        )
-                    w.ready_event.set()
-                    continue
-                if w.request.abort_event is not None and w.request.abort_event.is_set():
+                w_cause = self._waiter_interruption_cause(w)
+                if w_cause is not None:
                     self._cancel_waiter_grace(w)
                     w.error = LeaseAbortedError(
-                        f"Queued request {w.request.requester!r} aborted before admission",
-                        cause=InterruptionCause.USER_CANCEL,
+                        f"Queued request {w.request.requester!r} interrupted ({w_cause.name})",
+                        cause=w_cause,
                     )
                     w.ready_event.set()
                     continue
@@ -2924,7 +2929,11 @@ class PriorityResourceAllocator:
                             if self._drive_waiter_reclaim_and_preempt(
                                 w, higher_waiters=still_waiting, now_mono=now_mono
                             ):
+                                # REA5-01: Restart immediately from highest-priority waiter so
+                                # lower waiters cannot steal capacity just freed synchronously!
                                 sync_freed_any = True
+                                still_waiting.extend(self._waiters[idx:])
+                                break
                             still_waiting.append(w)
                             continue
                 if plan is None:
@@ -2953,7 +2962,11 @@ class PriorityResourceAllocator:
                     if self._drive_waiter_reclaim_and_preempt(
                         w, higher_waiters=still_waiting, now_mono=now_mono
                     ):
+                        # REA5-01: Restart immediately from highest-priority waiter so
+                        # lower waiters cannot steal capacity just freed synchronously!
                         sync_freed_any = True
+                        still_waiting.extend(self._waiters[idx:])
+                        break
                     still_waiting.append(w)
 
             self._waiters = still_waiting
@@ -3158,40 +3171,33 @@ class PriorityResourceAllocator:
                 await waiter.lease.cleanup_bridges()
             raise waiter.error
 
-        # Checkpoint 2 (`P2-C4`, `AUD-01`, `REA-03`, `REA2-01`, `REA3-01`, `REA4-01`): re-verify
-        # external abort, original context stamp (failing closed on validator error), prior warm
-        # cache scope invalidation, and post-dispatch invalidation on `lease`!
+        # Checkpoint 2 (`P2-C4`, `AUD-01`, `REA-03`, `REA2-01`, `REA3-01`, `REA4-01`, `REA5-02`):
+        # re-verify all interruption/invalidation sources and select the highest-precedence `H4`
+        # cause (`min(causes)`), forcing eviction of any prior cached KV on invalidation!
+        cp2_causes: list[InterruptionCause] = []
         ctx_cause = self._safe_validate_context(request.validate_context)
+        if ctx_cause is not None:
+            cp2_causes.append(ctx_cause)
         lease_cause = waiter.lease.interruption_cause() if waiter.lease is not None else None
+        if lease_cause is not None:
+            cp2_causes.append(lease_cause)
         lease_invalidated = bool(waiter.lease is not None and waiter.lease._cache_invalidated)
         prior_cache_invalidated = bool(
             waiter.lease is not None and self._lease_prior_cache_invalidated(waiter.lease)
         )
-        if (
-            ctx_cause is not None
-            or lease_cause is not None
-            or lease_invalidated
-            or prior_cache_invalidated
-            or waiter.invalidation_event.is_set()
-            or (request.abort_event is not None and request.abort_event.is_set())
-        ):
-            resolved_cause = (
-                ctx_cause
-                if ctx_cause is not None
-                else (
-                    lease_cause
-                    if lease_cause is not None
-                    else (
-                        InterruptionCause.PRIVACY_INVALIDATION
-                        if (
-                            waiter.invalidation_event.is_set()
-                            or lease_invalidated
-                            or prior_cache_invalidated
-                        )
-                        else InterruptionCause.USER_CANCEL
-                    )
-                )
+        if waiter.invalidation_event.is_set():
+            cp2_causes.append(InterruptionCause.PRIVACY_INVALIDATION)
+        if lease_invalidated or prior_cache_invalidated:
+            inv_cause = (
+                waiter.lease._cache_invalidation_cause
+                if (waiter.lease is not None and waiter.lease._cache_invalidation_cause is not None)
+                else InterruptionCause.PRIVACY_INVALIDATION
             )
+            cp2_causes.append(inv_cause)
+        if request.abort_event is not None and request.abort_event.is_set():
+            cp2_causes.append(InterruptionCause.USER_CANCEL)
+        if cp2_causes:
+            resolved_cause = min(cp2_causes)
             self._rollback_unstarted_waiter_sync(waiter, ctx_cause=resolved_cause)
             if waiter.lease is not None:
                 await waiter.lease.cleanup_bridges()
@@ -3731,6 +3737,11 @@ class PriorityResourceAllocator:
             )
             if own_match or prior_match:
                 lease._cache_invalidated = True
+                lease._cache_invalidation_cause = (
+                    cause
+                    if lease._cache_invalidation_cause is None
+                    else min(lease._cache_invalidation_cause, cause)
+                )
                 if signal_active:
                     lease.record_interruption(cause)
 

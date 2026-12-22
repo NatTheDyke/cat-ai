@@ -857,4 +857,19 @@ Run by a new independent read-only auditor against `2002fce`.
 | `REA4-06` | Low | `shrink_lease_scalar()` while `"reserved"` could lower `slot.scalar_charge` below `previous_cached_snapshot[6]`. | Clamped floor to `max(min_occupied_floor, slot.previous_cached_snapshot[6])` while `"reserved"`. Regression: `test_rea4_06_*`. |
 | `REA4-07` | Low | `halt_pool()` did not cancel armed grace timers, and `_grace_fire()` checked `abort_event` before `validate_context`/`invalidation_event` and omitted halted-pool guards. | Added `_fail_halted_waiters()` in `halt_pool()`, enforced `H4` precedence + halted-pool check in `_grace_fire()`, and unified `can_preserve_warm` dry-run for all `old_cached > target`. Regression: `test_rea4_07_*`. |
 
-All regressions in `tests/test_audit_rea4_fixes.py` (10 test cases). Pending Fresh-Eyes Re-Audit 5.
+All regressions in `tests/test_audit_rea4_fixes.py` (10 test cases).
+
+### 8.5 Fresh-Eyes Re-Audit 5 (`a1e2400..1ea7c7b`) — December 22, 2026
+
+Run by a new independent read-only auditor against `1ea7c7b`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 1 Medium (invariant-touching) · 0 Medium (hygiene) · 2 Low`.
+**Closed:** `REA4-01`, `REA4-02`, `REA4-03`, `REA4-05`, `REA4-06`, `REA4-07`; zero regressions across `968 passed`.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA5-01` | Medium (invariant) | `_dispatch_waiters()` did not break and restart the pass immediately when a higher waiter completed a synchronous (`hooks=None`) eviction, letting lower waiters in the same pass steal freed capacity (causing priority inversion, spurious `hard_abort`, and `prefer_full` `desired_units` theft). | Enumerated `self._waiters`; whenever `_drive_waiter_reclaim_and_preempt(...)` returns `sync_freed=True`, extend `still_waiting` with `self._waiters[idx:]` and `break` immediately to restart from the highest-priority waiter. Regressions: `test_rea5_01a_*`, `test_rea5_01b_*`. |
+| `REA5-02` | Low | `_mark_lease_active()` unconditionally recorded `PRIVACY_INVALIDATION` on warm-reused invalidated slots (clobbering `BACKEND_FAILURE`/`AUTH_REVOCATION`), and Checkpoint 2 / `_grace_fire()` / `_dispatch_waiters()` used branch order instead of `min(causes)` (`H4`). | Tracked `lease._cache_invalidation_cause` with `min` in `record_interruption()` and `invalidate_scopes()`, preserved existing invalidating causes in `_mark_lease_active()`, and selected `min(causes)` across Checkpoint 2, `_grace_fire()`, and `_dispatch_waiters()` via `_waiter_interruption_cause()`. Regressions: `test_rea5_02a_*`, `test_rea5_02b_*`. |
+| `REA5-03` | Low | `test_rea4_07` Part 2 exited via Checkpoint 2 rather than `_grace_fire()`, and `test_rea4_04` did not directly exercise `_grace_fire()`'s synchronous re-dispatch branch. | Added direct `_grace_fire()` regression tests (`test_rea5_03a_*`, `test_rea5_03b_*`) genuinely firing `waiter.grace_task` for both `H4` precedence and `hooks=None` synchronous re-dispatch. |
+
+All regressions in `tests/test_audit_rea5_fixes.py` (6 test cases). Pending Fresh-Eyes Re-Audit 6.
