@@ -1096,6 +1096,7 @@ class PriorityResourceAllocator:
         req_effective_priority: int | None = None,
         caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
         caller_can_evict_cached: bool = False,
+        include_transient_draining: bool = True,
         exclude_leases: frozenset[str] = frozenset(),
         exclude_cached_units: frozenset[tuple[ResourceId, UnitId]] = frozenset(),
     ) -> tuple[bool, dict[ResourceId, set[UnitId]], dict[ResourceId, int]]:
@@ -1288,6 +1289,7 @@ class PriorityResourceAllocator:
                         hw.request.base_priority,
                         exclude_units=excl_units,
                         can_preempt=hw.request.preempt_lower_priority,
+                        include_transient_draining=include_transient_draining,
                         caller_priority=req.base_priority,
                         caller_preempt_policies=caller_preempt_policies,
                         caller_can_evict_cached=caller_can_evict_cached,
@@ -1317,41 +1319,59 @@ class PriorityResourceAllocator:
                         cap_for_hw = max(rem_req_res, cap_for_hw)
                     if cap_for_hw < sd.min_units:
                         return False, reserved_pinned_units, max_backfill_scalars
-                    # REA6-03 / REA7-01: If higher waiter `hw` is `prefer_full` and can legally
-                    # achieve `hsd.desired_units` via idle eviction + `hard_abort` while honoring
-                    # ALL higher-class reserves (`b < hw.request.scheduling_class`, including
-                    # `req.scheduling_class`), protect `hsd.desired_units` from backfill without
-                    # ever starving `req` out of its own remaining `ClassReserve`.
+                    # REA6-03 / REA7-01 / REA14-02: Evaluate `prefer_full` reachability WITHOUT
+                    # optimistic `caller_preempt_policies` (preserving explicit `exclude_leases` so
+                    # exact candidate plans that actually preempt a lease still honor `prefer_full`),
+                    # avoiding non-monotone pre-check rejections on leases caller will not preempt.
                     if (
                         hw.request.allocation_preference == "prefer_full"
                         and hw.request.preempt_lower_priority
                         and hsd.desired_units > hsd.min_units
                     ):
-                        perm_np_full, np_full_by_class = (
-                            self._non_preemptible_scalar_usage_by_class(
-                                sd.resource_id,
-                                hw.request.base_priority,
-                                exclude_units=excl_units,
-                                can_preempt=True,
-                                hw_preempt_policies=frozenset({"hard_abort"}),
-                                include_transient_draining=False,
-                                caller_priority=req.base_priority,
-                                caller_preempt_policies=caller_preempt_policies,
-                                caller_can_evict_cached=caller_can_evict_cached,
-                                caller_immutable_pins=immutable_pins,
-                                exclude_leases=exclude_leases,
-                                exclude_cached_units=exclude_cached_units,
-                            )
+                        perm_np_hw, np_hw_by_class = self._non_preemptible_scalar_usage_by_class(
+                            sd.resource_id,
+                            hw.request.base_priority,
+                            exclude_units=excl_units,
+                            can_preempt=True,
+                            hw_preempt_policies=frozenset({"hard_abort"}),
+                            include_transient_draining=False,
+                            caller_priority=None,
+                            caller_preempt_policies=frozenset(),
+                            caller_can_evict_cached=False,
+                            exclude_leases=exclude_leases,
+                            exclude_cached_units=exclude_cached_units,
                         )
-                        hw_withheld_full_all = sum(
-                            max(0, r_b - np_full_by_class.get(b, 0))
+                        hw_withheld_hw_all = sum(
+                            max(0, r_b - np_hw_by_class.get(b, 0))
                             for b, r_b in sp.reserves_by_class.items()
                             if b < hw.request.scheduling_class
                         )
-                        if (
-                            sp.spec.capacity - perm_np_full - hw_withheld_full_all
-                            >= hsd.desired_units
-                        ):
+                        if sp.spec.capacity - perm_np_hw - hw_withheld_hw_all >= hsd.desired_units:
+                            if caller_preempt_policies or caller_can_evict_cached:
+                                perm_np_full, np_full_by_class = (
+                                    self._non_preemptible_scalar_usage_by_class(
+                                        sd.resource_id,
+                                        hw.request.base_priority,
+                                        exclude_units=excl_units,
+                                        can_preempt=True,
+                                        hw_preempt_policies=frozenset({"hard_abort"}),
+                                        include_transient_draining=False,
+                                        caller_priority=req.base_priority,
+                                        caller_preempt_policies=caller_preempt_policies,
+                                        caller_can_evict_cached=caller_can_evict_cached,
+                                        caller_immutable_pins=immutable_pins,
+                                        exclude_leases=exclude_leases,
+                                        exclude_cached_units=exclude_cached_units,
+                                    )
+                                )
+                                hw_withheld_full_all = sum(
+                                    max(0, r_b - np_full_by_class.get(b, 0))
+                                    for b, r_b in sp.reserves_by_class.items()
+                                    if b < hw.request.scheduling_class
+                                )
+                            else:
+                                perm_np_full, np_full_by_class = perm_np_hw, np_hw_by_class
+                                hw_withheld_full_all = hw_withheld_hw_all
                             if req.scheduling_class < hw.request.scheduling_class:
                                 rem_req_res_full = max(
                                     0,
@@ -1360,6 +1380,7 @@ class PriorityResourceAllocator:
                                 )
                                 hw_withheld_full = hw_withheld_full_all - rem_req_res_full
                             else:
+                                rem_req_res_full = 0
                                 hw_withheld_full = hw_withheld_full_all
                             cap_for_hw_full = (
                                 sp.spec.capacity
@@ -1367,6 +1388,8 @@ class PriorityResourceAllocator:
                                 - hw_withheld_full
                                 - hsd.desired_units
                             )
+                            if rem_req_res_full > 0:
+                                cap_for_hw_full = max(rem_req_res_full, cap_for_hw_full)
                             if cap_for_hw_full < sd.min_units:
                                 return False, reserved_pinned_units, max_backfill_scalars
                             cap_for_hw = min(cap_for_hw, cap_for_hw_full)
@@ -1384,6 +1407,7 @@ class PriorityResourceAllocator:
                         hw.request.base_priority,
                         exclude_units=excl_u,
                         can_preempt=hw.request.preempt_lower_priority,
+                        include_transient_draining=include_transient_draining,
                         caller_priority=req.base_priority,
                         caller_preempt_policies=caller_preempt_policies,
                         caller_can_evict_cached=caller_can_evict_cached,
@@ -1684,17 +1708,20 @@ class PriorityResourceAllocator:
                                     _u_cls_l: dict[SchedulingClass, int] = u_cls_l,
                                     _s_cls_l: dict[SchedulingClass, int] = s_cls_l,
                                     _l_soft: set[UnitId] = l_soft,
-                                ) -> tuple[int, int, int, int]:
-                                    # REA13-05: Prefer own-class, then non-reserve-bound caches by
-                                    # exact reserve-adjusted headroom ahead of reserve-bound caches.
+                                ) -> tuple[int, int, int, int, int]:
+                                    # REA13-05 / REA14-04: Prefer own-class (3), then dual-axis /
+                                    # lower-class excess (2), then single-axis excess (1), ahead of
+                                    # fully reserve-bound caches (0), ranking unit excess explicitly.
                                     if s.owner_class == req.scheduling_class:
-                                        own_rank = 2
+                                        own_rank = 3
+                                        u_exc = 1
                                         net_s = s.scalar_charge
                                     elif (
                                         s.owner_class is None
                                         or s.owner_class > req.scheduling_class
                                     ):
-                                        own_rank = 1
+                                        own_rank = 2
+                                        u_exc = 1
                                         net_s = s.scalar_charge
                                     else:
                                         u_res_l = _up_l.reserves_by_class.get(s.owner_class, 0)
@@ -1717,9 +1744,18 @@ class PriorityResourceAllocator:
                                                 if s_res_l == 0
                                                 else max(0, min(s.scalar_charge, s_cur_l - s_res_l))
                                             )
-                                        own_rank = 1 if (u_exc > 0 or net_s > 0) else 0
+                                        s_exc = 1 if net_s > 0 else 0
+                                        if u_exc == 1 and (
+                                            s_exc == 1 or _csid_l is None or s.scalar_charge == 0
+                                        ):
+                                            own_rank = 2
+                                        elif u_exc == 1 or s_exc == 1:
+                                            own_rank = 1
+                                        else:
+                                            own_rank = 0
                                     return (
                                         own_rank,
+                                        u_exc,
                                         0 if s.unit_id in _l_soft else 1,
                                         net_s,
                                         s.scalar_charge,
@@ -1892,7 +1928,8 @@ class PriorityResourceAllocator:
 
                 if chosen is None:
                     if ud_warm_only and any(
-                        rem_u.resource_id in warm_pool_ids for rem_u in pending_uds[ud_idx + 1 :]
+                        rem_u.resource_id in warm_pool_ids
+                        for rem_u in (*pending_uds[ud_idx + 1 :], *deferred_uds)
                     ):
                         deferred_uds.append(ud)
                         continue
@@ -2095,6 +2132,7 @@ class PriorityResourceAllocator:
         *,
         exclude_units: set[UnitId] | None = None,
         can_preempt: bool = True,
+        include_transient_draining: bool = True,
         caller_priority: int | None = None,
         caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
         caller_can_evict_cached: bool = False,
@@ -2104,8 +2142,9 @@ class PriorityResourceAllocator:
     ) -> tuple[int, dict[SchedulingClass, int]]:
         """
         Compute non-preemptible unit charge total and healthy-only `by_class` map (`P2-C3`,
-        `REA3-02`, `REA3-03`, `REA4-02`, `REA13-03`). Quarantined/releasing/evicting slots
-        contribute to `total` only (zero `by_class` credit). When `not can_preempt`, un-evictable
+        `REA3-02`, `REA3-03`, `REA4-02`, `REA13-03`, `REA14-01`). Quarantined/releasing/evicting
+        slots contribute to `total` only (zero `by_class` credit); releasing/evicting slots are
+        skipped when `not include_transient_draining`. When `not can_preempt`, un-evictable
         idle `cached` slots also count in `total` and `by_class` unless excluded or caller-evictable
         outside `caller_immutable_pins`.
         """
@@ -2117,6 +2156,8 @@ class PriorityResourceAllocator:
             if slot.state == "quarantined":
                 total += 1
             elif slot.state in ("releasing", "evicting"):
+                if not include_transient_draining:
+                    continue
                 if exclude_units and slot.unit_id in exclude_units:
                     continue
                 total += 1
@@ -2223,6 +2264,7 @@ class PriorityResourceAllocator:
             req_effective_priority=req_effective_priority,
             caller_preempt_policies=caller_preempt_pols,
             caller_can_evict_cached=caller_can_evict_cached,
+            include_transient_draining=False,
             exclude_cached_units=frozenset(own_pinned_cached),
         )
         if not backfill_ok:
@@ -2842,6 +2884,7 @@ class PriorityResourceAllocator:
                     req_effective_priority=req_effective_priority,
                     caller_preempt_policies=frozenset(),
                     caller_can_evict_cached=False,
+                    include_transient_draining=False,
                     exclude_leases=victim_ids,
                     exclude_cached_units=evicts | active_warm_units,
                 )
@@ -3024,8 +3067,8 @@ class PriorityResourceAllocator:
         if not step_valid and not has_lower_cls_hw:
             return False, [], [], False
 
-        if has_lower_cls_hw and (not step_valid or bool(final_victims)):
-            # Clean-baseline band-ordered `k = 0, 1, 2...` solver (`REA13-01..04`):
+        if (has_lower_cls_hw and not step_valid) or bool(final_victims):
+            # Clean-baseline band-ordered `k = 0, 1, 2...` solver (`REA13-01..04`, `REA14-03`):
             # Evaluate from the clean mandatory baseline `(mandatory_evicts, mandatory_victims)`
             # with per-combo `combo_pins` filtering (eliminating multi-pool soft-pin poisoning
             # and Step-1/2 baked-in priority inversions) and physical-unit escape hatch for
@@ -3040,6 +3083,7 @@ class PriorityResourceAllocator:
                 req_effective_priority=req_effective_priority,
                 caller_preempt_policies=caller_preempt_pols,
                 caller_can_evict_cached=caller_can_evict_cached,
+                include_transient_draining=False,
                 exclude_leases=frozenset(mandatory_victims.keys()),
                 exclude_cached_units=frozenset(mandatory_evicts) | warm_reused_pinned_units,
             )
@@ -3234,15 +3278,12 @@ class PriorityResourceAllocator:
 
             def _combo_cache_tiers(
                 combo_victims: Sequence[ResourceLease],
-            ) -> tuple[
-                list[tuple[ResourceId, UnitId]],
-                list[list[tuple[ResourceId, UnitId]]],
-            ]:
+            ) -> tuple[list[tuple[ResourceId, UnitId]] | None, ...]:
                 """
-                Compute exact non-poisoning cache candidates & progressive tiers for a fixed
-                victim set `combo_victims` (`REA13-01`, `REA13-02`): excludes any cache whose
-                pool's pins remain protected when ONLY caches (no additional victims beyond
-                `combo_victims`) can be cleared.
+                Compute exact non-poisoning cache candidates & fixed 5-slot progressive tiers for
+                a fixed victim set `combo_victims` (`REA13-01`, `REA13-02`, `REA14-01`):
+                `(unp_non_rb, unp_all, all_non_rb, all_c, cold_warm_tier)` where empty/duplicate
+                slots are `None` so tier indices never shift across combos in the same `(k, band)`.
                 """
                 full_v = (*mand_v_list, *combo_victims)
                 _, combo_pins, _ = self._higher_waiter_constraints(
@@ -3252,6 +3293,7 @@ class PriorityResourceAllocator:
                     req_effective_priority=req_effective_priority,
                     caller_preempt_policies=frozenset(),
                     caller_can_evict_cached=caller_can_evict_cached,
+                    include_transient_draining=False,
                     exclude_leases=frozenset(lv.lease_id for lv in full_v),
                     exclude_cached_units=mand_ev_set | warm_reused_pinned_units,
                 )
@@ -3272,21 +3314,20 @@ class PriorityResourceAllocator:
                 ]
                 all_non_rb = [(u_i, c_s.unit_id) for u_i, c_s, rb in c_elig if rb == 0]
                 all_c = [(u_i, c_s.unit_id) for u_i, c_s, _ in c_elig]
-                tiers: list[list[tuple[ResourceId, UnitId]]] = []
+                cw_tier = [*all_c, *cold_warm_evicts] if cold_warm_evicts else []
+                fixed_slots: list[list[tuple[ResourceId, UnitId]] | None] = []
                 seen_tiers: set[frozenset[tuple[ResourceId, UnitId]]] = set()
-                for t_cand in (unp_non_rb, unp_all, all_non_rb, all_c):
+                for t_cand in (unp_non_rb, unp_all, all_non_rb, all_c, cw_tier):
                     if not t_cand:
+                        fixed_slots.append(None)
                         continue
                     t_key = frozenset(t_cand)
-                    if t_key not in seen_tiers:
+                    if t_key in seen_tiers:
+                        fixed_slots.append(None)
+                    else:
                         seen_tiers.add(t_key)
-                        tiers.append(t_cand)
-                if cold_warm_evicts:
-                    cw_key = frozenset(all_c) | frozenset(cold_warm_evicts)
-                    if cw_key not in seen_tiers:
-                        tiers.append([*all_c, *cold_warm_evicts])
-                singles = [(u_i, c_s.unit_id) for u_i, c_s, _ in c_elig]
-                return singles, tiers
+                        fixed_slots.append(t_cand)
+                return tuple(fixed_slots)
 
             win_evicts: list[tuple[ResourceId, UnitId]] = []
             win_victims: list[ResourceLease] = []
@@ -3300,9 +3341,11 @@ class PriorityResourceAllocator:
                 win_victims = list(mand_v_list)
                 resolved = True
             else:
-                _, k0_tiers = _combo_cache_tiers(())
+                k0_tiers = _combo_cache_tiers(())
                 tested_singles: set[tuple[ResourceId, UnitId]] = set()
                 for tier_ev in k0_tiers:
+                    if tier_ev is None:
+                        continue
                     for c_key in tier_ev:
                         if c_key in tested_singles:
                             continue
@@ -3320,9 +3363,9 @@ class PriorityResourceAllocator:
                         resolved = True
                         break
 
-            # Step k = 1 .. n (`REA12-02`, `REA13-01..04`): Strictly order by active-victim count
-            # `k`, then by worst-victim priority/policy/soft-pin band; within each `(k, band)` try
-            # victims alone before progressive per-combo cache tiers.
+            # Step k = 1 .. n (`REA12-02`, `REA13-01..04`, `REA14-03`): Strictly order by
+            # active-victim count `k`, then by worst-victim priority/policy/soft-pin band; within
+            # each `(k, band)` try victims alone before fixed-slot per-combo cache tiers.
             if not resolved and all_candidate_victims:
                 n_victims = len(all_candidate_victims)
                 for k in range(1, n_victims + 1):
@@ -3343,17 +3386,15 @@ class PriorityResourceAllocator:
                                     break
                             if resolved:
                                 break
-                            # Progressive per-combo cache tiers (unpinned non-rb -> unpinned all ->
-                            # pool-safe soft-pinned -> cold-warm fallback)
-                            combo_tier_lists = [
-                                (combo, _combo_cache_tiers(combo)[1]) for combo in band_combos
+                            # Fixed 5-slot progressive cache tiers across the band
+                            combo_tier_slots = [
+                                (combo, _combo_cache_tiers(combo)) for combo in band_combos
                             ]
-                            max_tiers = max((len(tl) for _, tl in combo_tier_lists), default=0)
-                            for t_idx in range(max_tiers):
-                                for combo, t_list in combo_tier_lists:
-                                    if t_idx >= len(t_list):
+                            for t_idx in range(5):
+                                for combo, t_slots in combo_tier_slots:
+                                    tier_ev = t_slots[t_idx]
+                                    if tier_ev is None:
                                         continue
-                                    tier_ev = t_list[t_idx]
                                     full_v = [*mand_v_list, *combo]
                                     if _evaluate_candidate_plan(
                                         mand_ev_set | frozenset(tier_ev), full_v
@@ -3374,7 +3415,9 @@ class PriorityResourceAllocator:
                             win_victims = full_v
                             resolved = True
                         else:
-                            for tier_ev in _combo_cache_tiers(prefix_v)[1]:
+                            for tier_ev in _combo_cache_tiers(prefix_v):
+                                if tier_ev is None:
+                                    continue
                                 if _evaluate_candidate_plan(
                                     mand_ev_set | frozenset(tier_ev), full_v
                                 ):
