@@ -510,11 +510,27 @@ async def test_rea11_03_gc_recycled_task_addresses_never_raise_false_nested_acqu
             )
         )
 
+    # Warm up CPython's asyncio.Task freelist so subsequent sequential tasks reliably recycle
+    # memory addresses (`REA12-05`).
+    async def _noop() -> None:
+        return None
+
+    for _ in range(30):
+        await asyncio.create_task(_noop())
+    await asyncio.sleep(0)
+    gc.collect()
+
     leases = []
+    seen_task_ids: set[int] = set()
     for i in range(50):
-        lease = await asyncio.create_task(_acquire_once(i))
+        t = asyncio.create_task(_acquire_once(i))
+        seen_task_ids.add(id(t))
+        lease = await t
+        del t
         leases.append(lease)
+        await asyncio.sleep(0)
         gc.collect()  # Aggressively recycle completed asyncio.Task addresses!
+    assert len(seen_task_ids) < 50, "Expected CPython Task address recycling during test!"
 
     # True same-task nested blocking acquire MUST still be rejected (`H5`)
     same_task_lease = await alloc.acquire(

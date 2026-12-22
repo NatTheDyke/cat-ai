@@ -968,4 +968,21 @@ Run by a new independent read-only auditor against `7b0d482`.
 | `REA11-04` | Low | Phase 3 committed all `acc_caches`, over-evicting unrelated idle caches (`WORKER` Slot 3) alongside needed own-class cache eviction + preemption. | Added backward greedy pruning after resolution (pruning redundant active preemptions first per `H3`, then redundant idle cache evictions). Regression: `test_rea11_04_*`. |
 | `REA11-05` | Low | Dual-unpinned multi-pool warm requests in `_evaluate_immediate_plan()` depended on `req.unit_demands` order when the first unpinned warm pool's cache exceeded backfill bounds while the second unpinned warm pool unlocked `constraints_satisfied`. | Added bounded deferred-pass loop in `_evaluate_immediate_plan()` so an unpinned warm pool with `chosen is None` defers when remaining warm pools can still flip `constraints_satisfied = True`. Regression: `test_rea11_05_*`. |
 
-All regressions in `tests/test_audit_rea11_fixes.py` (9 test cases). Pending Fresh-Eyes Re-Audit 12.
+All regressions in `tests/test_audit_rea11_fixes.py` (9 test cases).
+
+### 8.12 Fresh-Eyes Re-Audit 12 (`a1e2400..337ffd4`) — December 22, 2026
+
+Run by a new independent read-only auditor against `337ffd4`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 3 Medium (invariant-touching) · 0 Medium (hygiene) · 2 Low`.
+**Closed:** `REA7-01`, `REA8-01`, `REA11-03`, `REA11-04`, `REA11-05`; verified clean across `1029 passed`, `0/250` pin/reserve/`REA4-02` breaches, `0/210` multi-pool warm asymmetries, and all `GEMINI.md` boundaries.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA12-01` | Medium (invariant) | `_cache_is_reserve_bound()` returned `u_bound or s_bound`, falsely blocking higher-class idle caches with excess on one axis (scalar excess at unit reserve, or unit excess at/below scalar reserve), causing `H3` spurious `hard_abort` and starvation. | Changed `_cache_is_reserve_bound()` to return `not (u_has_excess or s_has_excess)` (reserve-bound only when eviction yields zero headroom on every constrained axis; backward pruning drops unneeded caches). Regressions: `test_rea12_01a_*`, `test_rea12_01b_*`. |
+| `REA12-02` | Medium (invariant) | Phase 2 escalated to `k >= 2` active preemptions ahead of Phase 3 combined `1` idle cache + `1` active victim (`H3`). | Ordered reconciliation strictly by active-victim count `k = 0, 1, 2...` and worst-victim priority/policy/soft-pin band (`itertools.combinations` when `comb(n, k) <= 64`, prefix fallback otherwise), trying victims alone then victims + `cache_tiers`, followed by backward greedy pruning. Regression: `test_rea12_02_*`. |
+| `REA12-03` | Medium (invariant) | Bystander pinned idle caches (`comb_ev_keys`) and permanently pinned multi-pool victims (Loop 1 cross-pool omission & non-reserve lower-class pins) poisoned Phase 2/3 prefixes (`P2-C3`/`H2`). | Replaced `hard_protected_pins` with exact `permanent_protected_pins` from `_higher_waiter_constraints(..., caller_preempt_policies=allowed_policies, caller_can_evict_cached=...)`, enforced cross-pool pin filtering across `_eligible_active_victims()` (Step 1, Step 2, and reconciliation) and `reconcile_caches`, and tried `unpinned_cache_chain` tier ahead of soft-pinned caches. Regressions: `test_rea12_03a_*`, `test_rea12_03b_*`. |
+| `REA12-04` | Low | `_evaluate_immediate_plan()` only scanned `pending_uds[ud_idx + 1:]` for `later_pinned_warm` and gated loop continuation on `constraints_satisfied`, missing joint `pinned + unpinned` warm exclusions. | Generalized tentative later-warm fallback across `(*pending_uds[ud_idx + 1 :], *deferred_uds)` for both pinned and unpinned warm pools (exact final validation post-loop) and continued deferred passes whenever `made_progress` is True. Regression: `test_rea12_04_*`. |
+| `REA12-05` | Low | `test_rea11_03` ran `gc.collect()` without warming up CPython's Task freelist or yielding an event-loop tick, so `id(task)` did not recycle in isolated runs. | Added 30-task freelist warmup + `await asyncio.sleep(0)` before `gc.collect()` and asserted `len(seen_task_ids) < 50` in `tests/test_audit_rea11_fixes.py`. |
+
+All regressions in `tests/test_audit_rea12_fixes.py` (11 test cases). Pending Fresh-Eyes Re-Audit 13.
