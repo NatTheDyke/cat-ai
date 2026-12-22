@@ -872,4 +872,21 @@ Run by a new independent read-only auditor against `1ea7c7b`.
 | `REA5-02` | Low | `_mark_lease_active()` unconditionally recorded `PRIVACY_INVALIDATION` on warm-reused invalidated slots (clobbering `BACKEND_FAILURE`/`AUTH_REVOCATION`), and Checkpoint 2 / `_grace_fire()` / `_dispatch_waiters()` used branch order instead of `min(causes)` (`H4`). | Tracked `lease._cache_invalidation_cause` with `min` in `record_interruption()` and `invalidate_scopes()`, preserved existing invalidating causes in `_mark_lease_active()`, and selected `min(causes)` across Checkpoint 2, `_grace_fire()`, and `_dispatch_waiters()` via `_waiter_interruption_cause()`. Regressions: `test_rea5_02a_*`, `test_rea5_02b_*`. |
 | `REA5-03` | Low | `test_rea4_07` Part 2 exited via Checkpoint 2 rather than `_grace_fire()`, and `test_rea4_04` did not directly exercise `_grace_fire()`'s synchronous re-dispatch branch. | Added direct `_grace_fire()` regression tests (`test_rea5_03a_*`, `test_rea5_03b_*`) genuinely firing `waiter.grace_task` for both `H4` precedence and `hooks=None` synchronous re-dispatch. |
 
-All regressions in `tests/test_audit_rea5_fixes.py` (6 test cases). Pending Fresh-Eyes Re-Audit 6.
+All regressions in `tests/test_audit_rea5_fixes.py` (6 test cases).
+
+### 8.6 Fresh-Eyes Re-Audit 6 (`a1e2400..dd83259`) — December 22, 2026
+
+Run by a new independent read-only auditor against `dd83259`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 3 Medium (invariant-touching) · 0 Medium (hygiene) · 2 Low`.
+**Closed:** `REA5-01` and `REA5-03`; zero regressions across `974 passed`.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA6-01` | Medium (invariant) | Phantom post-restart `"releasing"` leases remained in `_active_leases` until `release()` completed, inflating `plan_budget()` and causing `_eligible_active_victims()` to falsely simulate freeing phantom KV (triggering spurious cache eviction, spurious `hard_abort`, and `prefer_full` stalls). | Added `_lease_is_live_holder()` (requiring `not _released`, `not _releasing`, and all assigned slots attached in `"reserved"`/`"active"`) and enforced it in `plan_budget()`, `_eligible_active_victims()`, pinned-holder preemption, `_mark_lease_active()`, and `shrink_lease_scalar()`. Regression: `test_rea6_01_*`. |
+| `REA6-02` | Medium (invariant) | `ResourceLease` aliased external `abort_event` and `_watch_external_abort()` unconditionally recorded `USER_CANCEL` when `record_interruption(BACKEND_FAILURE/DEADLINE_EXCEEDED)` set `self.abort_event`, clobbering `H4` causes on the next event-loop tick and mutating callers' external `abort_event`. | Isolated lease-owned `self.abort_event` from `self._external_abort_event` and tracked `_internal_abort_set` so internal interruptions never mutate callers' external event or wake `_watch_external_abort()` to inject `USER_CANCEL`. Regression: `test_rea6_02_*`. |
+| `REA6-03` | Medium (invariant) | Lower-priority backfillers could steal a `prefer_full` higher waiter's `desired_units` during an active `hard_abort` victim's async release window (`"active"` or `"releasing"`). | In `_higher_waiter_constraints()`, when `hw` is `prefer_full` and `sp.spec.capacity - perm_np_full - hw_withheld_full >= hsd.desired_units` (ignoring transient `"releasing"`/`"evicting"` slots and `hard_abort` victims), withhold `hsd.desired_units` against lower-priority backfillers; also accounted for in-flight `"releasing"` units in `_plan_reclaim_or_preempt()` and transitioned units to `"releasing"` synchronously before `cleanup_bridges()` in `release()`. Regression: `test_rea6_03_*`. |
+| `REA6-04` | Low | `acquire()` short-circuited `waiter.error` (`LeaseAbortedError`) before merging Checkpoint 2 `validate_context` causes, and `_validate_request()` checked `validate_context` before `abort_event` instead of `min(causes)`. | Merged `LeaseAbortedError` on `waiter.error` into `cp2_causes` via `min(cp2_causes)` and collected `min(pre_causes)` in `_validate_request()`. Regression: `test_rea6_04_*`. |
+| `REA6-05` | Low | Formatting drift on `tests/test_schemas_and_config.py:53`. | Formatted with `ruff format tests/test_schemas_and_config.py`. |
+
+All regressions in `tests/test_audit_rea6_fixes.py` (5 test cases). Pending Fresh-Eyes Re-Audit 7.

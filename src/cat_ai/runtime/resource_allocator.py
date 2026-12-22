@@ -345,9 +345,11 @@ class ResourceLease:
         self._granted_scalars = dict(granted_scalars)
         self._charged_scalars = dict(charged_scalars)
         self._assigned_units = dict(assigned_units)
-        self.abort_event = abort_event if abort_event is not None else asyncio.Event()
+        self._external_abort_event: asyncio.Event | None = abort_event
+        self.abort_event = asyncio.Event()
         self.preempt_event = asyncio.Event()
         self.interrupt_event = asyncio.Event()
+        self._internal_abort_set: bool = False
         self.wipe_on_release = wipe_on_release
         self._validate_context = validate_context
         self.telemetry_persistable = telemetry_persistable
@@ -366,7 +368,7 @@ class ResourceLease:
         self._disposition = _ReleaseDisposition(wipe_units=wipe_on_release)
         self._bridge_task: asyncio.Task[None] | None = None
 
-        if self.abort_event.is_set():
+        if self._external_abort_event is not None and self._external_abort_event.is_set():
             self.record_interruption(InterruptionCause.USER_CANCEL)
         else:
             try:
@@ -378,8 +380,16 @@ class ResourceLease:
 
     async def _watch_external_abort(self) -> None:
         try:
-            await self.abort_event.wait()
-            self.record_interruption(InterruptionCause.USER_CANCEL)
+            if self._external_abort_event is not None:
+                await self._external_abort_event.wait()
+                self.record_interruption(InterruptionCause.USER_CANCEL)
+            else:
+                await self.abort_event.wait()
+                # REA6-02: Only synthesize USER_CANCEL when caller set `lease.abort_event`
+                # directly; internal interruptions (BACKEND_FAILURE / DEADLINE_EXCEEDED) set
+                # `_internal_abort_set = True` and must NEVER be clobbered to USER_CANCEL!
+                if not self._internal_abort_set:
+                    self.record_interruption(InterruptionCause.USER_CANCEL)
         except asyncio.CancelledError:
             return
 
@@ -436,6 +446,7 @@ class ResourceLease:
         if cause == InterruptionCause.SCHEDULER_PREEMPT:
             self.preempt_event.set()
         else:
+            self._internal_abort_set = True
             self.abort_event.set()
         if cause in (
             InterruptionCause.PRIVACY_INVALIDATION,
@@ -453,8 +464,16 @@ class ResourceLease:
     def interruption_cause(self) -> InterruptionCause | None:
         """Return the highest-precedence interruption cause (lowest enum value), or None."""
         causes = list(self._causes)
-        if self.abort_event.is_set() and not any(
-            c != InterruptionCause.SCHEDULER_PREEMPT for c in causes
+        if (
+            self._external_abort_event is not None
+            and self._external_abort_event.is_set()
+            and InterruptionCause.USER_CANCEL not in causes
+        ):
+            causes.append(InterruptionCause.USER_CANCEL)
+        if (
+            self.abort_event.is_set()
+            and not self._internal_abort_set
+            and not any(c != InterruptionCause.SCHEDULER_PREEMPT for c in causes)
         ):
             causes.append(InterruptionCause.USER_CANCEL)
         if self.preempt_event.is_set() and InterruptionCause.SCHEDULER_PREEMPT not in causes:
@@ -991,6 +1010,8 @@ class PriorityResourceAllocator:
         hard_total = idle_reclaim_total
         hard_by_class = dict(idle_reclaim_by_class)
         for lease in self._active_leases.values():
+            if not self._lease_is_live_holder(lease):
+                continue
             if (
                 lease.preempt_policy == "hard_abort"
                 and lease.base_priority > base_priority
@@ -1141,6 +1162,52 @@ class PriorityResourceAllocator:
                     cap_for_hw = sp.spec.capacity - non_preempt - hw_withheld - hsd.min_units
                     if cap_for_hw < sd.min_units:
                         return False, reserved_pinned_units, max_backfill_scalars
+                    # REA6-03: If higher waiter `hw` is `prefer_full` and can achieve
+                    # `hsd.desired_units` via idle eviction + `hard_abort` (without preempting
+                    # `graceful_yield` / `non_preemptible` holders, ignoring transiently draining
+                    # `"releasing"`/`"evicting"` slots), protect `hsd.desired_units` from backfill!
+                    if (
+                        hw.request.allocation_preference == "prefer_full"
+                        and hw.request.preempt_lower_priority
+                        and hsd.desired_units > hsd.min_units
+                    ):
+                        perm_np_full, np_full_by_class = (
+                            self._non_preemptible_scalar_usage_by_class(
+                                sd.resource_id,
+                                hw.request.base_priority,
+                                exclude_units=excl_units,
+                                can_preempt=True,
+                                hw_preempt_policies=frozenset({"hard_abort"}),
+                                include_transient_draining=False,
+                                caller_priority=req.base_priority,
+                                caller_preempt_policies=caller_preempt_policies,
+                                caller_can_evict_cached=caller_can_evict_cached,
+                                exclude_leases=exclude_leases,
+                                exclude_cached_units=exclude_cached_units,
+                            )
+                        )
+                        if req.scheduling_class < hw.request.scheduling_class:
+                            hw_withheld_full = sum(
+                                max(0, r_b - np_full_by_class.get(b, 0))
+                                for b, r_b in sp.reserves_by_class.items()
+                                if b < hw.request.scheduling_class and b != req.scheduling_class
+                            )
+                        else:
+                            hw_withheld_full = sum(
+                                max(0, r_b - np_full_by_class.get(b, 0))
+                                for b, r_b in sp.reserves_by_class.items()
+                                if b < hw.request.scheduling_class
+                            )
+                        if sp.spec.capacity - perm_np_full - hw_withheld_full >= hsd.desired_units:
+                            cap_for_hw_full = (
+                                sp.spec.capacity
+                                - perm_np_full
+                                - hw_withheld_full
+                                - hsd.desired_units
+                            )
+                            if cap_for_hw_full < sd.min_units:
+                                return False, reserved_pinned_units, max_backfill_scalars
+                            cap_for_hw = min(cap_for_hw, cap_for_hw_full)
                     prev_cap = max_backfill_scalars.get(sd.resource_id, sp.spec.capacity)
                     max_backfill_scalars[sd.resource_id] = min(prev_cap, cap_for_hw)
 
@@ -1209,17 +1276,18 @@ class PriorityResourceAllocator:
                     f"Child request {req.requester!r} awaits parent lease {req.parent_lease_id} "
                     f"on overlapping pools {sorted(overlap)}; parent-awaiting-child cycle forbidden"
                 )
+        pre_causes: list[InterruptionCause] = []
         if req.validate_context is not None:
             ctx_cause = self._safe_validate_context(req.validate_context)
             if ctx_cause is not None:
-                raise LeaseAbortedError(
-                    f"Request {req.requester!r} invalidated before admission ({ctx_cause.name})",
-                    cause=ctx_cause,
-                )
+                pre_causes.append(ctx_cause)
         if req.abort_event is not None and req.abort_event.is_set():
+            pre_causes.append(InterruptionCause.USER_CANCEL)
+        if pre_causes:
+            best_pre = min(pre_causes)
             raise LeaseAbortedError(
-                f"Request {req.requester!r} aborted before admission",
-                cause=InterruptionCause.USER_CANCEL,
+                f"Request {req.requester!r} interrupted before admission ({best_pre.name})",
+                cause=best_pre,
             )
         if not req.scalar_demands and not req.unit_demands:
             raise InfeasibleResourceDemandError(
@@ -1449,12 +1517,26 @@ class PriorityResourceAllocator:
 
         return assigned, granted_scalars, charged_scalars
 
+    def _lease_is_live_holder(self, lease: ResourceLease) -> bool:
+        """
+        Return True iff `lease` is an active/reserved (non-releasing, non-released) lease whose
+        assigned units are still attached to it (`P2-C1`, `REA6-01`).
+        """
+        if lease._released or lease._releasing:
+            return False
+        for up_id, uid in lease._assigned_units.items():
+            slot = self._unit_pools[up_id].units[uid]
+            if slot.lease_id != lease.lease_id or slot.state not in ("reserved", "active"):
+                return False
+        return True
+
     @staticmethod
     def _lease_is_non_preemptible_for(
         lease: ResourceLease,
         *,
         hw_priority: int,
         hw_can_preempt: bool,
+        hw_preempt_policies: frozenset[PreemptPolicy] = frozenset({"hard_abort", "graceful_yield"}),
         caller_priority: int | None,
         caller_preempt_policies: frozenset[PreemptPolicy],
         exclude_leases: frozenset[str],
@@ -1464,7 +1546,7 @@ class PriorityResourceAllocator:
             return False
         hw_preempts = (
             hw_can_preempt
-            and lease.preempt_policy != "non_preemptible"
+            and lease.preempt_policy in hw_preempt_policies
             and lease.base_priority > hw_priority
         )
         if hw_preempts:
@@ -1483,6 +1565,8 @@ class PriorityResourceAllocator:
         *,
         exclude_units: set[UnitId] | None = None,
         can_preempt: bool = True,
+        hw_preempt_policies: frozenset[PreemptPolicy] = frozenset({"hard_abort", "graceful_yield"}),
+        include_transient_draining: bool = True,
         caller_priority: int | None = None,
         caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
         caller_can_evict_cached: bool = False,
@@ -1491,9 +1575,9 @@ class PriorityResourceAllocator:
     ) -> tuple[int, dict[SchedulingClass, int]]:
         """
         Compute non-preemptible scalar charge total and healthy-only `by_class` map (`P2-C3`,
-        `REA3-02`, `REA3-03`, `REA4-02`). Quarantined/releasing/evicting slots contribute to
-        `total` only (zero `by_class` credit). When `not can_preempt`, un-evictable idle `cached`
-        slots also count in `total` and `by_class` unless excluded or caller-evictable.
+        `REA3-02`, `REA3-03`, `REA4-02`, `REA6-03`). Quarantined/releasing/evicting slots
+        contribute to `total` only (zero `by_class` credit). When `not can_preempt`, un-evictable
+        idle `cached` slots also count in `total` and `by_class` unless excluded or caller-evictable.
         """
         sp = self._scalar_pools[pool_id]
         total = 0
@@ -1505,6 +1589,8 @@ class PriorityResourceAllocator:
                 if slot.state == "quarantined":
                     total += slot.scalar_charge
                 elif slot.state in ("releasing", "evicting"):
+                    if not include_transient_draining:
+                        continue
                     if exclude_units and slot.unit_id in exclude_units:
                         continue
                     total += slot.scalar_charge
@@ -1528,6 +1614,7 @@ class PriorityResourceAllocator:
                         lease,
                         hw_priority=hw_priority,
                         hw_can_preempt=can_preempt,
+                        hw_preempt_policies=hw_preempt_policies,
                         caller_priority=caller_priority,
                         caller_preempt_policies=caller_preempt_policies,
                         exclude_leases=exclude_leases,
@@ -1542,6 +1629,7 @@ class PriorityResourceAllocator:
                 lease,
                 hw_priority=hw_priority,
                 hw_can_preempt=can_preempt,
+                hw_preempt_policies=hw_preempt_policies,
                 caller_priority=caller_priority,
                 caller_preempt_policies=caller_preempt_policies,
                 exclude_leases=exclude_leases,
@@ -1695,11 +1783,12 @@ class PriorityResourceAllocator:
             scalar_totals[sd.resource_id] = t
             scalar_classes[sd.resource_id] = dict(c)
 
-        # REA4-03: Account for in-flight `"evicting"` units on demanded/coupled pools so
-        # concurrent `_dispatch_waiters()` passes wait for already-running async evictions
-        # instead of self-evicting warm caches or spuriously signaling `hard_abort` on active leases!
-        # (`evicting` slots hold zero `by_class` credit per `P2-C3`, so completing them purely
-        # reduces `unit_totals` and `scalar_totals`.)
+        # REA4-03 / REA6-03: Account for in-flight `"evicting"` and `"releasing"` units on
+        # demanded/coupled pools so concurrent `_dispatch_waiters()` passes wait for already-running
+        # async evictions/releases instead of prematurely degrading `prefer_full` to elastic,
+        # self-evicting warm caches, or spuriously signaling `hard_abort` on active leases!
+        # (`evicting`/`releasing` slots hold zero `by_class` credit per `P2-C3`, so completing
+        # them purely reduces `unit_totals` and `scalar_totals`.)
         pending_evicting: set[tuple[ResourceId, UnitId]] = set()
         relevant_unit_pools: set[ResourceId] = {ud.resource_id for ud in req.unit_demands}
         for sd in req.scalar_demands:
@@ -1710,12 +1799,16 @@ class PriorityResourceAllocator:
             up_ev = self._unit_pools[up_id]
             csid_ev = up_ev.spec.coupled_scalar_pool
             for s_ev in up_ev.units.values():
-                if s_ev.state == "evicting":
-                    pending_evicting.add((up_id, s_ev.unit_id))
+                if s_ev.state in ("evicting", "releasing"):
+                    contributes = False
                     if up_id in unit_totals:
                         unit_totals[up_id] = max(0, unit_totals[up_id] - 1)
+                        contributes = True
                     if csid_ev is not None and csid_ev in scalar_totals and s_ev.scalar_charge > 0:
                         scalar_totals[csid_ev] = max(0, scalar_totals[csid_ev] - s_ev.scalar_charge)
+                        contributes = True
+                    if contributes:
+                        pending_evicting.add((up_id, s_ev.unit_id))
 
         def _simulate_evict_slot(up_id: ResourceId, slot: _UnitSlot) -> None:
             if (up_id, slot.unit_id) in idle_to_evict:
@@ -1763,6 +1856,8 @@ class PriorityResourceAllocator:
         ) -> list[ResourceLease]:
             cands: list[ResourceLease] = []
             for lease in self._active_leases.values():
+                if not self._lease_is_live_holder(lease):
+                    continue
                 if lease.lease_id in leases_to_preempt:
                     continue
                 if lease.preempt_policy not in policy_filter:
@@ -1829,6 +1924,7 @@ class PriorityResourceAllocator:
                     holder = self._active_leases.get(pslot.lease_id)
                     if (
                         holder is None
+                        or not self._lease_is_live_holder(holder)
                         or holder.preempt_policy not in allowed_policies
                         or holder.base_priority <= req.base_priority
                     ):
@@ -2351,7 +2447,7 @@ class PriorityResourceAllocator:
 
     def _mark_lease_active(self, lease: ResourceLease) -> None:
         """Transition lease units `reserved -> active`, re-checking `P2-C4` context & warm-cache validity."""
-        if lease._released or lease.lease_id not in self._active_leases:
+        if lease._released or lease._releasing or lease.lease_id not in self._active_leases:
             raise LeaseAbortedError(
                 f"Lease {lease.lease_id} is no longer active",
                 cause=lease.interruption_cause() or InterruptionCause.USER_CANCEL,
@@ -2415,7 +2511,7 @@ class PriorityResourceAllocator:
         Never shrinks below `min_occupied_floor` (or physical prior cached charge while `"reserved"`,
         `REA4-06`), never increases, and wakes waiters.
         """
-        if lease._released or lease.lease_id not in self._active_leases:
+        if lease._released or lease._releasing or lease.lease_id not in self._active_leases:
             return
         if resource_id not in lease._charged_scalars:
             return
@@ -3165,16 +3261,18 @@ class PriorityResourceAllocator:
         if waiter in self._waiters:
             self._waiters.remove(waiter)
 
-        if waiter.error is not None:
+        if waiter.error is not None and not isinstance(waiter.error, LeaseAbortedError):
             self._rollback_unstarted_waiter_sync(waiter)
             if waiter.lease is not None:
                 await waiter.lease.cleanup_bridges()
             raise waiter.error
 
-        # Checkpoint 2 (`P2-C4`, `AUD-01`, `REA-03`, `REA2-01`, `REA3-01`, `REA4-01`, `REA5-02`):
-        # re-verify all interruption/invalidation sources and select the highest-precedence `H4`
-        # cause (`min(causes)`), forcing eviction of any prior cached KV on invalidation!
+        # Checkpoint 2 (`P2-C4`, `AUD-01`, `REA-03`, `REA2-01`, `REA3-01`, `REA4-01`, `REA5-02`,
+        # `REA6-04`): re-verify all interruption/invalidation sources (merging any `LeaseAbortedError`
+        # recorded on `waiter.error`) and select the highest-precedence `H4` cause (`min(causes)`).
         cp2_causes: list[InterruptionCause] = []
+        if isinstance(waiter.error, LeaseAbortedError):
+            cp2_causes.append(waiter.error.cause)
         ctx_cause = self._safe_validate_context(request.validate_context)
         if ctx_cause is not None:
             cp2_causes.append(ctx_cause)
@@ -3185,7 +3283,7 @@ class PriorityResourceAllocator:
         prior_cache_invalidated = bool(
             waiter.lease is not None and self._lease_prior_cache_invalidated(waiter.lease)
         )
-        if waiter.invalidation_event.is_set():
+        if waiter.invalidation_event.is_set() and not isinstance(waiter.error, LeaseAbortedError):
             cp2_causes.append(InterruptionCause.PRIVACY_INVALIDATION)
         if lease_invalidated or prior_cache_invalidated:
             inv_cause = (
@@ -3230,14 +3328,9 @@ class PriorityResourceAllocator:
 
         lease._releasing = True
         try:
-            await lease.cleanup_bridges()
-            disp = lease._disposition
-            cause = lease.interruption_cause()
-            aborted = bool(disp.aborted) if disp.aborted is not None else (cause is not None)
-            clean_client_ms = disp.client_close_ms
-
-            # Capture whether each assigned unit carried prior cached state (`AUD-01`, `REA-01`)
-            # and transition units to `releasing` synchronously.
+            # Synchronously capture prior-cache metadata and transition units to `releasing`
+            # BEFORE the first `await` (`cleanup_bridges()`), so concurrent dispatch/planning
+            # never observes a half-releasing lease with `_releasing=True` and `state=="active"`.
             unit_had_prev_cache: dict[tuple[ResourceId, UnitId], bool] = {}
             unit_prev_cache_invalidated: dict[tuple[ResourceId, UnitId], bool] = {}
             for up_id, uid in lease._assigned_units.items():
@@ -3250,6 +3343,17 @@ class PriorityResourceAllocator:
                     )
                     slot.state = "releasing"
             self._snapshot_seq += 1
+
+            try:
+                await lease.cleanup_bridges()
+            except asyncio.CancelledError:
+                self._quarantine_lease_on_cancel(lease, lease._disposition.client_close_ms, 0.0)
+                raise
+
+            disp = lease._disposition
+            cause = lease.interruption_cause()
+            aborted = bool(disp.aborted) if disp.aborted is not None else (cause is not None)
+            clean_client_ms = disp.client_close_ms
 
             # Evaluate over-grant accounting fault (`P2-C2`, `P2-H1`)
             over_grant_fault: list[tuple[ResourceId, int, int]] = []

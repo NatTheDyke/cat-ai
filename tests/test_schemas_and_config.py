@@ -50,7 +50,9 @@ def test_load_project_configs() -> None:
     assert glimmer_prof.server.context_shift is False
     assert glimmer_prof.server.speculative is not None
     assert glimmer_prof.roles["executive"].effective_input_budget(glimmer_prof.server) == 49152
-    assert glimmer_prof.roles["worker_research"].effective_input_budget(glimmer_prof.server) == 32768
+    assert (
+        glimmer_prof.roles["worker_research"].effective_input_budget(glimmer_prof.server) == 32768
+    )
     assert cfg_default.salience.stage1_micro_gate.provisional_thresholds.engage_min_prob == 0.90
     assert cfg_default.salience.stage1_micro_gate.provisional_thresholds.note_min_prob == 0.35
 
