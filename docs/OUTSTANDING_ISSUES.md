@@ -905,4 +905,18 @@ Run by a new independent read-only auditor against `f0c0a45`.
 | `REA7-03` | Low | Checkpoint 2 passed `ctx_cause=resolved_cause` to `_rollback_unstarted_waiter_sync()`, letting concurrent `USER_CANCEL` (30) mask `validate_context() -> BACKEND_FAILURE` (50) warm-cache eviction on unstarted leases. | Set `waiter.lease._cache_invalidated = True` whenever any cause in `cp2_causes` is invalidating, passed raw `ctx_cause` (not `resolved_cause`) to `_rollback_unstarted_waiter_sync()`, and also inspected `lease._causes` directly in `_mark_unstarted_lease_if_invalidated()`. Regression: `test_rea7_03_*`. |
 | `REA7-04` | Low | Newly added unformatted lines in `src/cat_ai/probes/runner.py:1346-1351`, `src/cat_ai/runtime/executive_turn.py:368-370`, and `tests/test_phase1_review_regressions.py:558-560`. | Formatted all 3 newly added hunks cleanly; also tightened `test_rea6_03` (`min_units=2500`) and filtered `InferenceQueue.active_reservations` to slots still attached to `lease_id` (excluding detached post-restart releasing leases). |
 
-All regressions in `tests/test_audit_rea7_fixes.py` (6 test cases). Pending Fresh-Eyes Re-Audit 8.
+All regressions in `tests/test_audit_rea7_fixes.py` (6 test cases).
+
+### 8.8 Fresh-Eyes Re-Audit 8 (`a1e2400..a076c22`) — December 22, 2026
+
+Run by a new independent read-only auditor against `a076c22`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 2 Medium (invariant-touching) · 0 Medium (hygiene) · 0 Low`.
+**Closed:** `REA6-03`, `REA7-02`, `REA7-03`, `REA7-04` (plus all non-blocking observations); zero regressions across `985 passed`, 200-trial `prefer_full` fuzzing, 150-trial degraded/uncoupled fuzzing, exhaustive `InterruptionCause` matrix, and all `GEMINI.md` boundaries.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA8-01` | Medium (invariant) | `_higher_waiter_constraints()` unconditionally added `hw`'s `pinned_unit` to `reserved_pinned_units` and rejected `ud.pinned_unit == hud.pinned_unit` even when `req.scheduling_class < hw.request.scheduling_class` and `req` had an unsatisfied `ClassReserve`, letting an aged pinned lower-class waiter starve higher-class callers out of an `available` reserved slot (or block valid preemption). | Added `_req_has_unsatisfied_reserve_for_unit_pool()` in `_higher_waiter_constraints()` so aged lower-class waiters do not pin-block a strictly higher-class caller with an unsatisfied unit or coupled-scalar `ClassReserve`, while keeping soft-pin tie-breaking in `_evaluate_immediate_plan()` so unpinned callers still prefer non-pinned slots when free. Regressions: `test_rea8_01_*`, `test_rea8_01b_*`. |
+| `REA8-02` | Medium (invariant) | Behind a `preempt_lower_priority=False` higher waiter, `_evaluate_immediate_plan()` and `_plan_reclaim_or_preempt()` post-simulation checks double-counted in-place warm-reused `"cached"` slots (once as idle `"cached"` against `hw`, once as incoming `req` demand), starving both higher-class `ClassReserve` warm reuse and non-aging pinned warm reuse (and blocking own-reserve cold eviction when `proven_inplace_peak_bound=False`). | Added per-candidate in-place warm-replacement constraint evaluation in `_evaluate_immediate_plan()` (scoped to pinned warm candidates or strictly higher-class callers to preserve `REA4-02`), tracked all `warm_reused_pinned_units` and `own_pinned_cached` across `_plan_reclaim_or_preempt()` pre/post-checks, and allowed higher-class callers with `proven_inplace_peak_bound=False` to cold-evict their own cached `ClassReserve` slots cleanly. Regressions: `test_rea8_02{a,b,c}_*`. |
+
+All regressions in `tests/test_audit_rea8_fixes.py` (11 test cases). Pending Fresh-Eyes Re-Audit 9.

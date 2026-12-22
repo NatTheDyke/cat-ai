@@ -1088,6 +1088,48 @@ class PriorityResourceAllocator:
         req_eff_prio = (
             req.base_priority if req_effective_priority is None else req_effective_priority
         )
+        req_scalar_ids = {sd.resource_id for sd in req.scalar_demands}
+
+        def _req_has_unsatisfied_reserve_for_unit_pool(up_id: ResourceId) -> bool:
+            """Return True iff `req` still has remaining unit or coupled-scalar ClassReserve."""
+            up_r = self._unit_pools[up_id]
+            req_res_u = up_r.reserves_by_class.get(req.scheduling_class, 0)
+            if req_res_u > 0:
+                req_used_u = 0
+                for s_r in up_r.units.values():
+                    if s_r.owner_class != req.scheduling_class:
+                        continue
+                    if s_r.state == "cached":
+                        if (up_id, s_r.unit_id) in exclude_cached_units:
+                            continue
+                        req_used_u += 1
+                    elif s_r.state in ("reserved", "active"):
+                        if s_r.lease_id is not None and s_r.lease_id in exclude_leases:
+                            continue
+                        req_used_u += 1
+                if req_used_u < req_res_u:
+                    return True
+            csid_r = up_r.spec.coupled_scalar_pool
+            if csid_r is not None and csid_r in req_scalar_ids:
+                sp_r = self._scalar_pools[csid_r]
+                req_res_s = sp_r.reserves_by_class.get(req.scheduling_class, 0)
+                if req_res_s > 0:
+                    req_used_s = 0
+                    for s_r in up_r.units.values():
+                        if s_r.owner_class != req.scheduling_class or s_r.scalar_charge <= 0:
+                            continue
+                        if s_r.state == "cached":
+                            if (up_id, s_r.unit_id) in exclude_cached_units:
+                                continue
+                            req_used_s += s_r.scalar_charge
+                        elif s_r.state in ("reserved", "active"):
+                            if s_r.lease_id is not None and s_r.lease_id in exclude_leases:
+                                continue
+                            req_used_s += s_r.scalar_charge
+                    if req_used_s < req_res_s:
+                        return True
+            return False
+
         reserved_pinned_units: dict[ResourceId, set[UnitId]] = {}
         max_backfill_scalars: dict[ResourceId, int] = {}
         for hw in higher_waiters:
@@ -1095,13 +1137,20 @@ class PriorityResourceAllocator:
             if hw_eff > req_eff_prio:
                 continue
 
-            # REA2-03: Collect higher waiters' pinned units unconditionally across ALL their
-            # unit demands so scalar-only requests cannot evict/preempt a coupled pinned slot.
+            # REA2-03 / REA8-01: Collect higher waiters' pinned units across ALL their unit
+            # demands, except do not let an aged lower-class waiter pin-block a strictly
+            # higher-class caller that still has an unsatisfied `ClassReserve` (`P2-C3` / `H2`).
             hw_pinned_by_pool: dict[ResourceId, set[UnitId]] = {}
             for hud in hw.request.unit_demands:
                 if hud.pinned_unit is not None:
-                    reserved_pinned_units.setdefault(hud.resource_id, set()).add(hud.pinned_unit)
                     hw_pinned_by_pool.setdefault(hud.resource_id, set()).add(hud.pinned_unit)
+                    if not (
+                        req.scheduling_class < hw.request.scheduling_class
+                        and _req_has_unsatisfied_reserve_for_unit_pool(hud.resource_id)
+                    ):
+                        reserved_pinned_units.setdefault(hud.resource_id, set()).add(
+                            hud.pinned_unit
+                        )
 
             # Strict equal-priority FIFO applies only within the same or lower SchedulingClass;
             # an aged lower-class waiter (`eff == 20`) must NEVER bypass ClassReserve protection
@@ -1112,7 +1161,11 @@ class PriorityResourceAllocator:
             for ud in req.unit_demands:
                 for hud in hw.request.unit_demands:
                     if ud.resource_id == hud.resource_id:
-                        if ud.pinned_unit is not None and ud.pinned_unit == hud.pinned_unit:
+                        if (
+                            ud.pinned_unit is not None
+                            and ud.pinned_unit == hud.pinned_unit
+                            and ud.pinned_unit in reserved_pinned_units.get(ud.resource_id, ())
+                        ):
                             return False, reserved_pinned_units, max_backfill_scalars
                         if same_eff_or_base and (
                             hud.pinned_unit is None or ud.pinned_unit == hud.pinned_unit
@@ -1412,16 +1465,36 @@ class PriorityResourceAllocator:
         #    Never take a unit pinned by an earlier/higher waiter, and never consume capacity
         #    that would prevent a higher-priority waiter from running once its victims clear.
         eff_now = time.monotonic() if now_mono is None else now_mono
+        req_eff_prio = (
+            req.base_priority if req_effective_priority is None else req_effective_priority
+        )
         backfill_ok, reserved_pinned_units, max_backfill_scalars = self._higher_waiter_constraints(
             req, higher_waiters, eff_now, req_effective_priority=req_effective_priority
         )
-        if not backfill_ok:
+        warm_only_mode = not backfill_ok
+        if warm_only_mode and (not req.unit_demands or not higher_waiters):
             return None
+
+        # REA8-01 / REA8-02: Track higher-waiter pinned units (tie-breaker so unpinned higher-class
+        # callers prefer non-pinned slots when multiple slots are free) and whether any relevant
+        # waiter belongs to a strictly lower SchedulingClass (eligible for in-place warm reuse).
+        has_strictly_lower_class_hw = False
+        soft_hw_pinned_by_pool: dict[ResourceId, set[UnitId]] = {}
+        for hw in higher_waiters:
+            if self._effective_queue_priority(hw, eff_now) > req_eff_prio:
+                continue
+            if req.scheduling_class < hw.request.scheduling_class:
+                has_strictly_lower_class_hw = True
+            for hud in hw.request.unit_demands:
+                if hud.pinned_unit is not None:
+                    soft_hw_pinned_by_pool.setdefault(hud.resource_id, set()).add(hud.pinned_unit)
 
         assigned: dict[ResourceId, UnitId] = {}
         scalar_demands_map = {sd.resource_id: sd for sd in req.scalar_demands}
         granted_scalars: dict[ResourceId, int] = {}
         charged_scalars: dict[ResourceId, int] = {}
+        chosen_warm_cached: set[tuple[ResourceId, UnitId]] = set()
+        effective_backfill_scalars = dict(max_backfill_scalars)
 
         # Track per-scalar-pool post-grant deltas from coupled warm unit replacements (P2-C2)
         scalar_total_map: dict[ResourceId, int] = {}
@@ -1438,13 +1511,22 @@ class PriorityResourceAllocator:
             coupled_sid = up.spec.coupled_scalar_pool
 
             pinned_by_higher = reserved_pinned_units.get(ud.resource_id, set())
-            scored: list[tuple[tuple[int, int, float, str], _UnitSlot]] = []
+            soft_pinned = soft_hw_pinned_by_pool.get(ud.resource_id, set())
+            scored: list[tuple[tuple[int, int, int, float, str], _UnitSlot]] = []
             for slot in up.units.values():
-                if slot.unit_id in pinned_by_higher:
+                can_warm_excl = bool(
+                    higher_waiters
+                    and slot.state == "cached"
+                    and (ud.pinned_unit == slot.unit_id or has_strictly_lower_class_hw)
+                )
+                if warm_only_mode and not can_warm_excl:
+                    continue
+                if not warm_only_mode and not can_warm_excl and slot.unit_id in pinned_by_higher:
                     continue
                 sc = self._score_immediate_unit_candidate(slot, ud, req)
                 if sc is not None:
-                    scored.append((sc, slot))
+                    soft_rank = 1 if (ud.pinned_unit is None and slot.unit_id in soft_pinned) else 0
+                    scored.append(((soft_rank, *sc), slot))
             scored.sort(key=lambda item: item[0])
 
             chosen: _UnitSlot | None = None
@@ -1465,6 +1547,38 @@ class PriorityResourceAllocator:
                     caller_class=req.scheduling_class,
                 ):
                     continue
+
+                # REA8-02: For in-place warm-reuse candidates (pinned unit or strictly higher-class
+                # caller), evaluate higher-waiter constraints excluding `cand` as an idle cache
+                # since replacing `cand` in-place eliminates its idle cached footprint.
+                can_warm_excl = bool(
+                    higher_waiters
+                    and cand.state == "cached"
+                    and (ud.pinned_unit == cand.unit_id or has_strictly_lower_class_hw)
+                )
+                cand_backfill_scalars = effective_backfill_scalars
+                if can_warm_excl:
+                    if (
+                        coupled_sid is not None
+                        and coupled_sid in scalar_demands_map
+                        and cand.scalar_charge > 0
+                        and not up.spec.proven_inplace_peak_bound
+                    ):
+                        continue
+                    cand_ok, cand_reserved_pinned, cand_max_backfill = (
+                        self._higher_waiter_constraints(
+                            req,
+                            higher_waiters,
+                            eff_now,
+                            req_effective_priority=req_effective_priority,
+                            exclude_cached_units=frozenset(
+                                chosen_warm_cached | {(ud.resource_id, cand.unit_id)}
+                            ),
+                        )
+                    )
+                    if not cand_ok or cand.unit_id in cand_reserved_pinned.get(ud.resource_id, ()):
+                        continue
+                    cand_backfill_scalars = cand_max_backfill
 
                 # If this unit pool is coupled to a demanded scalar pool, check `P2-C2` transition bound!
                 if coupled_sid is not None and coupled_sid in scalar_demands_map:
@@ -1491,8 +1605,8 @@ class PriorityResourceAllocator:
                         base_total=base_tot,
                         base_by_class=base_cls,
                     )
-                    if coupled_sid in max_backfill_scalars:
-                        avail_for_slot = min(avail_for_slot, max_backfill_scalars[coupled_sid])
+                    if coupled_sid in cand_backfill_scalars:
+                        avail_for_slot = min(avail_for_slot, cand_backfill_scalars[coupled_sid])
                     target = sd.desired_units if require_desired else sd.min_units
                     # P2-C2 transition peak: must fit max(old_cached, granted)!
                     min_peak = max(old_cached, target)
@@ -1505,6 +1619,9 @@ class PriorityResourceAllocator:
                     if charge_amt > avail_for_slot:
                         continue
                     chosen = cand
+                    if can_warm_excl:
+                        chosen_warm_cached.add((ud.resource_id, cand.unit_id))
+                        effective_backfill_scalars = cand_backfill_scalars
                     granted_scalars[coupled_sid] = grant_amt
                     charged_scalars[coupled_sid] = charge_amt
                     scalar_total_map[coupled_sid] = base_tot + charge_amt
@@ -1515,6 +1632,9 @@ class PriorityResourceAllocator:
                     break
 
                 chosen = cand
+                if can_warm_excl:
+                    chosen_warm_cached.add((ud.resource_id, cand.unit_id))
+                    effective_backfill_scalars = cand_backfill_scalars
                 break
 
             if chosen is None:
@@ -1531,8 +1651,8 @@ class PriorityResourceAllocator:
                 base_total=scalar_total_map[sd.resource_id],
                 base_by_class=scalar_class_map[sd.resource_id],
             )
-            if sd.resource_id in max_backfill_scalars:
-                avail = min(avail, max_backfill_scalars[sd.resource_id])
+            if sd.resource_id in effective_backfill_scalars:
+                avail = min(avail, effective_backfill_scalars[sd.resource_id])
             min_needed = sd.desired_units if require_desired else sd.min_units
             if avail < min_needed:
                 return None
@@ -1790,6 +1910,14 @@ class PriorityResourceAllocator:
             frozenset(allowed_policies) if req.preempt_lower_priority else frozenset()
         )
         caller_can_evict_cached = req.preempt_lower_priority
+        # REA8-02: A pinned cached unit will either be warm-reused in place or cold-evicted,
+        # so exclude it from idle cached usage at pre-check and re-validate accurately post-sim.
+        own_pinned_cached: set[tuple[ResourceId, UnitId]] = {
+            (ud.resource_id, ud.pinned_unit)
+            for ud in req.unit_demands
+            if ud.pinned_unit is not None
+            and self._unit_pools[ud.resource_id].units[ud.pinned_unit].state == "cached"
+        }
         backfill_ok, reserved_pinned_units, max_backfill_scalars = self._higher_waiter_constraints(
             req,
             higher_waiters,
@@ -1797,6 +1925,7 @@ class PriorityResourceAllocator:
             req_effective_priority=req_effective_priority,
             caller_preempt_policies=caller_preempt_pols,
             caller_can_evict_cached=caller_can_evict_cached,
+            exclude_cached_units=frozenset(own_pinned_cached),
         )
         if not backfill_ok:
             return False, [], [], False
@@ -1940,8 +2069,10 @@ class PriorityResourceAllocator:
             )
             return cands
 
-        # Track warm-reused pinned slots per coupled scalar pool (`REA3-04`)
+        # Track warm-reused pinned slots per coupled scalar pool (`REA3-04`) and all warm-reused
+        # pinned unit slots (including 0-charge cached slots, `REA8-02`)
         warm_reused_pinned: dict[ResourceId, tuple[ResourceId, _UnitSlot]] = {}
+        warm_reused_pinned_units: set[tuple[ResourceId, UnitId]] = set()
 
         # Step 1: Ensure every UnitDemand has an available unit (via idle eviction or preemption)
         for ud in req.unit_demands:
@@ -1958,6 +2089,7 @@ class PriorityResourceAllocator:
                         up.spec.proven_inplace_peak_bound or pslot.scalar_charge == 0
                     ):
                         pinned_warm_reuse = True
+                        warm_reused_pinned_units.add((ud.resource_id, pslot.unit_id))
                         if up.spec.coupled_scalar_pool is not None and pslot.scalar_charge > 0:
                             warm_reused_pinned[up.spec.coupled_scalar_pool] = (
                                 ud.resource_id,
@@ -2322,27 +2454,92 @@ class PriorityResourceAllocator:
                 if _cold_avail() < target:
                     return False, [], [], False
 
-        # REA3-03 / REA4-02 post-simulation verification: confirm that ONLY the actually-preempted
-        # victims and actually-evicted caches satisfy every higher waiter's non-starvation bounds!
-        if higher_waiters and (caller_preempt_pols or caller_can_evict_cached):
-            post_ok, _, post_backfill = self._higher_waiter_constraints(
-                req,
-                higher_waiters,
-                eff_now,
-                req_effective_priority=req_effective_priority,
-                caller_preempt_policies=frozenset(),
-                caller_can_evict_cached=False,
-                exclude_leases=frozenset(leases_to_preempt.keys()),
-                exclude_cached_units=frozenset(idle_to_evict),
-            )
-            if not post_ok:
-                return False, [], [], False
-            for sd in req.scalar_demands:
-                sid = sd.resource_id
-                eff_need = warm_peaks_retained.get(
-                    sid, sd.desired_units if target_desired else sd.min_units
+        # REA3-03 / REA4-02 / REA8-02 post-simulation verification: confirm that ONLY the actually
+        # preempted victims, actually evicted caches, and in-place warm-reused pinned slots satisfy
+        # every higher waiter's non-starvation bounds!
+        if higher_waiters and (
+            caller_preempt_pols
+            or caller_can_evict_cached
+            or own_pinned_cached
+            or warm_reused_pinned_units
+        ):
+
+            def _post_check() -> bool:
+                post_ok, post_reserved_pinned, post_backfill = self._higher_waiter_constraints(
+                    req,
+                    higher_waiters,
+                    eff_now,
+                    req_effective_priority=req_effective_priority,
+                    caller_preempt_policies=frozenset(),
+                    caller_can_evict_cached=False,
+                    exclude_leases=frozenset(leases_to_preempt.keys()),
+                    exclude_cached_units=frozenset(idle_to_evict) | warm_reused_pinned_units,
                 )
-                if sid in post_backfill and eff_need > post_backfill[sid]:
+                if not post_ok:
+                    return False
+                for ev_up, ev_uid in idle_to_evict:
+                    if ev_uid in post_reserved_pinned.get(ev_up, ()):
+                        return False
+                for wr_up, wr_uid in warm_reused_pinned_units:
+                    if wr_uid in post_reserved_pinned.get(wr_up, ()):
+                        return False
+                for sd in req.scalar_demands:
+                    sid = sd.resource_id
+                    eff_need = warm_peaks_retained.get(
+                        sid, sd.desired_units if target_desired else sd.min_units
+                    )
+                    if sid in post_backfill and eff_need > post_backfill[sid]:
+                        return False
+                return True
+
+            if not _post_check():
+                # REA8-02: When `proven_inplace_peak_bound=False` prevents warm reuse of `req`'s
+                # own cached `ClassReserve` behind an aged lower-class waiter with
+                # `preempt_lower_priority=False`, allow `req` to cold-evict its own cached slots.
+                req_eff_p = (
+                    req.base_priority if req_effective_priority is None else req_effective_priority
+                )
+                has_lower_cls_hw = any(
+                    self._effective_queue_priority(hw, eff_now) <= req_eff_p
+                    and req.scheduling_class < hw.request.scheduling_class
+                    for hw in higher_waiters
+                )
+                resolved = False
+                if caller_can_evict_cached and has_lower_cls_hw:
+                    own_class_caches: list[tuple[ResourceId, _UnitSlot]] = []
+                    for up_id in sorted(relevant_unit_pools):
+                        up_c = self._unit_pools[up_id]
+                        for cs in up_c.units.values():
+                            if (
+                                cs.state == "cached"
+                                and cs.owner_class == req.scheduling_class
+                                and (up_id, cs.unit_id) not in idle_to_evict
+                                and (up_id, cs.unit_id) not in warm_reused_pinned_units
+                            ):
+                                own_class_caches.append((up_id, cs))
+                    own_class_caches.sort(
+                        key=lambda item: (-item[1].scalar_charge, item[1].last_used_mono)
+                    )
+                    for up_id, cs in own_class_caches:
+                        _, t_res_pin, _ = self._higher_waiter_constraints(
+                            req,
+                            higher_waiters,
+                            eff_now,
+                            req_effective_priority=req_effective_priority,
+                            caller_preempt_policies=frozenset(),
+                            caller_can_evict_cached=False,
+                            exclude_leases=frozenset(leases_to_preempt.keys()),
+                            exclude_cached_units=frozenset(idle_to_evict)
+                            | warm_reused_pinned_units
+                            | {(up_id, cs.unit_id)},
+                        )
+                        if cs.unit_id in t_res_pin.get(up_id, ()):
+                            continue
+                        _simulate_evict_slot(up_id, cs)
+                        if _post_check():
+                            resolved = True
+                            break
+                if not resolved:
                     return False, [], [], False
 
         return (
