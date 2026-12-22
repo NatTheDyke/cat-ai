@@ -110,6 +110,6 @@ For `n <= 6` slots, checking **every** subset of idle caches and active victims 
 
 ## 6. Deferred Cleanup Note for [`resource_allocator.py`](../src/cat_ai/runtime/resource_allocator.py)
 
-The current implementation is **signed off (`EXIT RECOMMENDED`) and intentionally left untouched** so we do not invalidate Pass 15's verification for zero immediate runtime gain. If/when Phase 3+ introduces a second managed resource pool or modifies scheduling semantics, two cleanups are ready with the full `tests/test_audit_rea*.py` suite + oracle as a safety net:
+The current implementation is **signed off (`EXIT RECOMMENDED`) and intentionally left untouched** so we do not invalidate Pass 15's verification for zero immediate runtime gain. If/when Phase 3+ introduces a second managed resource pool or modifies scheduling semantics, two cleanups are ready with the full `tests/test_audit_rea*.py` suite + deterministic brute-force oracle ([`tests/test_resource_allocator_oracle.py`](../tests/test_resource_allocator_oracle.py)) as a safety net:
 - Collapse greedy Step 1 / Step 2 (`L2445–L2851`) directly into the clean-baseline solver in `_plan_reclaim_or_preempt()` (~450–500 lines removed).
 - Replace `later_warm_tentative` / `_warm_headroom_key` in `_evaluate_immediate_plan()` with a bounded warm-candidate backtrack (`prod <= 64`, closing `REA15-01` and simplifying ~100 lines).
