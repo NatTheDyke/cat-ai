@@ -29,6 +29,7 @@ class SituationalState(FrozenModel):
     audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] = (
         "partial_unknown"
     )
+    physical_audience_unverified: bool = False
     known_audience_ids: tuple[str, ...] = ()
     audience_revision: int = Field(default=1, ge=1)
     recent_speaker_ids: tuple[str, ...] = ()

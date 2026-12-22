@@ -22,7 +22,12 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from cat_ai.bus.event_bus import CancelGoalSignal, EventBus, SpeechStopSignal
+from cat_ai.bus.event_bus import (
+    CancelGoalSignal,
+    EventBus,
+    LocalPlaybackInterruptSignal,
+    SpeechStopSignal,
+)
 from cat_ai.config import AppConfig
 from cat_ai.executive.actions import ActionLedger
 from cat_ai.executive.goals import (
@@ -41,6 +46,7 @@ from cat_ai.runtime.turn_types import CONTINUE_TURN, AdmittedPercept, ContinueTu
 from cat_ai.schemas.common import (
     ActionState,
     CapturePolicy,
+    IdentityBasis,
     InformationLabel,
     PermissionTier,
     utc_now,
@@ -89,8 +95,9 @@ class ControlLane:
         turns: TurnControl,
         goal_handoff_confidence: dict[UUID, float],
         use_monotonic_latch: bool,
-        allowed_scopes_for_stream: Callable[[SituationalState], Awaitable[tuple[str, ...]]],
+        allowed_scopes_for_stream: Callable[..., Awaitable[tuple[str, ...]]],
         update_goal_status: Callable[..., Awaitable[Any]],
+        goal_handoff_identity_basis: dict[UUID, IdentityBasis] | None = None,
     ) -> None:
         self.config = config
         self.world_state = world_state
@@ -105,6 +112,9 @@ class ControlLane:
         self._turns = turns
         # Shared with the engine's worker handoff: a cancelled goal's entry is dropped here.
         self._goal_handoff_confidence = goal_handoff_confidence
+        self._goal_handoff_identity_basis: dict[UUID, IdentityBasis] = (
+            goal_handoff_identity_basis if goal_handoff_identity_basis is not None else {}
+        )
         self._use_monotonic_latch = use_monotonic_latch
         self._allowed_scopes_for_stream = allowed_scopes_for_stream
         self._update_goal_status = update_goal_status
@@ -133,6 +143,7 @@ class ControlLane:
             speaker_permission=ident.permission_tier,
             identity_confidence=ident.identity_confidence,
             control_kind="speech_stop",
+            identity_basis=ident.identity_basis,
         )
         cancel_auth = can_issue_stream_control(
             sit,
@@ -140,6 +151,7 @@ class ControlLane:
             speaker_permission=ident.permission_tier,
             identity_confidence=ident.identity_confidence,
             control_kind="goal_cancel",
+            identity_basis=ident.identity_basis,
         )
         confirm_auth = can_issue_stream_control(
             sit,
@@ -147,6 +159,7 @@ class ControlLane:
             speaker_permission=ident.permission_tier,
             identity_confidence=ident.identity_confidence,
             control_kind="confirm",
+            identity_basis=ident.identity_basis,
         )
         active_goals = self.goals.active_goals_for_stream(percept.stream_id)
         pending_confs = self.goals.pending_confirmations_for_stream(
@@ -185,12 +198,13 @@ class ControlLane:
         """Whether `submit_percept` runs this percept at once rather than queued (ADD-4, P10)."""
         pre, cancel_auth, has_inflight = stage0.pre, stage0.cancel_auth, stage0.has_inflight
         cancel_kind = (
-            cancel_phrase_kind(percept.content, self.config.salience)
+            cancel_phrase_kind(percept.content, self.config.salience, modality=percept.modality)
             if pre.addressed_to_ai
             else None
         )
         is_inflight_cancel = (
             cancel_auth
+            and ident.identity_basis == "authenticated"
             and has_inflight
             and cancel_kind is not None
             and ident.identity_confidence >= 0.80
@@ -229,7 +243,8 @@ class ControlLane:
         if pre.route == "cancel_goal" and pre.target_goal_ids:
             async with self._turns.arbiter_lock:
                 is_owner_cancel = (
-                    ident.permission_tier == PermissionTier.OWNER
+                    ident.identity_basis == "authenticated"
+                    and ident.permission_tier == PermissionTier.OWNER
                     and ident.identity_confidence >= 0.90
                 )
                 self._turns.abort_stream_turns(
@@ -250,19 +265,21 @@ class ControlLane:
 
         # Fast Stage 0: Cancel addressed while an in-flight turn is still decoding before Goal creation (P10)
         cancel_kind = (
-            cancel_phrase_kind(percept.content, self.config.salience)
+            cancel_phrase_kind(percept.content, self.config.salience, modality=percept.modality)
             if pre.addressed_to_ai
             else None
         )
         if (
             cancel_auth
+            and ident.identity_basis == "authenticated"
             and has_inflight
             and cancel_kind is not None
             and ident.identity_confidence >= 0.80
         ):
             async with self._turns.arbiter_lock:
                 is_owner_cancel = (
-                    ident.permission_tier == PermissionTier.OWNER
+                    ident.identity_basis == "authenticated"
+                    and ident.permission_tier == PermissionTier.OWNER
                     and ident.identity_confidence >= 0.90
                 )
                 aborted_cnt = self._turns.abort_stream_turns(
@@ -285,6 +302,7 @@ class ControlLane:
                     self._turns.abort_goal_turns(cg.goal_id)
                     await self.workers.cancel_goal_jobs(cg.goal_id)
                     self._goal_handoff_confidence.pop(cg.goal_id, None)
+                    self._goal_handoff_identity_basis.pop(cg.goal_id, None)
                 if aborted_cnt > 0 or cancelled:
                     msg = (
                         f"Cancelled {len(cancelled)} goal(s) and stopped the in-progress request."
@@ -374,7 +392,19 @@ class ControlLane:
                 )
         return CONTINUE_TURN
 
-    async def on_control_signal(self, signal: SpeechStopSignal | CancelGoalSignal) -> None:
+    async def on_control_signal(
+        self, signal: SpeechStopSignal | CancelGoalSignal | LocalPlaybackInterruptSignal
+    ) -> None:
+        if isinstance(signal, LocalPlaybackInterruptSignal):
+            # A-H2 / A-C3: Local physical playback interrupt ONLY invalidates the acoustic
+            # playback epoch on that route—never cancels unrelated turns, goals, or reminders!
+            self.output.handle_local_playback_interrupt(
+                signal.stream_id,
+                route_id=signal.route_id,
+                target_epoch=signal.playback_epoch,
+                reason=signal.reason,
+            )
+            return
         if isinstance(signal, SpeechStopSignal):
             self._turns.abort_stream_turns(signal.stream_id)
             self.output.handle_speech_stop(signal.stream_id)
@@ -387,6 +417,7 @@ class ControlLane:
                     self._turns.abort_goal_turns(gid)
                     await self.workers.cancel_goal_jobs(gid)
                     self._goal_handoff_confidence.pop(gid, None)
+                    self._goal_handoff_identity_basis.pop(gid, None)
 
     async def _emit_ambiguous_confirmation_prompt(
         self,
@@ -498,6 +529,7 @@ class ControlLane:
             self._turns.abort_goal_turns(gid)
             await self.workers.cancel_goal_jobs(gid)
             self._goal_handoff_confidence.pop(gid, None)
+            self._goal_handoff_identity_basis.pop(gid, None)
 
         # If speaker spoke in a PRIVATE_ONLY room where vis_scope is private:<speaker>, route ack to DM
         target_stream = percept.stream_id
@@ -513,7 +545,13 @@ class ControlLane:
             target_sit = ensure_private_dm_situation(
                 self.world_state, target_stream, ident.person_id
             )
-            target_allowed_scopes = await self._allowed_scopes_for_stream(target_sit)
+            target_allowed_scopes = await self._allowed_scopes_for_stream(
+                target_sit,
+                current_speaker_id=ident.person_id,
+                current_speaker_tier=ident.permission_tier,
+                current_speaker_confidence=ident.identity_confidence,
+                current_speaker_identity_basis=ident.identity_basis,
+            )
 
         cancel_source_ids: list[str] = [source_event_id]
         cancel_labels: list[InformationLabel] = [percept_label]
@@ -623,6 +661,7 @@ class ControlLane:
             approver_is_owner=(ident.permission_tier == PermissionTier.OWNER),
             approver_confidence=ident.identity_confidence,
             approver_permission=ident.permission_tier,
+            approver_identity_basis=ident.identity_basis,
             allowed_scopes=allowed_scopes,
             expected_audience_revision=sit.audience_revision,
             effective_label=percept_label,

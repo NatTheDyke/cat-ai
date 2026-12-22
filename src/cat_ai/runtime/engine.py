@@ -91,6 +91,7 @@ from cat_ai.schemas.common import (
     CapturePolicy,
     ContextBundle,
     ContextFragment,
+    IdentityBasis,
     InformationLabel,
     PermissionTier,
     ReminderDeliveryState,
@@ -216,6 +217,7 @@ class CognitiveEngine:
         self._turns = TurnControl()
         self._last_event_by_stream: dict[str, list[str]] = {}
         self._goal_handoff_confidence: dict[UUID, float] = {}
+        self._goal_handoff_identity_basis: dict[UUID, IdentityBasis] = {}
         self._belief_conflicts_by_stream: dict[str, list[dict[str, Any]]] = {}
 
         # Shared executive services (C10): the Slot 1 deliberation and goal-context rendering.
@@ -239,6 +241,7 @@ class CognitiveEngine:
             personal_mcp=self.personal_mcp,
             turns=self._turns,
             goal_handoff_confidence=self._goal_handoff_confidence,
+            goal_handoff_identity_basis=self._goal_handoff_identity_basis,
         )
         self._forget = ForgetFlow(
             world_state=self.world_state,
@@ -279,6 +282,7 @@ class CognitiveEngine:
             bus=self.bus,
             turns=self._turns,
             goal_handoff_confidence=self._goal_handoff_confidence,
+            goal_handoff_identity_basis=self._goal_handoff_identity_basis,
             use_monotonic_latch=use_monotonic_latch,
             allowed_scopes_for_stream=self._allowed_scopes_for_stream,
             update_goal_status=self._goal_ops.update_goal_status,
@@ -332,6 +336,7 @@ class CognitiveEngine:
             output=self.output,
             turns=self._turns,
             goal_handoff_confidence=self._goal_handoff_confidence,
+            goal_handoff_identity_basis=self._goal_handoff_identity_basis,
             deliberation=self._deliberation,
             goal_context=self._goal_context,
             update_goal_status=self._goal_ops.update_goal_status,
@@ -350,6 +355,7 @@ class CognitiveEngine:
             output=self.output,
             turns=self._turns,
             goal_handoff_confidence=self._goal_handoff_confidence,
+            goal_handoff_identity_basis=self._goal_handoff_identity_basis,
             untrusted_retention_days=self._untrusted_retention_days,
             deliberation=self._deliberation,
             goal_context=self._goal_context,
@@ -394,6 +400,7 @@ class CognitiveEngine:
         evicted_goals = self.goals.evict_ids(all_ids)
         all_ids.update(evicted_goals)
         self.privacy.add_to_purge_fence(all_ids)
+        self.output.invalidate_fenced_playbacks(all_ids)
         self.workers.signal_fenced_jobs(all_ids)
         self.world_state.evict_ids(all_ids)
         self.agenda.evict_ids(all_ids)
@@ -409,6 +416,10 @@ class CognitiveEngine:
         for gid in list(self._goal_handoff_confidence):
             if str(gid) in all_ids:
                 self._goal_handoff_confidence.pop(gid, None)
+                self._goal_handoff_identity_basis.pop(gid, None)
+        for gid in list(self._goal_handoff_identity_basis):
+            if str(gid) in all_ids:
+                self._goal_handoff_identity_basis.pop(gid, None)
         for gid in self._turns.goal_ids_with_turns():
             if str(gid) in all_ids:
                 self._turns.abort_goal_turns(gid)
@@ -421,6 +432,7 @@ class CognitiveEngine:
         if not wiped_ids:
             return
         self.privacy.add_to_purge_fence(wiped_ids)
+        self.output.invalidate_fenced_playbacks(wiped_ids)
         self.workers.signal_fenced_jobs(wiped_ids)
         self.world_state.evict_ids(wiped_ids)
         self.goals.evict_ids(wiped_ids, cascade=False)
@@ -452,6 +464,10 @@ class CognitiveEngine:
         for gid in list(self._goal_handoff_confidence):
             if str(gid) in wiped_ids:
                 self._goal_handoff_confidence.pop(gid, None)
+                self._goal_handoff_identity_basis.pop(gid, None)
+        for gid in list(self._goal_handoff_identity_basis):
+            if str(gid) in wiped_ids:
+                self._goal_handoff_identity_basis.pop(gid, None)
         for gid in self._turns.goal_ids_with_turns():
             if str(gid) in wiped_ids:
                 self._turns.abort_goal_turns(gid)
@@ -470,6 +486,7 @@ class CognitiveEngine:
             goal = self.goals.get_goal(gid)
             if goal is None or goal.status != "awaiting_worker":
                 self._goal_handoff_confidence.pop(gid, None)
+                self._goal_handoff_identity_basis.pop(gid, None)
 
     async def start(self) -> None:
         """Open SQLite, seed RBAC, sweep expired records, restore state, and recover stuck actions/reminders."""
@@ -543,6 +560,7 @@ class CognitiveEngine:
         | None = None,
         known_audience_ids: tuple[str, ...] | None = None,
         capture_policy: CapturePolicy | None = None,
+        physical_audience_unverified: bool | None = None,
     ) -> SituationalState:
         """
         Configure or update stream audience/capture policy.
@@ -556,6 +574,7 @@ class CognitiveEngine:
             audience_mode=audience_mode,
             known_audience_ids=known_audience_ids,
             capture_policy=capture_policy,
+            physical_audience_unverified=physical_audience_unverified,
         )
         if existed and new_sit.audience_revision != old_rev:
             self._turns.abort_stream_turns(stream_id)
@@ -585,6 +604,7 @@ class CognitiveEngine:
         | None = None,
         known_audience_ids: tuple[str, ...] | None = None,
         capture_policy: CapturePolicy | None = None,
+        physical_audience_unverified: bool | None = None,
     ) -> SituationalState:
         """Async variant of `configure_stream` awaiting active-stream invalidation & persistence (P2)."""
         existed = stream_id in self.world_state._situations
@@ -594,6 +614,7 @@ class CognitiveEngine:
             audience_mode=audience_mode,
             known_audience_ids=known_audience_ids,
             capture_policy=capture_policy,
+            physical_audience_unverified=physical_audience_unverified,
         )
         if existed and new_sit.audience_revision != old_rev:
             self._turns.abort_stream_turns(stream_id)
@@ -953,6 +974,7 @@ class CognitiveEngine:
         current_speaker_id: str | None = None,
         current_speaker_tier: PermissionTier | None = None,
         current_speaker_confidence: float = 1.0,
+        current_speaker_identity_basis: IdentityBasis = "authenticated",
         recent_turns: tuple[WindowTurn, ...] = (),
     ) -> tuple[str, ...]:
         """
@@ -971,6 +993,7 @@ class CognitiveEngine:
             current_speaker_id=current_speaker_id,
             current_speaker_tier=current_speaker_tier,
             current_speaker_confidence=current_speaker_confidence,
+            current_speaker_identity_basis=current_speaker_identity_basis,
             recent_turns=recent_turns,
         )
 
@@ -987,6 +1010,7 @@ class CognitiveEngine:
         if event.cause == "confirmation_expired":
             if event.goal_id is not None and self.goals.get_goal(event.goal_id) is None:
                 self._goal_handoff_confidence.pop(event.goal_id, None)
+                self._goal_handoff_identity_basis.pop(event.goal_id, None)
             return
         if event.cause == "timer_fired" and event.stream_id is not None:
             text = str(event.payload.get("text", "Timer complete!"))

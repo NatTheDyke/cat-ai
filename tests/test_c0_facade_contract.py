@@ -51,11 +51,23 @@ EXPECTED_PUBLIC_METHODS: dict[str, tuple[bool, tuple[str, ...]]] = {
     "handle_percept": (True, ("percept",)),
     "configure_stream": (
         False,
-        ("stream_id", "audience_mode", "known_audience_ids", "capture_policy"),
+        (
+            "stream_id",
+            "audience_mode",
+            "known_audience_ids",
+            "capture_policy",
+            "physical_audience_unverified",
+        ),
     ),
     "update_stream_config": (
         True,
-        ("stream_id", "audience_mode", "known_audience_ids", "capture_policy"),
+        (
+            "stream_id",
+            "audience_mode",
+            "known_audience_ids",
+            "capture_policy",
+            "physical_audience_unverified",
+        ),
     ),
     "resume_stream_playback": (True, ("stream_id",)),
     "forget_last_in_stream": (True, ("stream_id", "count")),

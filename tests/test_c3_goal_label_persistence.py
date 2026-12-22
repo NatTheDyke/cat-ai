@@ -212,7 +212,7 @@ async def test_legacy_v3_goal_migrates_unclassified(tmp_path: Path) -> None:
     for _reopen in range(2):  # the migration is idempotent across reopen
         async with SqliteCognitiveStore(db) as store:
             async with store.read_conn.execute("PRAGMA user_version") as cur:
-                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 7
+                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 8
             goals = GoalManager(store)
             await goals.load_from_store()
             g = goals.get_goal(legacy.goal_id)

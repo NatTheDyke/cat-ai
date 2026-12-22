@@ -23,6 +23,7 @@ from uuid import UUID
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import (
     CapturePolicy,
+    IdentityBasis,
     InformationLabel,
     PermissionTier,
     ProvenanceLevel,
@@ -69,6 +70,7 @@ class WindowTurn:
     is_efference_copy: bool
     timestamp: datetime
     label: InformationLabel | None = None
+    identity_basis: IdentityBasis = "authenticated"
     # Per-stream turn sequence number, assigned by `WorldStateManager.record_turn` (D-G).
     seq: int = 0
     # Efference copies only: the restrictions the reply inherited, each with its introducing
@@ -151,17 +153,20 @@ class WorldStateManager:
         ),
         known_audience_ids: tuple[str, ...] = (),
         capture_policy: CapturePolicy | None = None,
+        physical_audience_unverified: bool = False,
     ) -> SituationalState:
         if stream_id not in self._situations:
-            default_cap = (
-                CapturePolicy.PRIVATE_ONLY
-                if audience_mode == "private_dm"
-                else CapturePolicy.NORMAL
-            )
+            if physical_audience_unverified:
+                default_cap = CapturePolicy.NO_STORE
+            elif audience_mode == "private_dm":
+                default_cap = CapturePolicy.PRIVATE_ONLY
+            else:
+                default_cap = CapturePolicy.NORMAL
             self._situations[stream_id] = SituationalState(
                 stream_id=stream_id,
                 capture_policy=capture_policy or default_cap,
                 audience_mode=audience_mode,
+                physical_audience_unverified=physical_audience_unverified,
                 known_audience_ids=known_audience_ids,
                 observed_entities=dict(self._global_entities),
                 updated_at=utc_now(),
@@ -173,9 +178,11 @@ class WorldStateManager:
         self,
         stream_id: str,
         *,
-        audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] | None = None,
+        audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"]
+        | None = None,
         known_audience_ids: tuple[str, ...] | None = None,
         capture_policy: CapturePolicy | None = None,
+        physical_audience_unverified: bool | None = None,
     ) -> SituationalState:
         if stream_id not in self._situations:
             return self.ensure_stream(
@@ -183,21 +190,27 @@ class WorldStateManager:
                 audience_mode=audience_mode or "partial_unknown",
                 known_audience_ids=known_audience_ids or (),
                 capture_policy=capture_policy,
+                physical_audience_unverified=bool(physical_audience_unverified),
             )
 
         sit = self._situations[stream_id]
         old_mode = sit.audience_mode
         old_audience = sit.known_audience_ids
         old_capture = sit.capture_policy
+        old_phys = sit.physical_audience_unverified
 
         new_mode = audience_mode if audience_mode is not None else old_mode
         new_audience = known_audience_ids if known_audience_ids is not None else old_audience
         new_capture = capture_policy if capture_policy is not None else old_capture
+        new_phys = (
+            physical_audience_unverified if physical_audience_unverified is not None else old_phys
+        )
 
         mode_changed = new_mode != old_mode
         audience_changed = new_audience != old_audience
         capture_changed = new_capture != old_capture
-        if not (mode_changed or audience_changed or capture_changed):
+        phys_changed = new_phys != old_phys
+        if not (mode_changed or audience_changed or capture_changed or phys_changed):
             return sit
 
         leaving_no_store = (
@@ -205,9 +218,12 @@ class WorldStateManager:
         )
         added_members = set(new_audience) - set(old_audience)
 
-        if new_mode == "private_dm":
+        if new_phys:
+            # A-C2: Physical audience unverified -> never retain household or private:* turns.
+            safe_scopes: tuple[str, ...] = (f"stream:{stream_id}", "public")
+        elif new_mode == "private_dm":
             if len(new_audience) == 1 and new_audience[0]:
-                safe_scopes: tuple[str, ...] = (
+                safe_scopes = (
                     f"private:{new_audience[0]}",
                     f"stream:{stream_id}",
                     "public",
@@ -234,7 +250,7 @@ class WorldStateManager:
         else:
             # partial_unknown: never keep private:* turns; keep household only if staying in
             # partial_unknown without new audience additions.
-            if old_mode == "partial_unknown" and not added_members:
+            if old_mode == "partial_unknown" and not added_members and not old_phys:
                 safe_scopes = ("household", f"stream:{stream_id}", "public")
             else:
                 safe_scopes = (f"stream:{stream_id}", "public")
@@ -257,6 +273,7 @@ class WorldStateManager:
 
         updates: dict[str, object] = {
             "audience_mode": new_mode,
+            "physical_audience_unverified": new_phys,
             "known_audience_ids": new_audience,
             "capture_policy": new_capture,
             "audience_revision": sit.audience_revision + 1,
@@ -303,9 +320,7 @@ class WorldStateManager:
         )
         return new_rev
 
-    def mark_ai_utterance_mono(
-        self, stream_id: str, mono_ts: float | None = None
-    ) -> float:
+    def mark_ai_utterance_mono(self, stream_id: str, mono_ts: float | None = None) -> float:
         """Record monotonic clock timestamp for the latest AI utterance in `stream_id` (M10)."""
         ts = time.monotonic() if mono_ts is None else mono_ts
         self._last_ai_utterance_mono[stream_id] = ts
@@ -390,9 +405,7 @@ class WorldStateManager:
             turn,
             seq=seq,
             label=(
-                turn.label
-                if turn.label is not None
-                else self._default_label_for_turn(sit, turn)
+                turn.label if turn.label is not None else self._default_label_for_turn(sit, turn)
             ),
         )
         self._windows[turn.stream_id].append(stamped)
@@ -442,9 +455,7 @@ class WorldStateManager:
             lbl = t.effective_label
             if not include_expired and not label_not_expired(lbl, now=ts):
                 continue
-            if allowed_scopes is not None and not label_permitted_for_audience(
-                lbl, allowed_scopes
-            ):
+            if allowed_scopes is not None and not label_permitted_for_audience(lbl, allowed_scopes):
                 continue
             if not include_no_store and not label_permits_persistence(lbl):
                 continue

@@ -4,7 +4,7 @@ Hardware-calibrated, security-hardened local cognitive AI companion (`v0.1.0`, n
 
 ## Tech Stack & Verification Commands
 
-- **Runtime Stack:** Python `>=3.12` (`.venv` uses CPython `3.14`), `asyncio`, `pydantic>=2.10`, `aiosqlite` + `sqlite-vec` (`SCHEMA_VERSION = 7`, WAL, `secure_delete=ON`, `FTS5`), `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim CPU ONNX), `httpx`, `google-re2`, `pyyaml`, `rich`, `hatchling`.
+- **Runtime Stack:** Python `>=3.12` (`.venv` uses CPython `3.14`), `asyncio`, `pydantic>=2.10`, `aiosqlite` + `sqlite-vec` (`SCHEMA_VERSION = 8`, WAL, `secure_delete=ON`, `FTS5`), `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim CPU ONNX), `httpx`, `google-re2`, `pyyaml`, `rich`, `hatchling`.
 - **Install (editable + dev):** `.venv/bin/pip install -e ".[dev]"`
 - **Unit & Acceptance Tests:** `.venv/bin/pytest` (targeted: `.venv/bin/pytest -q tests/test_<name>.py`; `asyncio_mode = "auto"`)
 - **Lint & Format Check:** `.venv/bin/ruff check src tests tools && .venv/bin/ruff format --check src tests tools` (`line-length = 100`, `target-version = "py312"`; no standalone `mypy`/`pyright` configured)

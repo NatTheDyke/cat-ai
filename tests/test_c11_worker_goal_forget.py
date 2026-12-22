@@ -85,7 +85,10 @@ async def test_cancel_handle_aborts_the_goals_turns_and_prunes_its_confidence(
         engine._turns.register_goal_abort(goal.goal_id, turn_abort)
         engine._goal_handoff_confidence[goal.goal_id] = 0.95
         ident = SimpleNamespace(
-            person_id="alice", permission_tier=PermissionTier.HOUSEHOLD, identity_confidence=1.0
+            person_id="alice",
+            permission_tier=PermissionTier.HOUSEHOLD,
+            identity_confidence=1.0,
+            identity_basis="authenticated",
         )
         await engine._goal_ops.apply_cancel_handles(
             out=SimpleNamespace(cancel_goal_handles=("g1",)),

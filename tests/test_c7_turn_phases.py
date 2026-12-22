@@ -70,7 +70,7 @@ _FRAMES: dict[type[Any], int] = {
     PerceptionResult: 6,  # P4I-1: + agenda_rendered
     ExecutiveContext: 15,
     WorkerTurnContext: 19,
-    WorkerReentryAdmission: 11,
+    WorkerReentryAdmission: 12,  # A0/A-C1: + owner_identity_basis
     WorkerReentryContext: 20,
     WorkerDeliberation: 3,
 }

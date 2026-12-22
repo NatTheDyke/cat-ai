@@ -1,0 +1,61 @@
+# Local Audio Pipeline Configuration (Phase 3.3, Milestone A0)
+#
+# Disabled by default so core text/CLI workflows and offline tests require zero audio devices
+# or optional audio dependencies. All v1 room privacy and finalized-speech defaults fail closed.
+
+enabled: false
+stream_id: "room:living_room"
+route_id: "local_room_audio"
+sample_rate_hz: 16000
+frame_ms: 32
+
+vad:
+  speech_threshold: 0.50
+  barge_in_threshold: 0.72
+  barge_in_min_speech_ms: 250
+  end_of_speech_silence_ms: 650
+  pre_roll_ms: 320
+  max_utterance_sec: 30.0
+  quiet_period_sec: 20.0
+
+stt:
+  engine: "faster_whisper"
+  model: "large-v3-turbo"
+  device: "cpu"
+  device_index: 0
+  compute_type: "int8"
+  language: "en"
+  timeout_sec: 15.0
+
+speaker_id:
+  # Attribution only (never authentication); hard-capped strictly below 0.90 in Pydantic & code.
+  enabled: true
+  device: "cpu"
+  device_index: 0
+  match_threshold: 0.72
+  min_margin: 0.08
+  min_audio_ms: 800
+  max_confidence_cap: 0.85
+  timeout_sec: 5.0
+
+tts:
+  engine: "kokoro"
+  fallback_engine: "piper"
+  voice: "af_heart"
+  device: "cpu"
+  device_index: 0
+  sample_rate_hz: 24000
+  max_queued_sentences: 16
+  timeout_sec: 15.0
+
+aec:
+  # Fail closed to half-duplex / push-to-talk unless live AEC loopback rejection is verified.
+  mode: "auto"
+  require_verified_aec_for_duplex: true
+  min_echo_rejection_db: 12.0
+
+room_policy:
+  physical_audience_unverified: true
+  default_capture_policy: "no_store"
+  allow_ambient_persistence: false
+  finalized_speech_only: true

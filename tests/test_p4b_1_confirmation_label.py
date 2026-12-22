@@ -265,7 +265,7 @@ async def test_v6_database_migrates_confirmations_unlabelled(tmp_path: Path) -> 
     for _reopen in range(2):  # idempotent across reopen
         async with SqliteCognitiveStore(db) as store:
             async with store.read_conn.execute("PRAGMA user_version") as cur:
-                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 7
+                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 8
             (conf,) = await store.list_pending_confirmations()
             assert conf.label is None and conf.tool_name == "home.unlock_door"
 

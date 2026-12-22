@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -52,6 +53,8 @@ logger = logging.getLogger(__name__)
 OutputSink = Callable[[OutgoingAction], Awaitable[None]]
 StreamDeltaSink = Callable[[str, str], Awaitable[None]]  # (target_stream_id, delta_text)
 StreamEndSink = Callable[[str, bool], Awaitable[None]]  # (target_stream_id, was_aborted)
+PlaybackStatus = Literal["completed", "interrupted", "failed"]
+PlaybackEpochListener = Callable[[str, int, str], None]  # (stream_id, new_epoch, reason)
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,45 @@ class DeliveryAuthorization:
     abort_event: asyncio.Event | None
     issued_at: datetime
     issued_monotonic: float
+
+
+@dataclass(frozen=True)
+class PlaybackTicket:
+    """
+    Per-delivery revocable authorization envelope for acoustic playback (Phase 3.3 A-C3).
+
+    Wraps the coordinator's `DeliveryAuthorization` with a unique `playback_id`, `delivery_id`,
+    and monotonic `playback_epoch`. Sinks re-validate via `revalidate_playback_ticket()` before
+    synthesis, PCM enqueue, and playback commitment, while device callbacks gate on the atomic
+    `playback_epoch` integer without touching SQLite or `asyncio`.
+    """
+
+    playback_id: UUID
+    turn_token: UUID | None
+    delivery_id: str | None
+    target_stream_id: str
+    playback_epoch: int
+    audience_revision: int
+    label: InformationLabel
+    source_ids: tuple[str, ...]
+    expires_at: datetime | None
+    authorization: DeliveryAuthorization
+
+
+@dataclass(frozen=True)
+class PlaybackAck:
+    """Per-session acoustic playback outcome returned by an `AudioPlaybackSink` (A-C3 / P8)."""
+
+    playback_id: UUID
+    target_stream_id: str
+    delivery_id: str | None
+    playback_epoch: int
+    status: PlaybackStatus
+    delivered_text: str | None = None
+    reason: str = ""
+
+
+AudioPlaybackSink = Callable[[OutgoingAction, PlaybackTicket], Awaitable[PlaybackAck]]
 
 
 @dataclass
@@ -175,11 +217,27 @@ class OutputCoordinator:
         self._privacy = privacy
         self._sinks: list[OutputSink] = []
         self._text_sinks: list[OutputSink] = []
+        self._audio_sinks: list[AudioPlaybackSink] = []
+        self._playback_epoch_listeners: list[PlaybackEpochListener] = []
         self._stream_sinks: list[StreamDeltaSink] = []
         self._stream_end_sinks: list[StreamEndSink] = []
         self._stopped_streams: set[str] = set()
         self._active_streams: dict[str, dict[UUID, _ActiveStream]] = {}
         self._active_emits: dict[str, int] = {}
+        self._playback_epochs: dict[str, int] = {}
+        self._active_playbacks: dict[str, dict[UUID, PlaybackTicket]] = {}
+        self._playback_acks: OrderedDict[UUID, PlaybackAck] = OrderedDict()
+
+    def _has_active_playback(self, stream_id: str) -> bool:
+        return bool(self._active_playbacks.get(stream_id))
+
+    def _refresh_output_active(self, stream_id: str) -> None:
+        is_active = (
+            self._has_running_stream(stream_id)
+            or self._active_emits.get(stream_id, 0) > 0
+            or self._has_active_playback(stream_id)
+        )
+        self._world_state.set_output_active(stream_id, is_active)
 
     def _resolve_active_stream(
         self, stream_id: str, turn_token: UUID | None
@@ -248,8 +306,7 @@ class OutputCoordinator:
     async def _abort_active_entry(self, stream_id: str, entry: _ActiveStream) -> bool:
         """Abort `entry` immediately and invoke `on_end(stream_id, True)` at most once."""
         entry.abort_event.set()
-        if not self._has_running_stream(stream_id) and self._active_emits.get(stream_id, 0) == 0:
-            self._world_state.set_output_active(stream_id, False)
+        self._refresh_output_active(stream_id)
         if entry.end_notified:
             return False
         entry.end_notified = True
@@ -272,6 +329,22 @@ class OutputCoordinator:
         """Register a non-audio text/private fallback sink usable for reminders under SpeechStop."""
         self._text_sinks.append(sink)
 
+    def register_audio_sink(
+        self,
+        sink: AudioPlaybackSink,
+        *,
+        on_epoch_invalidated: PlaybackEpochListener | None = None,
+    ) -> None:
+        """
+        Register a revocable finalized-speech acoustic sink (A-C3 / A-C4).
+
+        Audio sinks receive ONLY finalized, validated `OutgoingAction`s paired with a
+        `PlaybackTicket`—never speculative `StreamDeltaSink` token chunks.
+        """
+        self._audio_sinks.append(sink)
+        if on_epoch_invalidated is not None:
+            self._playback_epoch_listeners.append(on_epoch_invalidated)
+
     def register_stream_sink(
         self, sink: StreamDeltaSink, *, on_end: StreamEndSink | None = None
     ) -> None:
@@ -289,8 +362,136 @@ class OutputCoordinator:
         return bool(self._text_sinks)
 
     @property
+    def has_audio_sinks(self) -> bool:
+        return bool(self._audio_sinks)
+
+    @property
     def has_stream_sinks(self) -> bool:
         return bool(self._stream_sinks)
+
+    def current_playback_epoch(self, stream_id: str) -> int:
+        """Return the current monotonic playback epoch for `stream_id` (O(1), callback-safe)."""
+        return self._playback_epochs.get(stream_id, 1)
+
+    def invalidate_playback_epoch(
+        self,
+        stream_id: str,
+        *,
+        reason: str = "playback_invalidated",
+        target_epoch: int | None = None,
+    ) -> int:
+        """
+        Synchronously advance `stream_id`'s playback epoch and notify device epoch gates (A-C3).
+
+        If `target_epoch` is strictly older than the current epoch, the stale invalidation is
+        ignored so a delayed stop from an earlier turn cannot disrupt a newer playback session.
+        """
+        cur = self.current_playback_epoch(stream_id)
+        if target_epoch is not None and target_epoch < cur:
+            return cur
+        new_epoch = cur + 1
+        self._playback_epochs[stream_id] = new_epoch
+        active = self._active_playbacks.get(stream_id)
+        if active:
+            stale_ids = [pid for pid, t in active.items() if t.playback_epoch <= cur]
+            for pid in stale_ids:
+                active.pop(pid, None)
+            if not active:
+                self._active_playbacks.pop(stream_id, None)
+        self._refresh_output_active(stream_id)
+        for listener in list(self._playback_epoch_listeners):
+            try:
+                listener(stream_id, new_epoch, reason)
+            except Exception as exc:  # noqa: BLE001 - isolate playback epoch listener faults
+                logger.warning("Playback epoch listener failed for %s: %s", stream_id, exc)
+        return new_epoch
+
+    def handle_local_playback_interrupt(
+        self,
+        stream_id: str,
+        *,
+        route_id: str = "local_room_audio",
+        target_epoch: int | None = None,
+        reason: str = "vad_barge_in",
+    ) -> int:
+        """
+        Scoped physical playback interrupt (A-H2 / A-C3): invalidates only the acoustic
+        playback epoch on `stream_id` without aborting unrelated turns or cancelling goals.
+        """
+        return self.invalidate_playback_epoch(
+            stream_id,
+            reason=f"{route_id}:{reason}",
+            target_epoch=target_epoch,
+        )
+
+    def invalidate_fenced_playbacks(self, fenced_ids: set[str]) -> int:
+        """Synchronously revoke active playback epochs derived from newly purged/expired IDs."""
+        if not fenced_ids or not self._active_playbacks:
+            return 0
+        invalidated = 0
+        for stream_id, tickets in list(self._active_playbacks.items()):
+            if any(
+                (set(t.source_ids) & fenced_ids)
+                or (t.source_ids and self._privacy.any_parent_fenced(list(t.source_ids)))
+                for t in tickets.values()
+            ):
+                self.invalidate_playback_epoch(stream_id, reason="purge_fenced")
+                invalidated += 1
+        return invalidated
+
+    def revalidate_playback_ticket(self, ticket: PlaybackTicket) -> str | None:
+        """Re-check a `PlaybackTicket` against live epoch, SpeechStop, fences, audience & expiry."""
+        if self.current_playback_epoch(ticket.target_stream_id) != ticket.playback_epoch:
+            return "playback_epoch_invalidated"
+        if ticket.target_stream_id in self._stopped_streams:
+            return "speech_stopped"
+        return self._authorization_violation(ticket.authorization)
+
+    def acknowledge_playback(self, ack: PlaybackAck) -> bool:
+        """
+        Record per-session playback completion/interruption/failure for `ack.playback_id` (A-C3).
+
+        Ignores stale/delayed acknowledgements from superseded epochs without disturbing active
+        sessions in newer epochs, while recording the first terminal ack for `ack.playback_id`.
+        """
+        if ack.playback_id not in self._playback_acks:
+            self._playback_acks[ack.playback_id] = ack
+            while len(self._playback_acks) > 256:
+                self._playback_acks.popitem(last=False)
+        active = self._active_playbacks.get(ack.target_stream_id)
+        if not active or ack.playback_id not in active:
+            return False
+        ticket = active[ack.playback_id]
+        if ticket.playback_epoch != ack.playback_epoch:
+            return False
+        active.pop(ack.playback_id, None)
+        if not active:
+            self._active_playbacks.pop(ack.target_stream_id, None)
+        self._refresh_output_active(ack.target_stream_id)
+        return True
+
+    def get_playback_ack(self, playback_id: UUID) -> PlaybackAck | None:
+        return self._playback_acks.get(playback_id)
+
+    def _mint_playback_ticket(
+        self,
+        auth: DeliveryAuthorization,
+        *,
+        delivery_id: str | None,
+        turn_token: UUID | None = None,
+    ) -> PlaybackTicket:
+        return PlaybackTicket(
+            playback_id=uuid4(),
+            turn_token=turn_token,
+            delivery_id=delivery_id,
+            target_stream_id=auth.target_stream_id,
+            playback_epoch=self.current_playback_epoch(auth.target_stream_id),
+            audience_revision=auth.audience_revision,
+            label=auth.label,
+            source_ids=auth.source_ids,
+            expires_at=auth.label.content_expires_at,
+            authorization=auth,
+        )
 
     def is_speech_stopped(self, stream_id: str) -> bool:
         return stream_id in self._stopped_streams
@@ -350,23 +551,28 @@ class OutputCoordinator:
         """
         _ = reason
         streams = self._active_streams.get(stream_id)
+        current_rev = self._world_state.get_audience_revision(stream_id)
+        if self._has_active_playback(stream_id):
+            has_stale_playback = force or any(
+                t.audience_revision != current_rev
+                or self._authorization_violation(t.authorization) is not None
+                for t in self._active_playbacks[stream_id].values()
+            )
+            if has_stale_playback:
+                self.invalidate_playback_epoch(stream_id, reason=reason)
         if not streams:
             return 0
-        current_rev = self._world_state.get_audience_revision(stream_id)
         aborted_count = 0
         for entry in list(streams.values()):
-            rev_mismatch = (
-                entry.audience_revision is None or entry.audience_revision != current_rev
-            )
+            rev_mismatch = entry.audience_revision is None or entry.audience_revision != current_rev
             fenced = self._entry_is_fenced(entry)
             scope_violation = (
                 entry.label is not None
                 and entry.allowed_scopes is not None
                 and not label_permitted_for_audience(entry.label, entry.allowed_scopes)
             )
-            expired = (
-                entry.label is not None
-                and not label_not_expired(entry.label, now=utc_now() + entry.clock_offset)
+            expired = entry.label is not None and not label_not_expired(
+                entry.label, now=utc_now() + entry.clock_offset
             )
             if not (force or rev_mismatch or fenced or scope_violation or expired):
                 continue
@@ -400,8 +606,7 @@ class OutputCoordinator:
         ):
             self._stopped_streams.discard(stream_id)
 
-        if not self._has_running_stream(stream_id) and self._active_emits.get(stream_id, 0) == 0:
-            self._world_state.set_output_active(stream_id, False)
+        self._refresh_output_active(stream_id)
 
         if popped_entry is None or not popped_entry.end_notified:
             await self._notify_stream_end(stream_id, aborted)
@@ -458,7 +663,7 @@ class OutputCoordinator:
             for entry in streams.values():
                 entry.aborted_by_speech_stop = True
                 entry.abort_event.set()
-        self._world_state.set_output_active(stream_id, False)
+        self.invalidate_playback_epoch(stream_id, reason="speech_stop")
 
     def clear_speech_stop(self, stream_id: str) -> None:
         self._stopped_streams.discard(stream_id)
@@ -571,11 +776,31 @@ class OutputCoordinator:
                 self._stopped_streams.discard(target_stream_id)
                 return None
 
+        target_sinks = (
+            []
+            if using_text_fallback
+            else (
+                list(self._sinks)
+                if self._sinks
+                else (
+                    list(self._text_sinks)
+                    if (delivery_kind == "reminder" and not self._audio_sinks)
+                    else []
+                )
+            )
+        )
+        audio_sinks = [] if using_text_fallback else list(self._audio_sinks)
+        effective_modality = (
+            Modality.TEXT
+            if using_text_fallback
+            else (Modality.AUDIO if (not target_sinks and audio_sinks) else modality)
+        )
+
         out_action = OutgoingAction(
             trace_id=trace_id,
             goal_id=goal_id,
             target_stream_id=target_stream_id,
-            target_modality=Modality.TEXT if using_text_fallback else modality,
+            target_modality=effective_modality,
             text=text,
             verbatim_block=verbatim_block,
             action_ids=action_ids,
@@ -606,15 +831,12 @@ class OutputCoordinator:
                     delivered_ok = False
                     break
         else:
-            target_sinks = (
-                list(self._sinks)
-                if self._sinks
-                else (list(self._text_sinks) if delivery_kind == "reminder" else [])
-            )
-            if delivery_kind == "reminder" and not target_sinks:
+            if delivery_kind == "reminder" and not target_sinks and not audio_sinks:
                 return None
             self._active_emits[target_stream_id] = self._active_emits.get(target_stream_id, 0) + 1
             self._world_state.set_output_active(target_stream_id, True)
+            non_audio_delivered = False
+            audio_failed_or_interrupted = False
             try:
                 for sink in target_sinks:
                     if target_stream_id in self._stopped_streams:
@@ -639,10 +861,115 @@ class OutputCoordinator:
                         )
                         delivered_ok = False
                         break
+                    non_audio_delivered = True
                     if delivery_kind == "reminder" and target_stream_id in self._stopped_streams:
                         stopped_mid_emit = True
                         delivered_ok = False
                         break
+
+                if delivered_ok and audio_sinks:
+                    for audio_sink in audio_sinks:
+                        if target_stream_id in self._stopped_streams:
+                            stopped_mid_emit = True
+                            audio_failed_or_interrupted = True
+                            break
+                        violation = self._authorization_violation(auth)
+                        if violation is not None:
+                            logger.debug(
+                                "Stopped audio emit to %s before sink: %s",
+                                target_stream_id,
+                                violation,
+                            )
+                            audio_failed_or_interrupted = True
+                            break
+                        ticket = self._mint_playback_ticket(auth, delivery_id=delivery_id)
+                        self._active_playbacks.setdefault(target_stream_id, {})[
+                            ticket.playback_id
+                        ] = ticket
+                        self._world_state.set_output_active(target_stream_id, True)
+                        ack: PlaybackAck | None = None
+                        try:
+                            ack = await audio_sink(out_action, ticket)
+                        except Exception as exc:  # noqa: BLE001 - fail closed on audio sink failure
+                            logger.warning(
+                                "Audio sink failed for stream %s (delivery_kind=%s): %s",
+                                target_stream_id,
+                                delivery_kind,
+                                exc,
+                            )
+                            ack = PlaybackAck(
+                                playback_id=ticket.playback_id,
+                                target_stream_id=target_stream_id,
+                                delivery_id=delivery_id,
+                                playback_epoch=ticket.playback_epoch,
+                                status="failed",
+                                reason=str(exc),
+                            )
+                        finally:
+                            if (
+                                ack is not None
+                                and ack.playback_id == ticket.playback_id
+                                and ack.target_stream_id == target_stream_id
+                            ):
+                                effective_ack = ack
+                            else:
+                                # Always retire the minted ticket on missing/mismatched ack so it
+                                # cannot leak in `_active_playbacks` or corrupt another playback's ack.
+                                effective_ack = PlaybackAck(
+                                    playback_id=ticket.playback_id,
+                                    target_stream_id=target_stream_id,
+                                    delivery_id=delivery_id,
+                                    playback_epoch=ticket.playback_epoch,
+                                    status="failed",
+                                    reason="no_ack" if ack is None else "mismatched_ack",
+                                )
+                            self.acknowledge_playback(effective_ack)
+
+                        post_violation = self.revalidate_playback_ticket(ticket)
+                        if (
+                            ack is None
+                            or ack.status != "completed"
+                            or ack.playback_id != ticket.playback_id
+                            or ack.target_stream_id != target_stream_id
+                            or ack.playback_epoch != ticket.playback_epoch
+                            or post_violation is not None
+                        ):
+                            audio_failed_or_interrupted = True
+                            if target_stream_id in self._stopped_streams:
+                                stopped_mid_emit = True
+                            break
+
+                if audio_failed_or_interrupted:
+                    if delivery_kind == "reminder" and non_audio_delivered:
+                        # A-C3 / P8: A non-audio sink already delivered this reminder; preserve
+                        # delivery success so callers do not leave it DUE and re-deliver duplicates.
+                        delivered_ok = True
+                    elif delivery_kind == "reminder" and not non_audio_delivered and self._text_sinks:
+                        # A-C3 / P8: Interrupted/failed audio reminder falls back to eligible text
+                        # sinks; if those also fail or auth is violated, reminder remains DUE.
+                        fallback_action = out_action.model_copy(
+                            update={"target_modality": Modality.TEXT}
+                        )
+                        fallback_ok = True
+                        for text_sink in self._text_sinks:
+                            if self._authorization_violation(auth) is not None:
+                                fallback_ok = False
+                                break
+                            try:
+                                await text_sink(fallback_action)
+                            except Exception as exc:  # noqa: BLE001 - fail closed on fallback error
+                                logger.warning(
+                                    "Reminder text fallback after audio interrupt failed on %s: %s",
+                                    target_stream_id,
+                                    exc,
+                                )
+                                fallback_ok = False
+                                break
+                        delivered_ok = fallback_ok
+                        if fallback_ok:
+                            out_action = fallback_action
+                    else:
+                        delivered_ok = False
             finally:
                 remaining_emits = self._active_emits.get(target_stream_id, 1) - 1
                 if remaining_emits <= 0:
@@ -657,8 +984,7 @@ class OutputCoordinator:
                         self._stopped_streams.discard(target_stream_id)
                 else:
                     self._active_emits[target_stream_id] = remaining_emits
-                if not self._has_running_stream(target_stream_id) and remaining_emits <= 0:
-                    self._world_state.set_output_active(target_stream_id, False)
+                self._refresh_output_active(target_stream_id)
 
         if not delivered_ok:
             return None
@@ -715,15 +1041,11 @@ class OutputCoordinator:
                     if dt is not None
                 ]
                 eff_retention_expires_at = min(exp_candidates) if exp_candidates else None
-                node_kinds = (
-                    await self._store.classify_node_kinds(src_ids) if src_ids else {}
-                )
+                node_kinds = await self._store.classify_node_kinds(src_ids) if src_ids else {}
                 if src_ids and self._privacy.any_parent_fenced(src_ids):
                     self._world_state.evict_ids({eff_event_id})
                     return None
-                stm_parent_ids = [
-                    pid for pid in src_ids if node_kinds.get(pid) != "source_anchor"
-                ]
+                stm_parent_ids = [pid for pid in src_ids if node_kinds.get(pid) != "source_anchor"]
                 persisted = await self._store.append_short_term_event(
                     event_id=eff_event_id,
                     trace_id=str(trace_id),

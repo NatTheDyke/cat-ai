@@ -51,6 +51,7 @@ if TYPE_CHECKING:
         CapturePolicy,
         ContextBundle,
         ContextFragment,
+        IdentityBasis,
         InformationLabel,
         PermissionTier,
         ProvenanceLevel,
@@ -270,6 +271,7 @@ class WorkerReentryAdmission:
     owner_tier: PermissionTier
     owner_display: str
     owner_confidence: float
+    owner_identity_basis: IdentityBasis
     recent_before_raw: tuple[WindowTurn, ...]
     allowed_scopes: tuple[str, ...]
 

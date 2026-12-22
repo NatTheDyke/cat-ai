@@ -47,7 +47,7 @@ from cat_ai.schemas.executive import (
 )
 from cat_ai.schemas.state import ObservedEntityState, SituationalState, WatchItem
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 EMBEDDING_DIMENSIONS = 384
 _SQL_CHUNK_SIZE = 500
 _TERMINAL_GOAL_STATUSES = frozenset({"cancelled", "superseded", "completed"})
@@ -597,6 +597,7 @@ CREATE TABLE IF NOT EXISTS stream_situations (
     stream_id TEXT PRIMARY KEY,
     capture_policy TEXT NOT NULL,
     audience_mode TEXT NOT NULL,
+    physical_audience_unverified INTEGER NOT NULL DEFAULT 0,
     known_audience_ids_json TEXT NOT NULL,
     audience_revision INTEGER NOT NULL DEFAULT 1,
     floor_holder_person_id TEXT,
@@ -710,6 +711,13 @@ _V6_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
 # backfill: approving a confirmation stored before v7 counts its proposal as tainted.
 _V7_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "pending_confirmations": (("label_json", "TEXT"),),
+}
+
+# v8 (Phase 3.3 A0, A-C2): `stream_situations.physical_audience_unverified` records physical
+# acoustic rooms where silent bystanders cannot be ruled out, unconditionally withholding
+# household and private scopes across restarts.
+_V8_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "stream_situations": (("physical_audience_unverified", "INTEGER NOT NULL DEFAULT 0"),),
 }
 
 _V3_COLUMN_MIGRATIONS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -1015,19 +1023,20 @@ class SqliteCognitiveStore:
         return False
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
-        """Idempotently migrate v0-v6 databases to SCHEMA_VERSION = 7."""
+        """Idempotently migrate v0-v7 databases to SCHEMA_VERSION = 8."""
         async with conn.execute("PRAGMA user_version;") as cur:
             row = await cur.fetchone()
         current_version = int(row[0]) if row is not None else 0
 
-        # 1. Inspect existing tables and apply missing v2, v3, v4 and v6 ALTER TABLE ADD COLUMN
-        #    statements (v5 is data only)
+        # 1. Inspect existing tables and apply missing v2, v3, v4, v6, v7, and v8 ALTER TABLE
+        #    ADD COLUMN statements (v5 is data only)
         for migration_map in (
             _V23_COLUMN_MIGRATIONS,
             _V3_COLUMN_MIGRATIONS,
             _V4_COLUMN_MIGRATIONS,
             _V6_COLUMN_MIGRATIONS,
             _V7_COLUMN_MIGRATIONS,
+            _V8_COLUMN_MIGRATIONS,
         ):
             for table_name, columns in migration_map.items():
                 async with conn.execute(f"PRAGMA table_info({table_name});") as cur:
@@ -4670,12 +4679,14 @@ class SqliteCognitiveStore:
             await conn.execute(
                 """
                 INSERT INTO stream_situations (
-                    stream_id, capture_policy, audience_mode, known_audience_ids_json,
-                    audience_revision, floor_holder_person_id, last_ai_utterance_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    stream_id, capture_policy, audience_mode, physical_audience_unverified,
+                    known_audience_ids_json, audience_revision, floor_holder_person_id,
+                    last_ai_utterance_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(stream_id) DO UPDATE SET
                     capture_policy = excluded.capture_policy,
                     audience_mode = excluded.audience_mode,
+                    physical_audience_unverified = excluded.physical_audience_unverified,
                     known_audience_ids_json = excluded.known_audience_ids_json,
                     audience_revision = MAX(
                         stream_situations.audience_revision, excluded.audience_revision
@@ -4688,6 +4699,7 @@ class SqliteCognitiveStore:
                     situation.stream_id,
                     situation.capture_policy.value,
                     situation.audience_mode,
+                    1 if situation.physical_audience_unverified else 0,
                     json.dumps(list(situation.known_audience_ids)),
                     max(int(situation.audience_revision), 1),
                     floor_holder,
@@ -4700,8 +4712,9 @@ class SqliteCognitiveStore:
         """Restore persisted per-stream SituationalState metadata on startup/restart (HIGH-5)."""
         async with self.read_conn.execute(
             """
-            SELECT stream_id, capture_policy, audience_mode, known_audience_ids_json,
-                   audience_revision, floor_holder_person_id, last_ai_utterance_at, updated_at
+            SELECT stream_id, capture_policy, audience_mode, physical_audience_unverified,
+                   known_audience_ids_json, audience_revision, floor_holder_person_id,
+                   last_ai_utterance_at, updated_at
             FROM stream_situations
             ORDER BY stream_id ASC
             """
@@ -4714,11 +4727,12 @@ class SqliteCognitiveStore:
                     stream_id=r[0],
                     capture_policy=CapturePolicy(r[1]),
                     audience_mode=r[2],
-                    known_audience_ids=tuple(json.loads(r[3])),
-                    audience_revision=max(int(r[4]) if r[4] is not None else 1, 1),
-                    floor_holder_person_id=r[5],
-                    last_ai_utterance_at=datetime.fromisoformat(r[6]) if r[6] else None,
-                    updated_at=datetime.fromisoformat(r[7]),
+                    physical_audience_unverified=bool(r[3]),
+                    known_audience_ids=tuple(json.loads(r[4])),
+                    audience_revision=max(int(r[5]) if r[5] is not None else 1, 1),
+                    floor_holder_person_id=r[6],
+                    last_ai_utterance_at=datetime.fromisoformat(r[7]) if r[7] else None,
+                    updated_at=datetime.fromisoformat(r[8]),
                 )
             )
         return out

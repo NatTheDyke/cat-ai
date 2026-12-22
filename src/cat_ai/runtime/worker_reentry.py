@@ -55,6 +55,7 @@ from cat_ai.runtime.turn_types import (
 from cat_ai.schemas.common import (
     CapturePolicy,
     ContextFragment,
+    IdentityBasis,
     InformationLabel,
     PermissionTier,
     to_utc_iso,
@@ -119,6 +120,7 @@ class WorkerReentry:
         allowed_scopes_for_stream: Callable[..., Awaitable[tuple[str, ...]]],
         update_goal_status: Callable[..., Awaitable[Any]],
         release_stranded_worker_goal: Callable[..., Awaitable[Any]],
+        goal_handoff_identity_basis: dict[UUID, IdentityBasis] | None = None,
     ) -> None:
         self.config = config
         self.world_state = world_state
@@ -130,8 +132,11 @@ class WorkerReentry:
         self.workers = workers
         self.output = output
         self._turns = turns
-        # Written by the foreground hand-off; read here as the owner's hand-off confidence.
+        # Written by the foreground hand-off; read here as the owner's hand-off confidence & basis.
         self._goal_handoff_confidence = goal_handoff_confidence
+        self._goal_handoff_identity_basis: dict[UUID, IdentityBasis] = (
+            goal_handoff_identity_basis if goal_handoff_identity_basis is not None else {}
+        )
         self._untrusted_retention_days = untrusted_retention_days
         self._deliberation = deliberation
         self._goal_context = goal_context
@@ -158,6 +163,7 @@ class WorkerReentry:
             )
             if self.goals.get_goal(job.goal_id) is None:
                 self._goal_handoff_confidence.pop(job.goal_id, None)
+                self._goal_handoff_identity_basis.pop(job.goal_id, None)
 
     async def handle_completed(self, event: InternalEvent) -> None:
         """
@@ -320,6 +326,7 @@ class WorkerReentry:
                 )
                 if self.goals.get_goal(goal_id) is None:
                     self._goal_handoff_confidence.pop(goal_id, None)
+                    self._goal_handoff_identity_basis.pop(goal_id, None)
 
     async def validate_reentry(self, wctx: WorkerTurnContext) -> WorkerReentryAdmission | None:
         """
@@ -409,6 +416,9 @@ class WorkerReentry:
         if wctx.goal_id not in self._goal_handoff_confidence:
             return
         owner_confidence = self._goal_handoff_confidence[wctx.goal_id]
+        owner_identity_basis: IdentityBasis = self._goal_handoff_identity_basis.get(
+            wctx.goal_id, "unverified"
+        )
 
         recent_before_raw = self.world_state.get_recent_turns(wctx.stream_id, limit=8, now=wctx.now)
         allowed_scopes = await self._allowed_scopes_for_stream(
@@ -416,12 +426,14 @@ class WorkerReentry:
             current_speaker_id=owner_person_id,
             current_speaker_tier=owner_tier,
             current_speaker_confidence=owner_confidence,
+            current_speaker_identity_basis=owner_identity_basis,
             recent_turns=recent_before_raw,
         )
         if not is_sender_admitted_to_stream(
             sit,
             speaker_person_id=owner_person_id,
             identity_confidence=owner_confidence,
+            identity_basis=owner_identity_basis,
         ):
             return
         if not goal_visible_to_audience(goal, allowed_scopes):
@@ -441,6 +453,7 @@ class WorkerReentry:
             owner_tier=owner_tier,
             owner_display=owner_display,
             owner_confidence=owner_confidence,
+            owner_identity_basis=owner_identity_basis,
             recent_before_raw=recent_before_raw,
             allowed_scopes=allowed_scopes,
         )
@@ -549,6 +562,7 @@ class WorkerReentry:
                 or adm.effective_label.provenance == "external_untrusted"
             ),
             has_untrusted_memory=resume_bundle.effective_label.context_tainted,
+            identity_basis=adm.owner_identity_basis,
         )
         context_tainted, taint_sources = add_label_taint(
             context_tainted,
@@ -562,6 +576,7 @@ class WorkerReentry:
             display_name=adm.owner_display,
             permission_tier=adm.owner_tier,
             identity_confidence=adm.owner_confidence,
+            identity_basis=adm.owner_identity_basis,
         )
         effective_read_tier = audience_capped_read_tier(
             sit=adm.sit,
@@ -835,6 +850,7 @@ class WorkerReentry:
                     speaker_permission=adm.owner_tier,
                     identity_confidence=adm.owner_confidence,
                     context_tainted=wrc.context_tainted,
+                    identity_basis=adm.owner_identity_basis,
                     allowed_scopes=adm.allowed_scopes,
                     source_event_id=wrc.primary_source_event_id,
                     extra_source_ids=(

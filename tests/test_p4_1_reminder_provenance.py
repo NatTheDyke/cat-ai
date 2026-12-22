@@ -470,7 +470,7 @@ async def test_v5_database_migrates_reminders_unclassified(tmp_path: Path) -> No
     for _reopen in range(2):  # idempotent across reopen
         async with SqliteCognitiveStore(db) as store:
             async with store.read_conn.execute("PRAGMA user_version") as cur:
-                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 7
+                assert (await cur.fetchone())[0] == SCHEMA_VERSION == 8
             stored = await store.get_reminder("rem_v5")
             assert stored is not None and stored.label is None and stored.text == "legacy text"
 

@@ -42,6 +42,7 @@ from cat_ai.schemas.common import (
     CapturePolicy,
     ContextBundle,
     ContextFragment,
+    IdentityBasis,
     InformationLabel,
     ToolRiskTier,
 )
@@ -114,6 +115,7 @@ class StanceHandlers:
         goal_context: GoalContextRenderer,
         update_goal_status: Callable[..., Awaitable[Any]],
         release_stranded_worker_goal: Callable[..., Awaitable[Any]],
+        goal_handoff_identity_basis: dict[UUID, IdentityBasis] | None = None,
     ) -> None:
         self.world_state = world_state
         self.store = store
@@ -126,6 +128,9 @@ class StanceHandlers:
         self._turns = turns
         # Shared with the engine's worker handoff and goal transitions.
         self._goal_handoff_confidence = goal_handoff_confidence
+        self._goal_handoff_identity_basis: dict[UUID, IdentityBasis] = (
+            goal_handoff_identity_basis if goal_handoff_identity_basis is not None else {}
+        )
         self._deliberation = deliberation
         self._goal_context = goal_context
         self._update_goal_status = update_goal_status
@@ -189,6 +194,7 @@ class StanceHandlers:
                 speaker_person_id=ctx.ident.person_id,
                 speaker_permission=ctx.ident.permission_tier,
                 identity_confidence=ctx.ident.identity_confidence,
+                identity_basis=ctx.ident.identity_basis,
                 context_tainted=st.context_tainted,
                 allowed_scopes=ex.output_allowed_scopes,
                 source_event_id=ctx.event_id,
@@ -406,6 +412,7 @@ class StanceHandlers:
             return None
         st.active_goal = awaiting_goal
         self._goal_handoff_confidence[st.active_goal.goal_id] = ctx.ident.identity_confidence
+        self._goal_handoff_identity_basis[st.active_goal.goal_id] = ctx.ident.identity_basis
 
         ack_action: OutgoingAction | None = None
         reply_text = grounded_reply_text(st.out, st.exec_res)
@@ -458,6 +465,7 @@ class StanceHandlers:
                 or post_goal.goal_version != st.active_goal.goal_version
             ):
                 self._goal_handoff_confidence.pop(st.active_goal.goal_id, None)
+                self._goal_handoff_identity_basis.pop(st.active_goal.goal_id, None)
             else:
                 # R-WK1 / P4-2: no job was submitted, so the goal would be stranded. This holds
                 # when a hand-off source was forgotten too: the CAS refuses a goal whose own

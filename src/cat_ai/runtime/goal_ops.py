@@ -29,6 +29,7 @@ from cat_ai.memory.privacy import PrivacyManager
 from cat_ai.perception.identity import ResolvedIdentity
 from cat_ai.runtime.turn_control import TurnControl
 from cat_ai.schemas.common import (
+    IdentityBasis,
     InformationLabel,
     PermissionTier,
 )
@@ -61,6 +62,7 @@ class GoalOps:
         personal_mcp: PersonalMcpServer,
         turns: TurnControl,
         goal_handoff_confidence: dict[UUID, float],
+        goal_handoff_identity_basis: dict[UUID, IdentityBasis] | None = None,
     ) -> None:
         self.goals = goals
         self.policy = policy
@@ -71,6 +73,9 @@ class GoalOps:
         self._turns = turns
         # Shared with the engine, the control lane, the stance handlers and worker re-entry.
         self._goal_handoff_confidence = goal_handoff_confidence
+        self._goal_handoff_identity_basis: dict[UUID, IdentityBasis] = (
+            goal_handoff_identity_basis if goal_handoff_identity_basis is not None else {}
+        )
 
     async def update_goal_status(
         self,
@@ -98,6 +103,7 @@ class GoalOps:
         )
         if status in ("completed", "cancelled", "superseded"):
             self._goal_handoff_confidence.pop(goal_id, None)
+            self._goal_handoff_identity_basis.pop(goal_id, None)
         return updated
 
     async def release_stranded_worker_goal(
@@ -115,6 +121,7 @@ class GoalOps:
         )
         if released is not None:
             self._goal_handoff_confidence.pop(goal_id, None)
+            self._goal_handoff_identity_basis.pop(goal_id, None)
 
     async def apply_cancel_handles(
         self,
@@ -124,6 +131,8 @@ class GoalOps:
         ident: ResolvedIdentity,
     ) -> None:
         """Apply speaker-authorized goal cancellations with ActionLedger cleanup."""
+        if ident.identity_basis != "authenticated":
+            return
         is_verified_owner = (
             ident.permission_tier == PermissionTier.OWNER and ident.identity_confidence >= 0.90
         )
@@ -145,6 +154,7 @@ class GoalOps:
                     self._turns.abort_goal_turns(gid)
                     await self.workers.cancel_goal_jobs(gid)
                     self._goal_handoff_confidence.pop(gid, None)
+                    self._goal_handoff_identity_basis.pop(gid, None)
 
     async def apply_goal_ops(
         self,
@@ -186,7 +196,8 @@ class GoalOps:
             if candidate is None or candidate.status not in ACTIVE_GOAL_STATUSES:
                 return None, False
             if (
-                ident.person_id is not None
+                ident.identity_basis == "authenticated"
+                and ident.person_id is not None
                 and ident.identity_confidence >= 0.80
                 and candidate.owner_person_id == ident.person_id
             ):
@@ -236,10 +247,14 @@ class GoalOps:
             summary = (
                 summary or getattr(out, "goal_summary", None) or default_summary or "Interaction"
             )
-            # H1-P3 remediation 1: ownership needs the verified identity floor (>= 0.80,
-            # ARCHITECTURE.md §6.3/§6.4). An unverified claim must not make a goal owned, and so
-            # protected from retention, by the person it names.
-            verified_owner = ident.person_id if ident.identity_confidence >= 0.80 else None
+            # H1-P3 remediation 1 / A-C1: ownership needs authenticated verified identity (>= 0.80,
+            # ARCHITECTURE.md §6.3/§6.4). An unverified or voice-only attribution claim must not
+            # make a goal owned, and so protected from retention, by the person it names.
+            verified_owner = (
+                ident.person_id
+                if (ident.identity_basis == "authenticated" and ident.identity_confidence >= 0.80)
+                else None
+            )
             goal = await self.goals.create_goal(
                 stream_id=stream_id,
                 owner_person_id=verified_owner,
@@ -276,6 +291,7 @@ class GoalOps:
                 speaker_person_id=ident.person_id,
                 speaker_permission=ident.permission_tier,
                 identity_confidence=ident.identity_confidence,
+                identity_basis=ident.identity_basis,
                 context_tainted=effective_goal_tainted,
                 policy=self.policy,
                 reminder_owner_lookup=self.personal_mcp.get_reminder_owner,

@@ -24,8 +24,10 @@ logger = logging.getLogger(__name__)
 
 PerceptHandler = Callable[[Percept], Awaitable[None]]
 InternalHandler = Callable[[InternalEvent], Awaitable[None]]
-ControlSignal = "SpeechStopSignal | CancelGoalSignal"
-ControlHandler = Callable[["SpeechStopSignal | CancelGoalSignal"], Awaitable[None]]
+ControlSignal = "SpeechStopSignal | CancelGoalSignal | LocalPlaybackInterruptSignal"
+ControlHandler = Callable[
+    ["SpeechStopSignal | CancelGoalSignal | LocalPlaybackInterruptSignal"], Awaitable[None]
+]
 
 _EXEMPT_INTERNAL_CAUSES: frozenset[str] = frozenset(
     {"worker_completed", "timer_fired", "confirmation_expired"}
@@ -46,6 +48,22 @@ class CancelGoalSignal:
     cancel_scope: Literal["most_recent_owned", "all_owned", "all_stream"]
     target_goal_ids: tuple[UUID, ...]
     reason: str = "addressed_cancel"
+
+
+@dataclass(frozen=True)
+class LocalPlaybackInterruptSignal:
+    """
+    Scoped physical-route playback interrupt (A-H2 / A-C3).
+
+    Interrupts only the local acoustic playback session/epoch on `stream_id` / `route_id`
+    without cancelling unrelated goals, running tool executions, other streams, or marking
+    reminders delivered.
+    """
+
+    stream_id: str
+    route_id: str = "local_room_audio"
+    playback_epoch: int | None = None
+    reason: str = "vad_barge_in"
 
 
 class EventBus:
@@ -110,12 +128,11 @@ class EventBus:
             )
         return True
 
-    async def publish_control(self, signal: SpeechStopSignal | CancelGoalSignal) -> None:
+    async def publish_control(
+        self, signal: SpeechStopSignal | CancelGoalSignal | LocalPlaybackInterruptSignal
+    ) -> None:
         if not self._control_handlers:
             return
         await asyncio.gather(
-            *(
-                self._invoke_safe(h, signal, channel="control")
-                for h in list(self._control_handlers)
-            )
+            *(self._invoke_safe(h, signal, channel="control") for h in list(self._control_handlers))
         )

@@ -29,6 +29,7 @@ from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import (
     ActionState,
     CapturePolicy,
+    IdentityBasis,
     InformationLabel,
     PermissionTier,
     PolicyDecision,
@@ -188,6 +189,7 @@ class MCPRegistry:
         sit: SituationalState,
         acting_person_id: str | None,
         acting_confidence: float,
+        acting_identity_basis: IdentityBasis = "authenticated",
         expected_audience_revision: int | None = None,
         bound_audience_revisions: tuple[int | None, ...] = (),
         labels: tuple[InformationLabel | None, ...],
@@ -207,6 +209,7 @@ class MCPRegistry:
             sit,
             speaker_person_id=acting_person_id,
             identity_confidence=acting_confidence,
+            identity_basis=acting_identity_basis,
         ):
             return "sender_no_longer_admitted_to_stream"
         for rev in (expected_audience_revision, *bound_audience_revisions):
@@ -247,6 +250,7 @@ class MCPRegistry:
         speaker_person_id: str | None = None,
         speaker_permission: PermissionTier | None = None,
         identity_confidence: float = 1.0,
+        identity_basis: IdentityBasis = "authenticated",
     ) -> tuple[str, ...]:
         """Compute fail-closed audience scopes when caller omitted allowed_scopes (CRITICAL-2, C1)."""
         all_trusted = False
@@ -264,13 +268,15 @@ class MCPRegistry:
                 and (
                     t.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
                     or t.identity_confidence < 0.80
+                    or t.identity_basis != "authenticated"
                     or t.speaker_person_id is None
                     or t.speaker_person_id not in sit.known_audience_ids
                 )
                 for t in recent
             )
             speaker_verified_member = (
-                speaker_person_id is not None
+                identity_basis == "authenticated"
+                and speaker_person_id is not None
                 and speaker_person_id in sit.known_audience_ids
                 and speaker_permission != PermissionTier.UNTRUSTED
                 and identity_confidence >= 0.80
@@ -279,7 +285,8 @@ class MCPRegistry:
         room_has_untrusted = False
         if sit.audience_mode == "partial_unknown":
             if (
-                speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
+                identity_basis != "authenticated"
+                or speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
                 or identity_confidence < 0.80
             ):
                 room_has_untrusted = True
@@ -290,6 +297,7 @@ class MCPRegistry:
                     and (
                         t.speaker_permission in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
                         or t.identity_confidence < 0.80
+                        or t.identity_basis != "authenticated"
                     )
                     for t in recent
                 )
@@ -309,6 +317,7 @@ class MCPRegistry:
         speaker_permission: PermissionTier,
         identity_confidence: float,
         context_tainted: bool,
+        identity_basis: IdentityBasis = "authenticated",
         allowed_scopes: tuple[str, ...] | None = None,
         source_event_id: str | None = None,
         extra_source_ids: Sequence[str] = (),
@@ -513,6 +522,7 @@ class MCPRegistry:
             sit=sit_pre,
             acting_person_id=acting_person_id,
             acting_confidence=identity_confidence,
+            acting_identity_basis=identity_basis,
             bound_audience_revisions=bound_revs,
             labels=(effective_label, goal.label, fresh_goal.label),
             now=ts,
@@ -549,6 +559,7 @@ class MCPRegistry:
             reminder_owner_lookup=self.personal.get_reminder_owner,
             is_internal_goal_resume=is_internal_goal_resume,
             now=ts,
+            identity_basis=identity_basis,
         )
 
         # 4. Write-ahead proposal
@@ -695,6 +706,7 @@ class MCPRegistry:
             sit=sit_now,
             acting_person_id=acting_person_id,
             acting_confidence=identity_confidence,
+            acting_identity_basis=identity_basis,
             bound_audience_revisions=bound_revs,
             labels=(effective_label, goal.label, fresh_goal.label),
             now=check_ts,
@@ -729,6 +741,7 @@ class MCPRegistry:
                 reminder_owner_lookup=self.personal.get_reminder_owner,
                 is_internal_goal_resume=is_internal_goal_resume,
                 now=ts,
+                identity_basis=identity_basis,
             )
             if re_eval.decision != PolicyDecision.ALLOW:
                 if not action_edges_linked:
@@ -754,6 +767,7 @@ class MCPRegistry:
                 speaker_person_id=speaker_person_id,
                 speaker_permission=live_permission,
                 identity_confidence=identity_confidence,
+                identity_basis=identity_basis,
             )
         )
 
@@ -792,6 +806,7 @@ class MCPRegistry:
                     reminder_owner_lookup=self.personal.get_reminder_owner,
                     is_internal_goal_resume=is_internal_goal_resume,
                     now=ts,
+                    identity_basis=identity_basis,
                 )
                 if re_eval_grant.decision == PolicyDecision.CONFIRM_REQUIRED:
                     summary = (
@@ -871,6 +886,7 @@ class MCPRegistry:
         approver_is_owner: bool = False,
         approver_confidence: float = 1.0,
         approver_permission: PermissionTier | None = None,
+        approver_identity_basis: IdentityBasis = "authenticated",
         allowed_scopes: tuple[str, ...] | None = None,
         expected_audience_revision: int | None = None,
         effective_label: InformationLabel | None = None,
@@ -879,10 +895,14 @@ class MCPRegistry:
     ) -> ToolExecutionOutcome | None:
         """
         Revalidate PendingConfirmation against live goal, live approver permission/ACL,
-        stream admission, bound audience_revision, label expiry, durable side-effect gate,
-        and privacy fence, then atomically claim & consume the confirmation inside SQLite's
-        `BEGIN IMMEDIATE` transaction before invoking MCP.
+        authenticated identity basis (A-C1), stream admission, bound audience_revision,
+        label expiry, durable side-effect gate, and privacy fence, then atomically claim
+        & consume the confirmation inside SQLite's `BEGIN IMMEDIATE` transaction before
+        invoking MCP.
         """
+        # A-C1: Voice-only attribution or unverified identity can NEVER approve a confirmation.
+        if approver_identity_basis != "authenticated":
+            return None
         ts = now or utc_now()
         pending = self._goals.get_confirmation(confirmation_id)
         if pending is None:
@@ -911,6 +931,7 @@ class MCPRegistry:
                 sit=sit,
                 acting_person_id=approver_person_id,
                 acting_confidence=approver_confidence,
+                acting_identity_basis=approver_identity_basis,
                 bound_audience_revisions=(
                     expected_audience_revision,
                     cached_goal.audience_revision if cached_goal is not None else None,
@@ -1032,6 +1053,7 @@ class MCPRegistry:
             owners=await self._store.list_owners(),
             reminder_owner_lookup=self.personal.get_reminder_owner,
             now=ts,
+            identity_basis=approver_identity_basis,
         )
         if live_eval.decision == PolicyDecision.DENY:
             return None
@@ -1064,6 +1086,7 @@ class MCPRegistry:
                 sit=sit_now,
                 acting_person_id=approver_person_id,
                 acting_confidence=approver_confidence,
+                acting_identity_basis=approver_identity_basis,
                 bound_audience_revisions=(
                     expected_audience_revision,
                     fresh_goal.audience_revision,
@@ -1092,6 +1115,7 @@ class MCPRegistry:
                 speaker_person_id=approver_person_id,
                 speaker_permission=live_tier,
                 identity_confidence=approver_confidence,
+                identity_basis=approver_identity_basis,
             )
         )
 

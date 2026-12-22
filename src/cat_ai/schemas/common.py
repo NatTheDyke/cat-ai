@@ -81,6 +81,8 @@ ProvenanceLevel = Literal[
 
 RetentionClass = Literal["raw", "derived", "approved_ltm"]
 
+IdentityBasis = Literal["authenticated", "voice_attribution", "unverified"]
+
 
 class ReminderDeliveryState(str, Enum):
     """Explicit reminder delivery lifecycle separate from playback SpeechStop (v2.3 A3 / P8)."""

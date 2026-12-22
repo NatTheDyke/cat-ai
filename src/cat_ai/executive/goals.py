@@ -25,6 +25,7 @@ from cat_ai.schemas.common import (
     ActionState,
     CapturePolicy,
     ContextFragment,
+    IdentityBasis,
     InformationLabel,
     PermissionTier,
     to_utc_iso,
@@ -832,6 +833,7 @@ class GoalManager:
         policy: SecurityPolicyEngine,
         reminder_owner_lookup: Callable[[str], str | None] | None = None,
         now: datetime | None = None,
+        identity_basis: IdentityBasis = "authenticated",
     ) -> GoalRecord | None:
         """
         Validate and freeze exact bounded PreApprovedActions (`remaining_uses=1`, exact
@@ -878,6 +880,7 @@ class GoalManager:
                 identity_confidence=identity_confidence,
                 context_tainted=context_tainted,
                 reminder_owner_lookup=reminder_owner_lookup,
+                identity_basis=identity_basis,
             ):
                 accepted.append(
                     PreApprovedAction(

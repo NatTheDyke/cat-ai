@@ -456,8 +456,98 @@ class Stage1MicroGateConfig(FrozenModel):
         return self.provisional_thresholds
 
 
+class AudioVadConfig(FrozenModel):
+    """CPU Silero VAD & endpointing settings (A-H1, A-H2)."""
+
+    speech_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
+    barge_in_threshold: float = Field(default=0.72, ge=0.0, le=1.0)
+    barge_in_min_speech_ms: int = Field(default=250, ge=32)
+    end_of_speech_silence_ms: int = Field(default=650, ge=100)
+    pre_roll_ms: int = Field(default=320, ge=0, le=2000)
+    max_utterance_sec: float = Field(default=30.0, gt=0.0, le=120.0)
+    quiet_period_sec: float = Field(default=20.0, ge=1.0)
+
+
+class AudioSttConfig(FrozenModel):
+    """Local STT engine settings (CPU-first default, optional CUDA in A4+)."""
+
+    engine: Literal["faster_whisper", "mock"] = "faster_whisper"
+    model: str = "large-v3-turbo"
+    device: Literal["cpu", "cuda"] = "cpu"
+    device_index: int = Field(default=0, ge=0)
+    compute_type: str = "int8"
+    language: str | None = "en"
+    timeout_sec: float = Field(default=15.0, gt=0.0)
+
+
+class AudioSpeakerIdConfig(FrozenModel):
+    """Attribution-only local speaker verification settings with hard `< 0.90` ceiling (A-C1)."""
+
+    enabled: bool = True
+    device: Literal["cpu", "cuda"] = "cpu"
+    device_index: int = Field(default=0, ge=0)
+    match_threshold: float = Field(default=0.72, ge=0.0, le=1.0)
+    min_margin: float = Field(default=0.08, ge=0.0, le=1.0)
+    min_audio_ms: int = Field(default=800, ge=100)
+    max_confidence_cap: float = Field(default=0.85, gt=0.0, lt=0.90)
+    timeout_sec: float = Field(default=5.0, gt=0.0)
+
+
+class AudioTtsConfig(FrozenModel):
+    """Finalized-speech local TTS settings (Kokoro CPU default + Piper fallback)."""
+
+    engine: Literal["kokoro", "piper", "mock"] = "kokoro"
+    fallback_engine: Literal["piper", "mock", "none"] = "piper"
+    voice: str = "af_heart"
+    device: Literal["cpu", "cuda"] = "cpu"
+    device_index: int = Field(default=0, ge=0)
+    sample_rate_hz: int = Field(default=24000, ge=8000, le=48000)
+    max_queued_sentences: int = Field(default=16, ge=1, le=64)
+    timeout_sec: float = Field(default=15.0, gt=0.0)
+
+
+class AudioAecConfig(FrozenModel):
+    """Echo control gate (A-H3: fail closed to half-duplex/PTT unless AEC is verified)."""
+
+    mode: Literal["auto", "full_duplex_verified", "half_duplex", "push_to_talk"] = "auto"
+    require_verified_aec_for_duplex: bool = True
+    min_echo_rejection_db: float = Field(default=12.0, ge=0.0)
+
+
+class AudioRoomPolicyConfig(FrozenModel):
+    """Fail-closed physical room privacy and finalized-speech policy (A-C2, A-C4)."""
+
+    physical_audience_unverified: bool = True
+    default_capture_policy: CapturePolicy = CapturePolicy.NO_STORE
+    allow_ambient_persistence: bool = False
+    finalized_speech_only: bool = True
+
+
+class AudioConfig(FrozenModel):
+    """Local audio pipeline configuration (`config/audio.yaml`, disabled by default)."""
+
+    enabled: bool = False
+    stream_id: str = "room:living_room"
+    route_id: str = "local_room_audio"
+    sample_rate_hz: int = Field(default=16000, ge=8000, le=48000)
+    frame_ms: int = Field(default=32, ge=10, le=100)
+    vad: AudioVadConfig = Field(default_factory=AudioVadConfig)
+    stt: AudioSttConfig = Field(default_factory=AudioSttConfig)
+    speaker_id: AudioSpeakerIdConfig = Field(default_factory=AudioSpeakerIdConfig)
+    tts: AudioTtsConfig = Field(default_factory=AudioTtsConfig)
+    aec: AudioAecConfig = Field(default_factory=AudioAecConfig)
+    room_policy: AudioRoomPolicyConfig = Field(default_factory=AudioRoomPolicyConfig)
+
+
 class SalienceConfig(FrozenModel):
     assistant_names: tuple[str, ...]
+    spoken_assistant_names: tuple[str, ...] = (
+        "hey cat",
+        "okay cat",
+        "ok cat",
+        "cat ai",
+        "cat-ai",
+    )
     stage0_shortcuts: Stage0ShortcutsConfig
     stage1_micro_gate: Stage1MicroGateConfig
 
@@ -549,6 +639,7 @@ class AppConfig(FrozenModel):
     embeddings: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     consolidation: ConsolidationConfig = Field(default_factory=ConsolidationConfig)
     worker_sandbox: WorkerSandboxConfig = Field(default_factory=WorkerSandboxConfig)
+    audio: AudioConfig = Field(default_factory=AudioConfig)
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -632,6 +723,9 @@ def load_config(
     else:
         worker_sandbox_cfg = mcp_cfg.worker_sandbox
 
+    audio_raw = _load_optional_yaml(base / "audio.yaml")
+    audio_cfg = AudioConfig.model_validate(audio_raw) if audio_raw is not None else AudioConfig()
+
     return AppConfig(
         models=models_cfg,
         salience=salience_cfg,
@@ -640,4 +734,5 @@ def load_config(
         embeddings=embeddings_cfg,
         consolidation=consolidation_cfg,
         worker_sandbox=worker_sandbox_cfg,
+        audio=audio_cfg,
     )

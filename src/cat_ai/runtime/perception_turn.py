@@ -36,7 +36,7 @@ from cat_ai.perception.full_parser import (
     build_public_stage2_messages,
     build_stage2_messages,
 )
-from cat_ai.perception.identity import IdentityResolver
+from cat_ai.perception.identity import AUDIO_CHANNEL, IdentityResolver
 from cat_ai.perception.micro_gate import (
     MicroGate,
     build_stage1_messages,
@@ -57,6 +57,7 @@ from cat_ai.schemas.common import (
     CapturePolicy,
     ContextFragment,
     InformationLabel,
+    Modality,
     PermissionTier,
     ProvenanceLevel,
 )
@@ -140,7 +141,12 @@ class PerceptionTurn:
         self.consolidator.notify_live_activity()
         sit = self.world_state.get_situation(percept.stream_id)
         await self.world_state.persist_situation(percept.stream_id)
-        ident = await self.identity.resolve(percept.source, audience_mode=sit.audience_mode)
+        ident = await self.identity.resolve(
+            percept.source,
+            audience_mode=sit.audience_mode,
+            modality=percept.modality,
+            percept_id=percept.percept_id,
+        )
         event_id = str(percept.percept_id)
 
         # 1. Verified Stream Admission BEFORE any capture, Stage 0 shortcut, or context access (CRITICAL-2, HIGH-5, P1)
@@ -168,8 +174,19 @@ class PerceptionTurn:
             now=percept.timestamp, actions=self.actions, bus=self.bus
         )
 
-        # 2. Effective CapturePolicy & Visibility Scope (M7 >= 0.80 floor, unknown_bystander NO_STORE)
+        # 2. Effective CapturePolicy & Visibility Scope (M7 >= 0.80 floor, unknown_bystander NO_STORE,
+        #    A-C1 attribution vs authentication, A-C2 physical room NO_STORE & public-only default)
+        is_audio_channel = (
+            percept.modality == Modality.AUDIO or percept.source.channel == AUDIO_CHANNEL
+        )
+        is_physical_audio = is_audio_channel or sit.physical_audience_unverified
         effective_capture = sit.capture_policy
+        if (
+            is_physical_audio
+            and not self.config.audio.room_policy.allow_ambient_persistence
+            and self.config.audio.room_policy.default_capture_policy == CapturePolicy.NO_STORE
+        ):
+            effective_capture = CapturePolicy.NO_STORE
         if (
             ident.permission_tier == PermissionTier.UNTRUSTED
             and sit.audience_mode == "partial_unknown"
@@ -191,8 +208,15 @@ class PerceptionTurn:
             current_speaker_id=ident.person_id,
             current_speaker_tier=ident.permission_tier,
             current_speaker_confidence=ident.identity_confidence,
+            current_speaker_identity_basis=ident.identity_basis,
             recent_turns=recent_before_raw,
         )
+        # Defense-in-depth (A-C2): audio turns NEVER expose household or private:* scopes even if
+        # a caller forgot to flag `physical_audience_unverified=True` on the stream.
+        if is_audio_channel and self.config.audio.room_policy.physical_audience_unverified:
+            allowed_scopes = tuple(
+                s for s in allowed_scopes if s != "household" and not s.startswith("private:")
+            ) or (f"stream:{sit.stream_id}", "public")
 
         vis_scope = visibility_scope_for_capture(
             situation=sit,
@@ -200,7 +224,14 @@ class PerceptionTurn:
             speaker_permission=ident.permission_tier,
             identity_confidence=ident.identity_confidence,
             effective_capture=effective_capture,
+            identity_basis=ident.identity_basis,
         )
+        if (
+            is_audio_channel
+            and self.config.audio.room_policy.physical_audience_unverified
+            and (vis_scope == "household" or vis_scope.startswith("private:"))
+        ):
+            vis_scope = f"stream:{sit.stream_id}"
         # If a guest/untrusted speaker is present in a partial_unknown room ("household" withheld
         # from current audience), an utterance spoken aloud in that room right now gets stream scope
         # (unless PRIVATE_ONLY, which stays strictly private:<speaker> and redirects to DM).
@@ -211,20 +242,21 @@ class PerceptionTurn:
         ):
             vis_scope = f"stream:{sit.stream_id}"
 
-        provenance: ProvenanceLevel = (
-            "user_stated"
-            if (
-                ident.permission_tier in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
-                and ident.identity_confidence >= 0.80
-            )
-            else "external_untrusted"
+        is_authenticated_trusted = (
+            ident.identity_basis == "authenticated"
+            and ident.permission_tier in (PermissionTier.OWNER, PermissionTier.HOUSEHOLD)
+            and ident.identity_confidence >= 0.80
         )
-        # H2 / Decision 1: Low-confidence (< 0.80) turns (including low-confidence OWNER/HOUSEHOLD)
+        provenance: ProvenanceLevel = (
+            "user_stated" if is_authenticated_trusted else "external_untrusted"
+        )
+        # H2 / Decision 1 / A-C1: Low-confidence (< 0.80) OR non-authenticated (voice-only) turns
         # NEVER receive indefinite/extended STM retention — bound strictly to UNTRUSTED tier (<= 1d).
         effective_retention_tier = (
             PermissionTier.UNTRUSTED
             if (
-                ident.identity_confidence < 0.80
+                ident.identity_basis != "authenticated"
+                or ident.identity_confidence < 0.80
                 or ident.permission_tier == PermissionTier.UNTRUSTED
             )
             else ident.permission_tier
@@ -235,6 +267,7 @@ class PerceptionTurn:
         ret_exp = percept.timestamp + timedelta(days=ret_days) if ret_days is not None else None
         percept_tainted = (
             provenance == "external_untrusted"
+            or ident.identity_basis != "authenticated"
             or ident.permission_tier in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
             or ident.identity_confidence < 0.80
         )
@@ -314,6 +347,7 @@ class PerceptionTurn:
             is_efference_copy=False,
             timestamp=percept.timestamp,
             label=percept_label,
+            identity_basis=ident.identity_basis,
         )
         if not forget_candidate:
             self.world_state.record_turn(current_window_turn)

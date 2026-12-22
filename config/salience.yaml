@@ -9,6 +9,15 @@ assistant_names:
   - "@cat"
   - "cat-ai"
 
+# Spoken wake phrases evaluated ONLY when percept.modality == Modality.AUDIO (A-H4).
+# Bare "cat" remains intentionally excluded on both text and audio.
+spoken_assistant_names:
+  - "hey cat"
+  - "okay cat"
+  - "ok cat"
+  - "cat ai"
+  - "cat-ai"
+
 stage0_shortcuts:
   latch_window_sec: 45
   speech_stop_phrases:

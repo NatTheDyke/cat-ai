@@ -233,7 +233,7 @@ def build_engine_components(
     agenda = AttentionAgendaManager(
         store, max_items=app_config.salience.stage1_micro_gate.max_watch_items
     )
-    identity = IdentityResolver(store)
+    identity = IdentityResolver(store, audio_speaker_cfg=app_config.audio.speaker_id)
     policy = SecurityPolicyEngine(app_config.security)
     goals = GoalManager(store)
     actions = ActionLedger(store)
@@ -257,7 +257,9 @@ def build_engine_components(
     personal_mcp = PersonalMcpServer(
         bus,
         store=store,
-        can_deliver=lambda: output.has_output_sinks or output.has_text_sinks,
+        can_deliver=lambda: (
+            output.has_output_sinks or output.has_text_sinks or output.has_audio_sinks
+        ),
     )
     home_mcp = VirtualHomeMcpServer()
     mcp = MCPRegistry(

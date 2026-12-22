@@ -153,7 +153,13 @@ class ExecutiveTurn:
         ):
             stream_target = f"dm:{ctx.ident.person_id}"
             output_sit = ensure_private_dm_situation(self.world_state, stream_target, ctx.ident.person_id)
-            output_allowed_scopes = await self._allowed_scopes_for_stream(output_sit)
+            output_allowed_scopes = await self._allowed_scopes_for_stream(
+                output_sit,
+                current_speaker_id=ctx.ident.person_id,
+                current_speaker_tier=ctx.ident.permission_tier,
+                current_speaker_confidence=ctx.ident.identity_confidence,
+                current_speaker_identity_basis=ctx.ident.identity_basis,
+            )
 
         # Adaptive audience-filtered MemoryMerger recall across STM FTS5, 3-time Beliefs & LTM Episodes (C5/C7)
         # In `dynamic_pooled` mode, scale recall depth elastically from advisory `plan_input_budget` (`H1`).
@@ -278,6 +284,7 @@ class ExecutiveTurn:
             has_untrusted_memory=(
                 st.has_untrusted_mem or st.broad_bundle.effective_label.context_tainted
             ),
+            identity_basis=ctx.ident.identity_basis,
         )
         st.context_tainted, st.taint_sources = add_label_taint(
             st.context_tainted,
@@ -739,6 +746,7 @@ class ExecutiveTurn:
                 speaker_permission=ctx.ident.permission_tier,
                 identity_confidence=ctx.ident.identity_confidence,
                 has_untrusted_memory=st.has_untrusted_mem,
+                identity_basis=ctx.ident.identity_basis,
             )
             st.context_tainted, st.taint_sources = add_label_taint(
                 st.context_tainted,

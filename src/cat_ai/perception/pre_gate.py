@@ -25,12 +25,14 @@ from typing import Literal
 from uuid import UUID
 
 from cat_ai.config import SalienceConfig
+from cat_ai.schemas.common import Modality
 from cat_ai.schemas.executive import GoalRecord, PendingConfirmation
 from cat_ai.schemas.perception import Percept
 from cat_ai.schemas.state import SituationalState
 
 _PUNCT_EDGE_RE = re.compile(r"^[\s.,!?;:\"'`~-]+|[\s.,!?;:\"'`~-]+$")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+_AUDIO_GREETING_COMMA_RE = re.compile(r"^(hey|okay|ok)\s*,\s*")
 
 
 @dataclass(frozen=True)
@@ -49,10 +51,21 @@ class PreGateOutcome:
     matched_confirmation_id: UUID | None = None
 
 
-def _normalize_text(text: str) -> str:
+def _normalize_text(text: str, *, modality: Modality = Modality.TEXT) -> str:
     lowered = text.lower().strip()
     lowered = _MULTI_SPACE_RE.sub(" ", lowered)
-    return _PUNCT_EDGE_RE.sub("", lowered)
+    normalized = _PUNCT_EDGE_RE.sub("", lowered)
+    if modality == Modality.AUDIO:
+        # Whisper frequently transcribes "Hey, Cat, quiet" with a comma after the greeting.
+        normalized = _AUDIO_GREETING_COMMA_RE.sub(r"\1 ", normalized)
+    return normalized
+
+
+def _effective_assistant_names(salience: SalienceConfig, modality: Modality) -> tuple[str, ...]:
+    """Return assistant wake names for `modality` (spoken wake phrases apply to AUDIO only; A-H4)."""
+    if modality == Modality.AUDIO:
+        return tuple(dict.fromkeys((*salience.assistant_names, *salience.spoken_assistant_names)))
+    return salience.assistant_names
 
 
 def _strip_leading_mention(normalized: str, assistant_names: tuple[str, ...]) -> tuple[str, bool]:
@@ -69,12 +82,17 @@ def _strip_leading_mention(normalized: str, assistant_names: tuple[str, ...]) ->
     return normalized, False
 
 
-def _mentions_assistant(text: str, assistant_names: tuple[str, ...]) -> bool:
+def _mentions_assistant(
+    text: str, assistant_names: tuple[str, ...], *, modality: Modality = Modality.TEXT
+) -> bool:
     """
-    Detect explicit assistant mentions (`@cat`, `cat-ai`, etc.).
+    Detect explicit assistant mentions (`@cat`, `cat-ai`, and spoken wake phrases on AUDIO).
     Avoids false triggers on common nouns like 'cat food' or 'Cat, stop that!'.
     """
     lowered = text.lower().strip()
+    if modality == Modality.AUDIO:
+        lowered = _MULTI_SPACE_RE.sub(" ", lowered)
+        lowered = _AUDIO_GREETING_COMMA_RE.sub(r"\1 ", lowered)
     for name in assistant_names:
         nl = name.lower()
         escaped = re.escape(nl)
@@ -83,23 +101,27 @@ def _mentions_assistant(text: str, assistant_names: tuple[str, ...]) -> bool:
     return False
 
 
-
-def cancel_phrase_kind(text: str, salience: SalienceConfig) -> Literal["plural", "singular"] | None:
+def cancel_phrase_kind(
+    text: str,
+    salience: SalienceConfig,
+    *,
+    modality: Modality = Modality.TEXT,
+) -> Literal["plural", "singular"] | None:
     """
     Whether `text`, without a leading assistant mention, is one of the configured Stage 0
     cancel phrases: `plural` (cancel everything) or `singular`.
     """
-    norm = _normalize_text(text)
-    stripped, _ = _strip_leading_mention(norm, salience.assistant_names)
+    names = _effective_assistant_names(salience, modality)
+    norm = _normalize_text(text, modality=modality)
+    stripped, _ = _strip_leading_mention(norm, names)
     plural = frozenset(p.lower() for p in salience.stage0_shortcuts.plural_cancel_phrases)
     if stripped in plural:
         return "plural"
-    singular = frozenset(
-        p.lower() for p in salience.stage0_shortcuts.singular_cancel_phrases
-    )
+    singular = frozenset(p.lower() for p in salience.stage0_shortcuts.singular_cancel_phrases)
     if stripped in singular:
         return "singular"
     return None
+
 
 def evaluate_pre_gate(
     *,
@@ -141,17 +163,20 @@ def evaluate_pre_gate(
     can_confirm = control_authorized if confirm_authorized is None else confirm_authorized
 
     ts = now or percept.timestamp
-    norm = _normalize_text(percept.content)
-    stripped, leading_mention = _strip_leading_mention(norm, config.assistant_names)
-    text_mention = leading_mention or _mentions_assistant(percept.content, config.assistant_names)
+    names = _effective_assistant_names(config, percept.modality)
+    norm = _normalize_text(percept.content, modality=percept.modality)
+    stripped, leading_mention = _strip_leading_mention(norm, names)
+    text_mention = leading_mention or _mentions_assistant(
+        percept.content, names, modality=percept.modality
+    )
 
     # Active latch (M10 / P12):
     # - Live mode (monotonic timestamps available): immune to wall-clock NTP jumps.
     # - Replay / event-time mode: allow bounded negative clock skew [-max_clock_skew_sec, latch_window_sec].
     in_latch = False
-    floor_eligible = (
-        speaker_person_id is not None
-        and situation.floor_holder_person_id in ("self", speaker_person_id)
+    floor_eligible = speaker_person_id is not None and situation.floor_holder_person_id in (
+        "self",
+        speaker_person_id,
     )
     if floor_eligible:
         latch_window = config.stage0_shortcuts.latch_window_sec
@@ -254,7 +279,9 @@ def evaluate_pre_gate(
                     targets = tuple(g.goal_id for g in stream_active_goals)
                     scope: Literal["most_recent_owned", "all_owned", "all_stream"] = "all_stream"
                 else:
-                    owned = [g for g in stream_active_goals if g.owner_person_id == speaker_person_id]
+                    owned = [
+                        g for g in stream_active_goals if g.owner_person_id == speaker_person_id
+                    ]
                     targets = tuple(g.goal_id for g in owned)
                     scope = "all_owned"
                 if targets:
