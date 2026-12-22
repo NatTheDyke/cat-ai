@@ -1088,6 +1088,7 @@ class PriorityResourceAllocator:
         req_eff_prio = (
             req.base_priority if req_effective_priority is None else req_effective_priority
         )
+        req_unit_ids = {ud.resource_id for ud in req.unit_demands}
         req_scalar_ids = {sd.resource_id for sd in req.scalar_demands}
 
         def _lease_preemptible_by_caller(lid: str | None) -> bool:
@@ -1109,7 +1110,7 @@ class PriorityResourceAllocator:
             """
             up_r = self._unit_pools[up_id]
             req_res_u = up_r.reserves_by_class.get(req.scheduling_class, 0)
-            if req_res_u > 0:
+            if req_res_u > 0 and up_id in req_unit_ids:
                 req_used_u = 0
                 for s_r in up_r.units.values():
                     if s_r.owner_class != req.scheduling_class:
@@ -1564,15 +1565,24 @@ class PriorityResourceAllocator:
                 cands_w.append(s_w)
             return cands_w
 
-        # REA9-02: Evaluate unit demands that have eligible warm-exclusion candidates first so
-        # multi-unit-pool requests combining a warm-cached pool and an `"available"` pool unlock
-        # `constraints_satisfied` regardless of demand order in `req.unit_demands`.
+        # REA9-02 / REA10-04: Evaluate unit demands with pinned warm-exclusion candidates first,
+        # then unpinned warm-exclusion pools, then non-warm pools so multi-unit-pool requests
+        # unlock `constraints_satisfied` regardless of demand order in `req.unit_demands`.
         warm_pool_ids = {ud.resource_id for ud in req.unit_demands if _ud_warm_excl_candidates(ud)}
+        pinned_warm_pool_ids = {
+            ud.resource_id
+            for ud in req.unit_demands
+            if ud.pinned_unit is not None and ud.resource_id in warm_pool_ids
+        }
         if not constraints_satisfied and not warm_pool_ids:
             return None
         ordered_uds = sorted(
             req.unit_demands,
-            key=lambda u: 0 if u.resource_id in warm_pool_ids else 1,
+            key=lambda u: (
+                0
+                if u.resource_id in pinned_warm_pool_ids
+                else (1 if u.resource_id in warm_pool_ids else 2)
+            ),
         )
 
         # 2. Choose units for every UnitDemand
@@ -2611,9 +2621,9 @@ class PriorityResourceAllocator:
                 if _cold_avail() < target:
                     return False, [], [], False
 
-        # REA3-03 / REA4-02 / REA8-02 post-simulation verification: confirm that ONLY the actually
-        # preempted victims, actually evicted caches, and in-place warm-reused pinned slots satisfy
-        # every higher waiter's non-starvation bounds!
+        # REA3-03 / REA4-02 / REA8-02 / REA10-01 / REA10-02 post-simulation verification: confirm
+        # that ONLY the actually preempted victims, actually evicted caches, and in-place
+        # warm-reused pinned slots satisfy every higher waiter's non-starvation & pin bounds!
         if higher_waiters and (
             caller_preempt_pols
             or caller_can_evict_cached
@@ -2621,7 +2631,15 @@ class PriorityResourceAllocator:
             or warm_reused_pinned_units
         ):
 
-            def _post_check() -> bool:
+            def _post_check_with(
+                *,
+                extra_evicts: frozenset[tuple[ResourceId, UnitId]] = frozenset(),
+                extra_leases: frozenset[str] = frozenset(),
+                extra_lease_objs: Sequence[ResourceLease] = (),
+            ) -> bool:
+                all_evicts = frozenset(idle_to_evict) | extra_evicts
+                all_lease_ids = frozenset(leases_to_preempt.keys()) | extra_leases
+                all_lease_objs = (*leases_to_preempt.values(), *extra_lease_objs)
                 post_ok, post_reserved_pinned, post_backfill = self._higher_waiter_constraints(
                     req,
                     higher_waiters,
@@ -2629,20 +2647,44 @@ class PriorityResourceAllocator:
                     req_effective_priority=req_effective_priority,
                     caller_preempt_policies=frozenset(),
                     caller_can_evict_cached=False,
-                    exclude_leases=frozenset(leases_to_preempt.keys()),
-                    exclude_cached_units=frozenset(idle_to_evict) | warm_reused_pinned_units,
+                    exclude_leases=all_lease_ids,
+                    exclude_cached_units=all_evicts | warm_reused_pinned_units,
                 )
                 if not post_ok:
                     return False
-                for ev_up, ev_uid in idle_to_evict:
+                for ev_up, ev_uid in all_evicts:
                     if ev_uid in post_reserved_pinned.get(ev_up, ()):
                         return False
                 for wr_up, wr_uid in warm_reused_pinned_units:
                     if wr_uid in post_reserved_pinned.get(wr_up, ()):
                         return False
-                for lv in leases_to_preempt.values():
+                for lv in all_lease_objs:
                     for lp_up, lp_uid in lv._assigned_units.items():
                         if lp_uid in post_reserved_pinned.get(lp_up, ()):
+                            return False
+                # REA10-01: Verify every UnitDemand STILL has a usable unit outside
+                # `post_reserved_pinned` (not just the optimistic pre-check pins!).
+                for ud_chk in req.unit_demands:
+                    post_excl = post_reserved_pinned.get(ud_chk.resource_id, ())
+                    if ud_chk.pinned_unit is not None:
+                        if ud_chk.pinned_unit in post_excl:
+                            return False
+                    else:
+                        up_chk = self._unit_pools[ud_chk.resource_id]
+                        has_usable = any(
+                            s_chk.unit_id not in post_excl
+                            and (
+                                s_chk.state == "available"
+                                or (ud_chk.resource_id, s_chk.unit_id) in all_evicts
+                                or (ud_chk.resource_id, s_chk.unit_id) in pending_evicting
+                            )
+                            for s_chk in up_chk.units.values()
+                        ) or any(
+                            ud_chk.resource_id in lv._assigned_units
+                            and lv._assigned_units[ud_chk.resource_id] not in post_excl
+                            for lv in all_lease_objs
+                        )
+                        if not has_usable:
                             return False
                 for sd in req.scalar_demands:
                     sid = sd.resource_id
@@ -2653,10 +2695,10 @@ class PriorityResourceAllocator:
                         return False
                 return True
 
-            if not _post_check():
-                # REA8-02: When `proven_inplace_peak_bound=False` prevents warm reuse of `req`'s
-                # own cached `ClassReserve` behind an aged lower-class waiter with
-                # `preempt_lower_priority=False`, allow `req` to cold-evict its own cached slots.
+            if not _post_check_with():
+                # REA8-02 / REA10-01 / REA10-02 / REA10-05: When optimistic pre-check allowed
+                # Step 1/Step 2 to skip reclaiming idle caches or preempting active leases,
+                # reconcile minimally using pure trial sets before committing any actions.
                 req_eff_p = (
                     req.base_priority if req_effective_priority is None else req_effective_priority
                 )
@@ -2665,23 +2707,150 @@ class PriorityResourceAllocator:
                     and req.scheduling_class < hw.request.scheduling_class
                     for hw in higher_waiters
                 )
+                win_evicts: list[tuple[ResourceId, _UnitSlot]] = []
+                win_victims: list[ResourceLease] = []
                 resolved = False
+
+                reconcile_caches: list[tuple[ResourceId, _UnitSlot]] = []
                 if caller_can_evict_cached and has_lower_cls_hw:
-                    own_class_caches: list[tuple[ResourceId, _UnitSlot]] = []
                     for up_id in sorted(relevant_unit_pools):
                         up_c = self._unit_pools[up_id]
                         for cs in up_c.units.values():
                             if (
                                 cs.state == "cached"
-                                and cs.owner_class == req.scheduling_class
+                                and (
+                                    cs.owner_class is None or cs.owner_class >= req.scheduling_class
+                                )
                                 and (up_id, cs.unit_id) not in idle_to_evict
                                 and (up_id, cs.unit_id) not in warm_reused_pinned_units
                             ):
-                                own_class_caches.append((up_id, cs))
-                    own_class_caches.sort(
-                        key=lambda item: (-item[1].scalar_charge, item[1].last_used_mono)
+                                reconcile_caches.append((up_id, cs))
+                    # REA10-05: Prefer non-soft-pinned slots first, then own-class caches,
+                    # then largest scalar footprint & oldest last_used_mono.
+                    reconcile_caches.sort(
+                        key=lambda item: (
+                            1 if item[1].unit_id in soft_hw_pinned_plan.get(item[0], ()) else 0,
+                            0 if item[1].owner_class == req.scheduling_class else 1,
+                            -item[1].scalar_charge,
+                            item[1].last_used_mono,
+                        )
                     )
-                    for up_id, cs in own_class_caches:
+
+                reconcile_victims: list[ResourceLease] = []
+                if allowed_policies:
+                    victim_map: dict[str, ResourceLease] = {}
+                    for up_id in sorted(relevant_unit_pools):
+                        for v in _eligible_active_victims(
+                            policy_filter=allowed_policies,
+                            on_unit_pool=up_id,
+                            excluded_units=reserved_pinned_units.get(up_id, set()),
+                        ):
+                            victim_map.setdefault(v.lease_id, v)
+                    for sd in req.scalar_demands:
+                        for v in _eligible_active_victims(
+                            policy_filter=allowed_policies,
+                            on_scalar_pool=sd.resource_id,
+                        ):
+                            victim_map.setdefault(v.lease_id, v)
+                    reconcile_victims = sorted(
+                        victim_map.values(),
+                        key=lambda lv: (
+                            1
+                            if any(
+                                uid_l in soft_hw_pinned_plan.get(up_l, ())
+                                for up_l, uid_l in lv._assigned_units.items()
+                            )
+                            else 0,
+                            0 if lv.preempt_policy == "hard_abort" else 1,
+                            -lv.base_priority,
+                            -sum(lv._charged_scalars.values()),
+                            lv.acquired_at_mono,
+                        ),
+                    )
+
+                # Phase 1: Idle cache eviction reconciliation (single-cache minimal, then multi-cache)
+                acc_caches: list[tuple[ResourceId, _UnitSlot]] = []
+                if reconcile_caches:
+                    for up_id, cs in reconcile_caches:
+                        if _post_check_with(extra_evicts=frozenset({(up_id, cs.unit_id)})):
+                            win_evicts = [(up_id, cs)]
+                            resolved = True
+                            break
+                    if not resolved:
+                        trial_ev: set[tuple[ResourceId, UnitId]] = set()
+                        for up_id, cs in reconcile_caches:
+                            _, t_res_pin, _ = self._higher_waiter_constraints(
+                                req,
+                                higher_waiters,
+                                eff_now,
+                                req_effective_priority=req_effective_priority,
+                                caller_preempt_policies=frozenset(),
+                                caller_can_evict_cached=False,
+                                exclude_leases=frozenset(leases_to_preempt.keys()),
+                                exclude_cached_units=frozenset(idle_to_evict)
+                                | warm_reused_pinned_units
+                                | trial_ev
+                                | {(up_id, cs.unit_id)},
+                            )
+                            if cs.unit_id in t_res_pin.get(up_id, ()):
+                                continue
+                            trial_ev.add((up_id, cs.unit_id))
+                            acc_caches.append((up_id, cs))
+                            if _post_check_with(extra_evicts=frozenset(trial_ev)):
+                                win_evicts = list(acc_caches)
+                                resolved = True
+                                break
+
+                # Phase 2 (`REA10-02`): Active victim preemption reconciliation alone (zero
+                # unnecessary cache evictions when preempting active victim(s) alone suffices)
+                if not resolved and reconcile_victims:
+                    for victim in reconcile_victims:
+                        if _post_check_with(
+                            extra_leases=frozenset({victim.lease_id}),
+                            extra_lease_objs=(victim,),
+                        ):
+                            win_victims = [victim]
+                            resolved = True
+                            break
+                    if not resolved:
+                        trial_lids: set[str] = set()
+                        trial_vobjs: list[ResourceLease] = []
+                        for victim in reconcile_victims:
+                            _, t_res_pin, _ = self._higher_waiter_constraints(
+                                req,
+                                higher_waiters,
+                                eff_now,
+                                req_effective_priority=req_effective_priority,
+                                caller_preempt_policies=frozenset(),
+                                caller_can_evict_cached=False,
+                                exclude_leases=frozenset(leases_to_preempt.keys())
+                                | trial_lids
+                                | {victim.lease_id},
+                                exclude_cached_units=frozenset(idle_to_evict)
+                                | warm_reused_pinned_units,
+                            )
+                            if any(
+                                lp_uid in t_res_pin.get(lp_up, ())
+                                for lp_up, lp_uid in victim._assigned_units.items()
+                            ):
+                                continue
+                            trial_lids.add(victim.lease_id)
+                            trial_vobjs.append(victim)
+                            if _post_check_with(
+                                extra_leases=frozenset(trial_lids),
+                                extra_lease_objs=trial_vobjs,
+                            ):
+                                win_victims = list(trial_vobjs)
+                                resolved = True
+                                break
+
+                # Phase 3: Combined cache eviction + active victim preemption (e.g., 1 cached
+                # `EXECUTIVE` slot + 1 active `EXECUTIVE_ASYNC` both holding `EXECUTIVE`'s reserve)
+                if not resolved and acc_caches and reconcile_victims:
+                    comb_ev_keys = frozenset((u_i, c_s.unit_id) for u_i, c_s in acc_caches)
+                    trial_lids_c: set[str] = set()
+                    trial_vobjs_c: list[ResourceLease] = []
+                    for victim in reconcile_victims:
                         _, t_res_pin, _ = self._higher_waiter_constraints(
                             req,
                             higher_waiters,
@@ -2689,19 +2858,36 @@ class PriorityResourceAllocator:
                             req_effective_priority=req_effective_priority,
                             caller_preempt_policies=frozenset(),
                             caller_can_evict_cached=False,
-                            exclude_leases=frozenset(leases_to_preempt.keys()),
+                            exclude_leases=frozenset(leases_to_preempt.keys())
+                            | trial_lids_c
+                            | {victim.lease_id},
                             exclude_cached_units=frozenset(idle_to_evict)
                             | warm_reused_pinned_units
-                            | {(up_id, cs.unit_id)},
+                            | comb_ev_keys,
                         )
-                        if cs.unit_id in t_res_pin.get(up_id, ()):
+                        if any(
+                            lp_uid in t_res_pin.get(lp_up, ())
+                            for lp_up, lp_uid in victim._assigned_units.items()
+                        ):
                             continue
-                        _simulate_evict_slot(up_id, cs)
-                        if _post_check():
+                        trial_lids_c.add(victim.lease_id)
+                        trial_vobjs_c.append(victim)
+                        if _post_check_with(
+                            extra_evicts=comb_ev_keys,
+                            extra_leases=frozenset(trial_lids_c),
+                            extra_lease_objs=trial_vobjs_c,
+                        ):
+                            win_evicts = list(acc_caches)
+                            win_victims = list(trial_vobjs_c)
                             resolved = True
                             break
+
                 if not resolved:
                     return False, [], [], False
+                for up_id, cs in win_evicts:
+                    _simulate_evict_slot(up_id, cs)
+                for victim in win_victims:
+                    _simulate_preempt_lease(victim)
 
         return (
             True,
