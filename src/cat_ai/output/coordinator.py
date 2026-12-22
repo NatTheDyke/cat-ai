@@ -345,6 +345,28 @@ class OutputCoordinator:
         if on_epoch_invalidated is not None:
             self._playback_epoch_listeners.append(on_epoch_invalidated)
 
+    def unregister_audio_sink(
+        self,
+        sink: AudioPlaybackSink,
+        *,
+        on_epoch_invalidated: PlaybackEpochListener | None = None,
+    ) -> None:
+        """Remove a previously registered audio sink and optional epoch listener."""
+        self._audio_sinks = [s for s in self._audio_sinks if s != sink]
+        if on_epoch_invalidated is not None:
+            self.unregister_playback_epoch_listener(on_epoch_invalidated)
+
+    def register_playback_epoch_listener(self, listener: PlaybackEpochListener) -> None:
+        """Register a synchronous callback-safe listener notified on every epoch bump (A-C3)."""
+        if listener not in self._playback_epoch_listeners:
+            self._playback_epoch_listeners.append(listener)
+
+    def unregister_playback_epoch_listener(self, listener: PlaybackEpochListener) -> None:
+        """Unregister a previously registered playback epoch listener."""
+        self._playback_epoch_listeners = [
+            fn for fn in self._playback_epoch_listeners if fn != listener
+        ]
+
     def register_stream_sink(
         self, sink: StreamDeltaSink, *, on_end: StreamEndSink | None = None
     ) -> None:

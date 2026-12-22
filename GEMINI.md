@@ -7,6 +7,7 @@ Hardware-calibrated, security-hardened local cognitive AI companion (`v0.1.0`, n
 - **Runtime Stack:** Python `>=3.12` (`.venv` uses CPython `3.14`), `asyncio`, `pydantic>=2.10`, `aiosqlite` + `sqlite-vec` (`SCHEMA_VERSION = 8`, WAL, `secure_delete=ON`, `FTS5`), `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim CPU ONNX), `httpx`, `google-re2`, `pyyaml`, `rich`, `hatchling`.
 - **Install (editable + dev):** `.venv/bin/pip install -e ".[dev]"`
 - **Unit & Acceptance Tests:** `.venv/bin/pytest` (targeted: `.venv/bin/pytest -q tests/test_<name>.py`; `asyncio_mode = "auto"`)
+- **Pre-Commit Local Code Review:** Spin up local `Muse-Glimmer-1.5-30B` (`profile_a_4090_glimmer`, RAM-only KV, no `--slot-save-path`) as an agentic pre-commit code reviewer over each milestone diff before committing/pushing, then tear `llama-server` down cleanly to free desktop VRAM.
 - **Lint & Format Check:** `.venv/bin/ruff check src tests tools && .venv/bin/ruff format --check src tests tools` (`line-length = 100`, `target-version = "py312"`; no standalone `mypy`/`pyright` configured)
 - **Branch-Arm Coverage (CPython 3.14+ `sys.monitoring`):** `.venv/bin/python tools/branch_coverage.py` (custom target: `--target src/cat_ai/output/coordinator.py`)
 - **Build Wheel:** `.venv/bin/pip wheel --no-deps -w dist .`
@@ -52,7 +53,7 @@ Hardware-calibrated, security-hardened local cognitive AI companion (`v0.1.0`, n
 - **Config & Manifest:** `pyproject.toml`, `src/cat_ai/config.py`, `config/models.yaml`, `config/salience.yaml`, `config/security.yaml`, `config/mcp_servers.yaml`
 - **Documentation:** `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/README.md`
 - **Schemas:** `src/cat_ai/schemas/common.py`, `src/cat_ai/schemas/perception.py`, `src/cat_ai/schemas/state.py`, `src/cat_ai/schemas/executive.py`
-- **Bootstrap & Ingress:** `src/cat_ai/main.py`, `src/cat_ai/bus/event_bus.py`, `src/cat_ai/sensory/text_sim.py`
+- **Bootstrap & Ingress:** `src/cat_ai/main.py`, `src/cat_ai/bus/event_bus.py`, `src/cat_ai/sensory/text_sim.py`, `src/cat_ai/audio/{types,ring_buffer,resampler,aec_gate,vad,devices,realtime_seam}.py`
 - **Engine, Lanes & Scheduler:** `src/cat_ai/runtime/engine.py`, `src/cat_ai/runtime/wiring.py`, `src/cat_ai/runtime/turn_control.py`, `src/cat_ai/runtime/turn_types.py`, `src/cat_ai/runtime/control_lane.py`, `src/cat_ai/runtime/perception_turn.py`, `src/cat_ai/runtime/private_watch_lane.py`, `src/cat_ai/runtime/executive_turn.py`, `src/cat_ai/runtime/stance_handlers.py`, `src/cat_ai/runtime/worker_reentry.py`, `src/cat_ai/runtime/forget_flow.py`, `src/cat_ai/runtime/deliberation.py`, `src/cat_ai/runtime/resource_allocator.py`, `src/cat_ai/runtime/inference_queue.py`, `src/cat_ai/runtime/llama_client.py`, `src/cat_ai/runtime/json_streamer.py`, `src/cat_ai/runtime/embeddings.py`
 - **Perception & State:** `src/cat_ai/perception/pre_gate.py`, `src/cat_ai/perception/micro_gate.py`, `src/cat_ai/perception/full_parser.py`, `src/cat_ai/perception/identity.py`, `src/cat_ai/state/world_state.py`, `src/cat_ai/state/attention_agenda.py`
 - **Security & Policy:** `src/cat_ai/security/policy.py`, `src/cat_ai/security/context_assembler.py`, `src/cat_ai/security/commitment_labels.py`, `src/cat_ai/security/efference_labels.py`
