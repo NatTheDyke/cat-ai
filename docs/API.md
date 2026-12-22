@@ -550,52 +550,125 @@ purge_report = await engine.privacy.purge_events(["00000000-0000-0000-0000-00000
 
 #### `PriorityResourceAllocator` (`cat_ai.runtime.resource_allocator`)
 
-Domain-agnostic, in-process, multi-pool async resource allocator sitting beneath `InferenceQueue` (and reusable for future VRAM or compute pools). Enforces single-charge conservation across `Available`, `Reserved`, `Active`, `Cached`, `Evicting`, `Releasing`, and `Quarantined` unit states, whole-vector atomic admission (`UnitPoolSpec` + `N` `ScalarPoolSpec`s), disjoint `SchedulingClass` reserves, transition-peak replacement (`max(old, new)` unless cold-erased or empirically proven in-place), `ambiguous_remote_op` quarantine fencing, same-task / parent-child anti-nesting (`NestedLeaseAcquisitionError`), and `CapturePolicy`-honoring telemetry (`NO_STORE` emits zero durable rows).
+In-process async allocator beneath `InferenceQueue`. It manages **one shape only**: a unit pool of
+slots (`UnitPoolSpec`) coupled to one scalar pool of KV tokens (`ScalarPoolSpec`), and every request
+asks for exactly one slot plus an elastic amount of that slot's coupled KV. Other shapes are
+rejected (see *Request shape* below). It enforces single-charge conservation across the
+`available`, `reserved`, `active`, `cached`, `evicting`, `releasing` and `quarantined` unit
+states, disjoint `SchedulingClass` reserves on both pools, transition-peak replacement
+(`max(old, new)` unless cold-erased or `proven_inplace_peak_bound`), `ambiguous_remote_op`
+quarantine fencing, same-task / parent-child anti-nesting (`NestedLeaseAcquisitionError`), and
+`telemetry_persistable=False` (no durable telemetry rows).
 
 ```python
 class PriorityResourceAllocator:
     def __init__(
         self,
         *,
-        unit_pools: Sequence[UnitPoolSpec] = (),
-        scalar_pools: Sequence[ScalarPoolSpec] = (),
-        hooks: ResourceLifecycleHooks | None = None,
-        telemetry_sink: Callable[[AllocationTelemetryEvent], None] | None = None,
-        aging_step_sec: float = 2.0,
-        max_aging_boost: int = 5,
-        proven_inplace_peak_bound: bool = False,
-        max_waiters: int = 64,
+        max_queue_depth: int = 64,
+        aging_interval_sec: float = 10.0,
+        aging_step: int = 2,
+        aging_floor_by_class: dict[SchedulingClass, int] | None = None,
+        max_telemetry_events: int = 256,
     ) -> None
 
+    # Setup (register the scalar pool first; the unit pool must name it as coupled_scalar_pool)
+    def register_scalar_pool(self, spec: ScalarPoolSpec) -> None
+    def register_unit_pool(self, spec: UnitPoolSpec) -> None
+    def set_backend_identity(self, backend_id: str, identity: str) -> None
+
+    # Leases
     async def acquire(self, request: AllocationRequest) -> ResourceLease
-    async def mark_active(self, lease_id: str) -> bool
-    async def release(
-        self,
-        lease_id: str,
-        *,
-        retain_cache: bool = False,
-        cache_identity: Any | None = None,
-        cache_key: str | None = None,
-        resident_scalar_footprint: Mapping[str, int] | None = None,
-        wipe_on_release: bool = False,
-        reported_scalar_usage: Mapping[str, int] | None = None,
+    def lease(self, request: AllocationRequest) -> AsyncContextManager[ResourceLease]
+    async def release(self, lease: ResourceLease) -> LeaseReleaseMetrics
+    def shrink_lease_scalar(
+        self, lease: ResourceLease, resource_id: ResourceId, new_units: int,
+        *, min_occupied_floor: int = 1,
     ) -> None
-    async def invalidate_scopes(
-        self,
-        *,
-        predicate: Callable[[Any], bool],
-        cause: InterruptionCause = InterruptionCause.PRIVACY_INVALIDATION,
-        evict_cached: bool = True,
+    def plan_budget(
+        self, resource_id: ResourceId, *, scheduling_class: SchedulingClass, base_priority: int,
+        min_units: int = 0, max_units: int | None = None,
+    ) -> BudgetHint
+
+    # Caches, invalidation, failure handling
+    async def evict_idle(
+        self, resource_id: ResourceId | None = None, *, unit_id: UnitId | None = None
     ) -> int
-    def quarantine_unit(self, pool_name: str, unit_id: Any, *, reason: str = "manual") -> bool
-    def clear_quarantine(self, pool_name: str, unit_id: Any) -> bool
-    async def probe_quarantined_unit(self, pool_name: str, unit_id: Any) -> bool
-    async def handle_backend_restart(self, new_backend_epoch: int | None = None) -> None
+    def invalidate_scopes(
+        self, *, scope_tags: frozenset[str] | None = None,
+        cause: InterruptionCause = InterruptionCause.PRIVACY_INVALIDATION,
+        signal_active: bool = False, cancel_queued: bool = True, evict_cached: bool = True,
+    ) -> list[asyncio.Task[bool]]
+    def handle_backend_restart(
+        self, *, backend_id: str = "default", new_identity: str | None = None
+    ) -> int
+    def quarantine_unit(
+        self, resource_id: ResourceId, unit_id: UnitId, *, charged_scalar: int = 0,
+        ambiguous_remote_op: bool = False,
+    ) -> bool
+    def clear_quarantine(
+        self, resource_id: ResourceId, unit_id: UnitId, *, cached_scalar: int = 0
+    ) -> bool
+    async def probe_quarantined_unit(
+        self, resource_id: ResourceId, unit_id: UnitId, *, timeout_sec: float = 0.0
+    ) -> bool
+    def halt_pool(self, resource_id: ResourceId, reason: str) -> None
+    def clear_pool_halt(self, resource_id: ResourceId) -> bool
+    def is_pool_halted(self, resource_id: ResourceId) -> bool
+
+    # Introspection and shutdown
+    def has_pool(self, resource_id: ResourceId) -> bool
+    def backend_epoch(self, backend_id: str = "default") -> int
+    def backend_identity(self, backend_id: str = "default") -> str
+    def scope_invalidation_epoch(self, scope_tags: frozenset[str] = frozenset()) -> int
+    def snapshot_state(self) -> dict[str, Any]
     async def aclose(self) -> None
 ```
 
-- **Key Value Types:** `SchedulingClass` (`CONTROL`, `PERCEPTION`, `EXECUTIVE`, `WORKER`, `CONSOLIDATION`), `InterruptionCause` (`PRIVACY_INVALIDATION > AUTH_REVOCATION > USER_CANCEL > SHUTDOWN > DEADLINE > SCHEDULER_PREEMPT`), `ScalarPoolSpec`, `UnitPoolSpec`, `ClassReserve`, `ScalarDemand` (`min_units`, `desired_units`, `max_units`, `preemption_preference="prefer_elastic" | "prefer_full"`), `UnitDemand` (`preferred_unit`, `pinned_unit`, `cache_identity`, `cache_key`), `AllocationRequest` (`parent_lease_id`, `track_task_ownership`, `validate_context`, `telemetry_persistable`), `ResourceLease` (`lease_id`, `backend_epoch`, `unit_grants`, `scalar_grants`, `interrupt_event`, `interruption_cause`, `preempt_event`, `abort_event`), `ResourceLifecycleHooks`, `AllocationTelemetryEvent`.
-- **Truthful Conditional Guarantees:** Reserve guarantees are conditional on healthy unquarantined pool capacity; reclamation delay from `Cached`/`Evicting`/`Releasing` units is distinct from immediately free capacity; anti-nesting covers direct same-task re-entrancy and parent-awaiting-child lease cycles (not arbitrary external lock cycles).
+- **Request shape:** `AllocationRequest` raises `ValueError` unless it carries exactly one
+  `UnitDemand` and one `ScalarDemand`. `register_unit_pool` raises `ValueError` for a unit pool
+  without `coupled_scalar_pool`. `acquire` raises `InfeasibleResourceDemandError` when the scalar
+  demand does not name the unit pool's coupled scalar pool, when either pool is unknown, or when
+  `pinned_unit` is not in the pool. `UnitDemand(count=...)` must be 1.
+- **Pool specs:** `ScalarPoolSpec(resource_id, capacity, unit_name="units", reserves=())`;
+  `UnitPoolSpec(resource_id, unit_ids, reserves=(), coupled_scalar_pool=None,
+  release_timeout_sec=5.0, hooks=None, backend_id="default", proven_inplace_peak_bound=False)`;
+  `ClassReserve(scheduling_class, reserved_units)`.
+- **Request:** `AllocationRequest(requester, scheduling_class, base_priority, scalar_demands,
+  unit_demands, preempt_policy="non_preemptible", allocation_preference="prefer_elastic",
+  preempt_lower_priority=True, drain_grace_ms=0.0, abort_event=None, timeout_sec=None,
+  wipe_on_release=False, birth_invalidation_epoch=0, scope_tags=frozenset(),
+  validate_context=None, telemetry_persistable=True, parent_lease_id=None,
+  track_task_ownership=True)`. `ScalarDemand(resource_id, min_units, desired_units)`;
+  `UnitDemand(resource_id, count=1, pinned_unit=None, preferred_unit=None, affinity_key=None,
+  reuse_eligible=None)`. `preempt_policy` is how this lease may be preempted
+  (`"non_preemptible" | "graceful_yield" | "hard_abort"`); `preempt_lower_priority=False` callers
+  never preempt and evict nothing but their own pinned cache. `allocation_preference="prefer_full"`
+  waits for `desired_units` when it is reachable instead of degrading to `min_units`.
+- **Lease:** `ResourceLease` exposes `lease_id`, `abort_event`, `preempt_event`,
+  `interrupt_event`, `granted_scalar(s)`, `charged_scalar(s)`, `assigned_unit(s)`,
+  `backend_epoch_for`, `interruption_cause`, `mark_active()`, `shrink_scalar(...)` and
+  `set_release_disposition(*, aborted, cached_scalars, affinity_key, cache_identity, wipe_units,
+  client_close_ms, reported_occupancy, ambiguous_remote_op, remote_op_id)`, which tells
+  `release()` whether to cache, erase or quarantine the slot.
+- **Hooks:** `ResourceLifecycleHooks` (a `Protocol`) has `confirm_unit_released` and
+  `evict_cached_unit`, both `(unit_id, *, timeout_sec, backend_epoch) -> (confirmed, elapsed_ms)`,
+  and `probe_quarantined_unit(unit_id, *, timeout_sec, backend_epoch, ambiguous_remote_op) ->
+  (is_idle_and_fenced, cache_cleared)`; both must be True to return the slot to `available`.
+- **Key value types:** `SchedulingClass` (`PERCEPTION`, `EXECUTIVE`, `WORKER`, `CONSOLIDATION`),
+  `InterruptionCause` (`PRIVACY_INVALIDATION`, `AUTH_REVOCATION`, `USER_CANCEL`,
+  `DEADLINE_EXCEEDED`, `BACKEND_FAILURE`, `SCHEDULER_PREEMPT`), `UnitState`, `PreemptPolicy`,
+  `AllocationPreference`, `LeaseReleaseMetrics`, `BudgetHint`, `AllocationTelemetryEvent`.
+  Errors: `ResourceAllocatorError` and its subclasses `AllocatorQueueFullError`,
+  `InfeasibleResourceDemandError`, `LeaseAbortedError`, `NestedLeaseAcquisitionError`,
+  `PoolReconciliationHaltedError`, `UnitQuarantinedError`.
+- **Truthful conditional guarantees:** Reserve guarantees are conditional on healthy,
+  unquarantined pool capacity. Reclaiming capacity from `cached` / `evicting` / `releasing` slots
+  takes time and is distinct from immediately free capacity. Anti-nesting covers direct same-task
+  re-entrancy and parent-awaiting-child lease cycles, not arbitrary external lock cycles.
+- **Tests:** `tests/test_resource_allocator_prod_oracle.py` replays 600 seeded production-shape
+  scenarios against a brute-force enumeration of every plan; `tests/test_resource_allocator_oracle.py`
+  holds the single-pool reconciliation and pinned-safety oracles.
 
 ---
 

@@ -17,8 +17,9 @@ cannot move the ground truth; replay depends only on the two planner entry point
 Regenerate (and review the diff) only when the scheduling semantics change on purpose:
 `ALLOC_ORACLE_UPDATE_GOLDEN=1 pytest tests/test_resource_allocator_prod_oracle.py`.
 
-Draining (`evicting` / `releasing`) and quarantined slots, and `preempt_lower_priority=False`
-callers, are not generated yet.
+Slots are generated available, cached, active, draining (`evicting` / `releasing`, held there by
+gated lifecycle hooks) or quarantined; requests may or may not be allowed to preempt
+(`preempt_lower_priority`).
 """
 
 from __future__ import annotations
@@ -30,8 +31,6 @@ import os
 import random
 from pathlib import Path
 from typing import Any
-
-import pytest
 
 from cat_ai.runtime.resource_allocator import (
     AllocationRequest,
@@ -49,7 +48,7 @@ from cat_ai.runtime.resource_allocator import (
 GOLDEN = Path(__file__).parent / "golden" / "resource_allocator_prod_oracle.json"
 UPDATE = os.environ.get("ALLOC_ORACLE_UPDATE_GOLDEN") == "1"
 SEED = 20261222
-N_SCENARIOS = 400
+N_SCENARIOS = 600
 SLOTS = (0, 1, 2)
 BASE = 1_000_000.0  # monotonic "now" for aging: waiter ages are fixed relative to it
 CLS = {
@@ -60,7 +59,44 @@ CLS = {
 }
 
 Scenario = dict[str, Any]
-Built = tuple[PriorityResourceAllocator, dict[int, ResourceLease], list[asyncio.Task[Any]]]
+
+
+class _GatedHooks:
+    """Backend hooks that confirm at once, except for a unit whose gate is closed."""
+
+    def __init__(self) -> None:
+        self.gates: dict[Any, asyncio.Event] = {}
+
+    async def _wait(self, unit_id: Any) -> tuple[bool, float]:
+        gate = self.gates.get(unit_id)
+        if gate is not None:
+            await gate.wait()
+        return True, 0.0
+
+    async def confirm_unit_released(
+        self, unit_id: Any, *, timeout_sec: float, backend_epoch: int
+    ) -> tuple[bool, float]:
+        return await self._wait(unit_id)
+
+    async def evict_cached_unit(
+        self, unit_id: Any, *, timeout_sec: float, backend_epoch: int
+    ) -> tuple[bool, float]:
+        return await self._wait(unit_id)
+
+    async def probe_quarantined_unit(
+        self, unit_id: Any, *, timeout_sec: float, backend_epoch: int, ambiguous_remote_op: bool
+    ) -> tuple[bool, bool]:
+        return True, True
+
+
+class Built:
+    def __init__(self, alloc: PriorityResourceAllocator, hooks: _GatedHooks) -> None:
+        self.alloc = alloc
+        self.hooks = hooks
+        self.leases: dict[int, ResourceLease] = {}
+        self.waiter_tasks: list[asyncio.Task[Any]] = []
+        self.drain_tasks: list[asyncio.Task[Any]] = []
+        self.sc: Scenario = {}
 
 
 # --- scenarios ---------------------------------------------------------------------------------
@@ -77,7 +113,12 @@ def _gen_scenario(rng: random.Random) -> Scenario:
         cls = rng.choice("PEEWWC")
         slots.append(
             {
-                "mode": rng.choice(["avail", "cached", "active", "active"]),
+                "mode": rng.choice(
+                    ["avail"] * 2
+                    + ["cached"] * 2
+                    + ["active"] * 4
+                    + ["evicting", "releasing", "quarantined"]
+                ),
                 "cls": cls,
                 "bp": {"P": 10, "E": rng.choice([18, 20, 22]), "W": 30, "C": 40}[cls],
                 "kv": tok(rng.choice([1024, 2048, 4096, 6144, 8192, 12288])),
@@ -96,9 +137,12 @@ def _gen_scenario(rng: random.Random) -> Scenario:
                 "kv": tok(rng.choice([2048, 4096, 8192, 16384])),
                 "pre": rng.random() < 0.6,
                 "age": rng.choice([0.0, 25.0, 100.0]),
+                "pref": rng.choice(["prefer_elastic", "prefer_elastic", "prefer_full"]),
+                "extra": tok(rng.choice([0, 4096, 12288])),
             }
         )
     rcls = rng.choice("PEEEW")
+    pre = rng.random() < 0.8
     return {
         "ctx": ctx,
         "slots": slots,
@@ -111,12 +155,14 @@ def _gen_scenario(rng: random.Random) -> Scenario:
             "extra": tok(rng.choice([0, 2048, 8192])),
             "pref": rng.choice(["prefer_elastic", "prefer_full"]),
             "gy": rng.random() < 0.5,
-            "desired": rng.random() < 0.5,
+            # A caller that may not preempt is only ever planned toward `min_units`.
+            "desired": pre and rng.random() < 0.5,
+            "pre": pre,
         },
     }
 
 
-def _allocator(ctx: int) -> PriorityResourceAllocator:
+def _allocator(ctx: int, hooks: _GatedHooks) -> PriorityResourceAllocator:
     alloc = PriorityResourceAllocator(aging_interval_sec=10.0)
     alloc.register_scalar_pool(
         ScalarPoolSpec(
@@ -134,6 +180,8 @@ def _allocator(ctx: int) -> PriorityResourceAllocator:
             unit_ids=SLOTS,
             coupled_scalar_pool="kv",
             proven_inplace_peak_bound=False,  # as with a live llama-server
+            hooks=hooks,
+            release_timeout_sec=30.0,
             reserves=(
                 ClassReserve(SchedulingClass.PERCEPTION, 1),
                 ClassReserve(SchedulingClass.EXECUTIVE, 1),
@@ -159,64 +207,95 @@ def _request(sc: Scenario) -> AllocationRequest:
             ScalarDemand("kv", min_units=r["min"], desired_units=r["min"] + r["extra"]),
         ),
         allocation_preference=r["pref"],
-        preempt_lower_priority=True,
+        preempt_lower_priority=r["pre"],
         timeout_sec=0.05,
         track_task_ownership=False,
     )
 
 
 async def _teardown(built: Built) -> None:
-    alloc, leases, tasks = built
-    for t in tasks:
+    alloc = built.alloc
+    for gate in built.hooks.gates.values():
+        gate.set()
+    await asyncio.gather(*built.drain_tasks, return_exceptions=True)
+    for t in built.waiter_tasks:
         t.cancel()
-    for res in await asyncio.gather(*tasks, return_exceptions=True):
+    for res in await asyncio.gather(*built.waiter_tasks, return_exceptions=True):
         if isinstance(res, ResourceLease) and not res.is_released:
             await alloc.release(res)
-    for lease in leases.values():
+    for lease in built.leases.values():
         if not lease.is_released:
             await alloc.release(lease)
     await alloc.aclose()
 
 
+async def _hold(built: Built, u: int) -> int:
+    """Acquire slot `u` for `s{u}` and return the KV it charged."""
+    s = built.sc["slots"][u]
+    lease = await built.alloc.acquire(
+        AllocationRequest(
+            requester=f"s{u}",
+            scheduling_class=CLS[s["cls"]],
+            base_priority=s["bp"],
+            unit_demands=(UnitDemand("slot", pinned_unit=u),),
+            scalar_demands=(ScalarDemand("kv", min_units=s["kv"], desired_units=s["kv"]),),
+            preempt_policy=s["pol"],
+            timeout_sec=0.05,
+            track_task_ownership=False,
+        )
+    )
+    lease.mark_active()
+    built.leases[u] = lease
+    return s["kv"]
+
+
+async def _cache(built: Built, u: int) -> None:
+    lease = built.leases.pop(u)
+    kv = built.sc["slots"][u]["kv"]
+    lease.set_release_disposition(
+        aborted=False, cached_scalars={"kv": kv}, cache_identity=f"id{u}", wipe_units=False
+    )
+    await built.alloc.release(lease)
+
+
 async def _build(sc: Scenario) -> Built | None:
     """Materialize `sc` through the public API; None if the allocator would not admit it."""
-    alloc = _allocator(sc["ctx"])
-    leases: dict[int, ResourceLease] = {}
-    tasks: list[asyncio.Task[Any]] = []
+    hooks = _GatedHooks()
+    built = Built(_allocator(sc["ctx"], hooks), hooks)
+    built.sc = sc
+    alloc = built.alloc
+    try:
+        for u, s in enumerate(sc["slots"]):
+            if s["mode"] in ("avail", "quarantined"):
+                continue
+            await _hold(built, u)
+    except (TimeoutError, InfeasibleResourceDemandError):
+        await _teardown(built)
+        return None
+    for u, s in enumerate(sc["slots"]):  # cache only once every slot is held
+        if s["mode"] in ("cached", "evicting"):
+            await _cache(built, u)
     for u, s in enumerate(sc["slots"]):
-        if s["mode"] == "avail":
-            continue
-        try:
-            lease = await alloc.acquire(
-                AllocationRequest(
-                    requester=f"s{u}",
-                    scheduling_class=CLS[s["cls"]],
-                    base_priority=s["bp"],
-                    unit_demands=(UnitDemand("slot", pinned_unit=u),),
-                    scalar_demands=(
-                        ScalarDemand("kv", min_units=s["kv"], desired_units=s["kv"]),
-                    ),
-                    preempt_policy=s["pol"],
-                    timeout_sec=0.05,
-                    track_task_ownership=False,
-                )
-            )
-        except (TimeoutError, InfeasibleResourceDemandError):
-            await _teardown((alloc, leases, tasks))
+        if s["mode"] == "quarantined" and not alloc.quarantine_unit(
+            "slot", u, charged_scalar=s["kv"]
+        ):
+            await _teardown(built)
             return None
-        lease.mark_active()
-        if s["mode"] == "cached":
-            lease.set_release_disposition(
-                aborted=False,
-                cached_scalars={"kv": s["kv"]},
-                cache_identity=f"id{u}",
-                wipe_units=False,
-            )
-            await alloc.release(lease)
-        else:
-            leases[u] = lease
+        if s["mode"] == "evicting":
+            hooks.gates[u] = asyncio.Event()
+            built.drain_tasks.append(asyncio.create_task(alloc.evict_idle("slot", unit_id=u)))
+        elif s["mode"] == "releasing":
+            hooks.gates[u] = asyncio.Event()
+            built.drain_tasks.append(asyncio.create_task(alloc.release(built.leases.pop(u))))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    states = [alloc._unit_pools["slot"].units[u].state for u in SLOTS]
+    want = [{"avail": "available"}.get(s["mode"], s["mode"]) for s in sc["slots"]]
+    if states != want:  # the allocator reclaimed a slot while the scenario was being built
+        await _teardown(built)
+        return None
     for i, w in enumerate(sc["waiters"]):
-        tasks.append(
+        built.waiter_tasks.append(
             asyncio.create_task(
                 alloc.acquire(
                     AllocationRequest(
@@ -225,8 +304,11 @@ async def _build(sc: Scenario) -> Built | None:
                         base_priority=w["bp"],
                         unit_demands=(UnitDemand("slot", pinned_unit=w["pin"]),),
                         scalar_demands=(
-                            ScalarDemand("kv", min_units=w["kv"], desired_units=w["kv"]),
+                            ScalarDemand(
+                                "kv", min_units=w["kv"], desired_units=w["kv"] + w["extra"]
+                            ),
                         ),
+                        allocation_preference=w["pref"],
                         preempt_lower_priority=w["pre"],
                         timeout_sec=5.0,
                         track_task_ownership=False,
@@ -237,12 +319,15 @@ async def _build(sc: Scenario) -> Built | None:
         await asyncio.sleep(0)
         await asyncio.sleep(0)
     await asyncio.sleep(0.001)
-    if len(alloc._waiters) != len(sc["waiters"]) or any(t.done() for t in tasks):
-        await _teardown((alloc, leases, tasks))
+    if len(alloc._waiters) != len(sc["waiters"]) or any(t.done() for t in built.waiter_tasks):
+        await _teardown(built)
+        return None
+    if [alloc._unit_pools["slot"].units[u].state for u in SLOTS] != want:
+        await _teardown(built)  # a waiter reclaimed or preempted a slot while queueing
         return None
     for waiter in alloc._waiters:
         waiter.enqueued_at_mono = BASE - sc["waiters"][int(waiter.request.requester[1:])]["age"]
-    return alloc, leases, tasks
+    return built
 
 
 # --- plans --------------------------------------------------------------------------------------
@@ -269,6 +354,7 @@ def _plan_valid_today(
     """Generation only: port of today's `_evaluate_candidate_plan` for the production shape."""
     up = alloc._unit_pools["slot"]
     sp = alloc._scalar_pools["kv"]
+    draining = {u for u in SLOTS if up.units[u].state in ("evicting", "releasing")}
     ud = req.unit_demands[0]
     sd = req.scalar_demands[0]
     victim_leases = [leases[u] for u in victims]
@@ -308,6 +394,9 @@ def _plan_valid_today(
     u_tot, u_cls0 = alloc._unit_charges("slot")
     s_tot, s_cls0 = alloc._scalar_charges("kv")
     u_cls, s_cls = dict(u_cls0), dict(s_cls0)
+    for u in draining:  # counted as freed once their drain completes (no class credit)
+        u_tot -= 1
+        s_tot -= up.units[u].scalar_charge
     for u in evicts:
         sl = up.units[u]
         u_tot -= 1
@@ -330,7 +419,8 @@ def _plan_valid_today(
             post_c[oc] = max(0, post_c.get(oc, 0) - 1)
     else:
         usable = any(
-            s.unit_id not in pins and (s.state == "available" or s.unit_id in evicts)
+            s.unit_id not in pins
+            and (s.state == "available" or s.unit_id in evicts or s.unit_id in draining)
             for s in up.units.values()
         ) or any(u not in pins for u in victims)
         if not usable:
@@ -365,7 +455,7 @@ def _plan_valid_today(
 
 
 def _valid_mask_today(sc: Scenario, built: Built, req: AllocationRequest) -> int:
-    alloc, leases, _ = built
+    alloc, leases = built.alloc, built.leases
     policies = {"hard_abort"} | ({"graceful_yield"} if sc["req"]["gy"] else set())
     cached = [u for u in SLOTS if alloc._unit_pools["slot"].units[u].state == "cached"]
     preemptible = [
@@ -375,6 +465,9 @@ def _valid_mask_today(sc: Scenario, built: Built, req: AllocationRequest) -> int
         and lv.preempt_policy in policies
         and lv.base_priority > req.base_priority
     ]
+    if not sc["req"]["pre"]:  # may only cold-evict its own pinned cache
+        cached = [u for u in cached if u == sc["req"]["pin"]]
+        preemptible = []
     out = 0
     for ev in itertools.chain.from_iterable(
         itertools.combinations(cached, r) for r in range(len(cached) + 1)
@@ -423,7 +516,7 @@ async def _cases() -> list[dict[str, Any]]:
 
 async def _plan_of(built: Built, sc: Scenario) -> tuple[str, int | None]:
     """Run the planners as `_dispatch_waiters` would: ("immediate", plan) or ("reclaim", plan|None)."""
-    alloc, leases, _ = built
+    alloc, leases = built.alloc, built.leases
     req = _request(sc)
     desired = sc["req"]["desired"]
     immediate = alloc._evaluate_immediate_plan(
@@ -436,14 +529,17 @@ async def _plan_of(built: Built, sc: Scenario) -> tuple[str, int | None]:
         assert target <= granted["kv"] <= req.scalar_demands[0].desired_units
         was_free = alloc._unit_pools["slot"].units[unit].state == "available"
         return "immediate", (0 if was_free or req.unit_demands[0].pinned_unit is not None else None)
+    pre = sc["req"]["pre"]
     ok, evicts, victims, _ = alloc._plan_reclaim_or_preempt(
         req,
         target_desired=desired,
-        include_hard_abort=True,
-        include_graceful_yield=sc["req"]["gy"],
+        include_hard_abort=pre,
+        include_graceful_yield=pre and sc["req"]["gy"],
         higher_waiters=alloc._waiters,
         now_mono=BASE,
     )
+    if not pre and (victims or any(u != sc["req"]["pin"] for _, u in evicts)):
+        ok = False  # `_drive_waiter_reclaim_and_preempt` refuses to touch another slot
     if not ok:
         return "reclaim", None
     victim_slots = frozenset(u for u, lv in leases.items() if lv in victims)
@@ -472,6 +568,36 @@ def test_golden_covers_every_outcome() -> None:
     assert sum(1 for m in masks if m & 1) >= 50  # feasible with no eviction or preemption
     assert sum(1 for m in masks if m and not m & 1) >= 30  # feasible only by reclaim
     assert sum(1 for m in masks if m and min(_victim_count(p) for p in range(64) if m >> p & 1)) >= 5
+    modes = [s["mode"] for c in cases for s in c["scenario"]["slots"]]
+    for mode in ("evicting", "releasing", "quarantined"):
+        assert modes.count(mode) >= 40, mode
+    assert sum(1 for c in cases if not c["scenario"]["req"]["pre"]) >= 50
+    drained = [
+        c["valid"]
+        for c in cases
+        if any(s["mode"] in ("evicting", "releasing") for s in c["scenario"]["slots"])
+    ]
+    assert sum(1 for m in drained if m) >= 30  # feasible once a drain completes
+
+
+def _victim_rank(sc: Scenario, u: int) -> tuple[int, int]:
+    """Preemption preference: a `hard_abort` victim before a `graceful_yield` one (it stops at
+    once), then the least important (highest `base_priority` number)."""
+    slot = sc["slots"][u]
+    return (0 if slot["pol"] == "hard_abort" else 1, -slot["bp"])
+
+
+def _dominated(sc: Scenario, valid: int, plan: int) -> bool:
+    """True iff another valid plan with as many victims has victims at least as preferable,
+    victim by victim, and strictly more preferable for at least one."""
+    mine = sorted(_victim_rank(sc, u) for u in SLOTS if plan >> (3 + u) & 1)
+    for other_plan in range(64):
+        if not valid >> other_plan & 1 or _victim_count(other_plan) != len(mine):
+            continue
+        other = sorted(_victim_rank(sc, u) for u in SLOTS if other_plan >> (3 + u) & 1)
+        if other != mine and all(o <= m for o, m in zip(other, mine, strict=True)):
+            return True
+    return False
 
 
 async def test_planned_reclaim_is_valid_minimal_and_preempts_least() -> None:
@@ -489,20 +615,25 @@ async def test_planned_reclaim_is_valid_minimal_and_preempts_least() -> None:
             bad.append(("redundant eviction or victim", sc))
         elif _victim_count(plan) > min(_victim_count(p) for p in range(64) if valid >> p & 1):
             bad.append(("more victims than needed", sc))
+        elif _dominated(sc, valid, plan):
+            bad.append(("a more preferable victim was available", sc))
     assert not bad, "\n".join(f"{why}: {json.dumps(sc)}" for why, sc in bad[:5])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known gap: when the greedy Step 1/2 plan fails validation and no lower-class waiter is "
-        "queued, `_plan_reclaim_or_preempt` returns infeasible without searching "
-        "(resource_allocator.py `if not step_valid and not has_lower_cls_hw`). Closed by the "
-        "planner rewrite (option C); remove this marker then."
-    ),
-)
+# Scenarios (golden indices) where a valid plan exists but today's planner returns infeasible:
+# when the greedy Step 1/2 plan fails validation and no lower-class waiter is queued,
+# `_plan_reclaim_or_preempt` gives up without searching (`if not step_valid and not
+# has_lower_cls_hw`). It only delays the request. The planner rewrite (option C) is expected to
+# empty this set; any other miss fails the test.
+KNOWN_MISSES = frozenset({52, 99, 149})
+
+
 async def test_planner_finds_a_plan_whenever_one_exists() -> None:
-    missed = [
-        sc for sc, valid, kind, plan in await _replay() if kind == "reclaim" and plan is None and valid
-    ]
-    assert not missed, f"{len(missed)} missed, e.g. {json.dumps(missed[0])}"
+    missed = {
+        i
+        for i, (_, valid, kind, plan) in enumerate(await _replay())
+        if kind == "reclaim" and plan is None and valid
+    }
+    assert missed == KNOWN_MISSES, f"new misses {sorted(missed - KNOWN_MISSES)}, " + (
+        f"fixed {sorted(KNOWN_MISSES - missed)}"
+    )

@@ -497,6 +497,9 @@ async def test_rea11_03_gc_recycled_task_addresses_never_raise_false_nested_acqu
     while true same-task nested acquire MUST still raise."""
     alloc = PriorityResourceAllocator()
     alloc.register_scalar_pool(ScalarPoolSpec(resource_id="kv", capacity=100000))
+    alloc.register_unit_pool(
+        UnitPoolSpec(resource_id="slot", unit_ids=tuple(range(64)), coupled_scalar_pool="kv")
+    )
 
     async def _acquire_once(i: int):
         return await alloc.acquire(
@@ -504,6 +507,7 @@ async def test_rea11_03_gc_recycled_task_addresses_never_raise_false_nested_acqu
                 requester=f"t_{i}",
                 scheduling_class=SchedulingClass.WORKER,
                 base_priority=30,
+                unit_demands=(UnitDemand("slot"),),
                 scalar_demands=(ScalarDemand("kv", min_units=100, desired_units=100),),
                 track_task_ownership=True,
                 timeout_sec=0.5,
@@ -538,6 +542,7 @@ async def test_rea11_03_gc_recycled_task_addresses_never_raise_false_nested_acqu
             requester="same_outer",
             scheduling_class=SchedulingClass.WORKER,
             base_priority=30,
+            unit_demands=(UnitDemand("slot"),),
             scalar_demands=(ScalarDemand("kv", min_units=100, desired_units=100),),
             track_task_ownership=True,
             timeout_sec=0.5,
@@ -549,6 +554,7 @@ async def test_rea11_03_gc_recycled_task_addresses_never_raise_false_nested_acqu
                 requester="same_inner",
                 scheduling_class=SchedulingClass.WORKER,
                 base_priority=30,
+                unit_demands=(UnitDemand("slot"),),
                 scalar_demands=(ScalarDemand("kv", min_units=100, desired_units=100),),
                 track_task_ownership=True,
                 timeout_sec=0.5,
@@ -680,173 +686,3 @@ async def test_rea11_04_phase3_prunes_unrelated_worker_cache_over_eviction() -> 
     await alloc.release(fg_lease)
     await alloc.release(p0)
 
-
-# ---------------------------------------------------------------------------
-# REA11-05: Dual-unpinned multi-pool warm ordering admits in both demand orders
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("slot_first", [True, False])
-async def test_rea11_05_dual_unpinned_multi_pool_warm_admits_in_both_orders(
-    slot_first: bool,
-) -> None:
-    """When BOTH `slot` and `aux` are unpinned (`slot:0` oversized cached 6k + `slot:2` available;
-    `aux:0` warm 1k unlocking `H_aux`), immediate admission succeeds in BOTH demand orders."""
-    hooks_s = _TrackingHooks()
-    hooks_a = _TrackingHooks()
-    alloc = PriorityResourceAllocator(aging_interval_sec=0.05)
-    alloc.register_scalar_pool(ScalarPoolSpec(resource_id="kv", capacity=10000))
-    alloc.register_scalar_pool(ScalarPoolSpec(resource_id="aux_kv", capacity=10000))
-    alloc.register_unit_pool(
-        UnitPoolSpec(
-            resource_id="slot",
-            unit_ids=(0, 1, 2),
-            coupled_scalar_pool="kv",
-            proven_inplace_peak_bound=True,
-            hooks=hooks_s,
-        )
-    )
-    alloc.register_unit_pool(
-        UnitPoolSpec(
-            resource_id="aux",
-            unit_ids=(0, 1, 2),
-            coupled_scalar_pool="aux_kv",
-            proven_inplace_peak_bound=True,
-            hooks=hooks_a,
-        )
-    )
-
-    s0 = await alloc.acquire(
-        AllocationRequest(
-            requester="s0_6k",
-            scheduling_class=SchedulingClass.EXECUTIVE,
-            base_priority=20,
-            unit_demands=(UnitDemand("slot", pinned_unit=0),),
-            scalar_demands=(ScalarDemand("kv", min_units=6000, desired_units=6000),),
-            timeout_sec=0.5,
-            track_task_ownership=False,
-        )
-    )
-    s0.mark_active()
-    s0.set_release_disposition(aborted=False, cached_scalars={"kv": 6000}, wipe_units=False)
-    await alloc.release(s0)
-    s1 = await alloc.acquire(
-        AllocationRequest(
-            requester="s1_2k",
-            scheduling_class=SchedulingClass.WORKER,
-            base_priority=30,
-            unit_demands=(UnitDemand("slot", pinned_unit=1),),
-            scalar_demands=(ScalarDemand("kv", min_units=2000, desired_units=2000),),
-            preempt_policy="non_preemptible",
-            timeout_sec=0.5,
-            track_task_ownership=False,
-        )
-    )
-    s1.mark_active()
-
-    a0 = await alloc.acquire(
-        AllocationRequest(
-            requester="a0_1k",
-            scheduling_class=SchedulingClass.WORKER,
-            base_priority=30,
-            unit_demands=(UnitDemand("aux", pinned_unit=0),),
-            scalar_demands=(ScalarDemand("aux_kv", min_units=1000, desired_units=1000),),
-            timeout_sec=0.5,
-            track_task_ownership=False,
-        )
-    )
-    a0.mark_active()
-    a0.set_release_disposition(aborted=False, cached_scalars={"aux_kv": 1000}, wipe_units=False)
-    await alloc.release(a0)
-    a1 = await alloc.acquire(
-        AllocationRequest(
-            requester="a1_4k",
-            scheduling_class=SchedulingClass.WORKER,
-            base_priority=30,
-            unit_demands=(UnitDemand("aux", pinned_unit=1),),
-            scalar_demands=(ScalarDemand("aux_kv", min_units=4000, desired_units=4000),),
-            preempt_policy="non_preemptible",
-            timeout_sec=0.5,
-            track_task_ownership=False,
-        )
-    )
-    a1.mark_active()
-    a2 = await alloc.acquire(
-        AllocationRequest(
-            requester="a2_4k",
-            scheduling_class=SchedulingClass.WORKER,
-            base_priority=30,
-            unit_demands=(UnitDemand("aux", pinned_unit=2),),
-            scalar_demands=(ScalarDemand("aux_kv", min_units=4000, desired_units=4000),),
-            preempt_policy="non_preemptible",
-            timeout_sec=0.5,
-            track_task_ownership=False,
-        )
-    )
-    a2.mark_active()
-    hooks_s.evict_calls.clear()
-    hooks_a.evict_calls.clear()
-
-    h_kv = asyncio.create_task(
-        alloc.acquire(
-            AllocationRequest(
-                requester="h_kv",
-                scheduling_class=SchedulingClass.WORKER,
-                base_priority=30,
-                unit_demands=(UnitDemand("slot", pinned_unit=1),),
-                scalar_demands=(ScalarDemand("kv", min_units=5000, desired_units=5000),),
-                preempt_lower_priority=True,
-                timeout_sec=1.0,
-            )
-        )
-    )
-    h_aux = asyncio.create_task(
-        alloc.acquire(
-            AllocationRequest(
-                requester="h_aux",
-                scheduling_class=SchedulingClass.WORKER,
-                base_priority=30,
-                unit_demands=(UnitDemand("aux", pinned_unit=1),),
-                scalar_demands=(ScalarDemand("aux_kv", min_units=5000, desired_units=5000),),
-                preempt_lower_priority=False,
-                timeout_sec=1.0,
-            )
-        )
-    )
-    await asyncio.sleep(0.01)
-    for w in alloc._waiters:
-        w.enqueued_at_mono -= 100.0
-
-    # Both unit demands are UNPINNED (`pinned_unit=None`)!
-    u_slot = UnitDemand("slot", pinned_unit=None)
-    u_aux = UnitDemand("aux", pinned_unit=None, reuse_eligible=lambda _: True)
-    uds = (u_slot, u_aux) if slot_first else (u_aux, u_slot)
-
-    ex_lease = await alloc.acquire(
-        AllocationRequest(
-            requester="exec_dual_unpinned",
-            scheduling_class=SchedulingClass.EXECUTIVE,
-            base_priority=22,
-            unit_demands=uds,
-            scalar_demands=(
-                ScalarDemand("kv", min_units=1000, desired_units=1000),
-                ScalarDemand("aux_kv", min_units=1000, desired_units=1000),
-            ),
-            preempt_lower_priority=False,
-            timeout_sec=0.2,
-            track_task_ownership=False,
-        )
-    )
-    assert ex_lease.assigned_unit("aux") == 0
-    assert ex_lease.assigned_unit("slot") == 2
-    assert hooks_s.evict_calls == []
-    assert hooks_a.evict_calls == []
-
-    for t in (h_kv, h_aux):
-        t.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await t
-    await alloc.release(ex_lease)
-    await alloc.release(s1)
-    await alloc.release(a1)
-    await alloc.release(a2)

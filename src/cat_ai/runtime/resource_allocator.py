@@ -226,7 +226,14 @@ class UnitDemand:
 
 @dataclass(frozen=True)
 class AllocationRequest:
-    """Atomic multi-resource allocation request evaluated all-or-nothing."""
+    """
+    Atomic request for one unit and an elastic amount of its coupled scalar pool, evaluated
+    all-or-nothing.
+
+    Exactly one `UnitDemand` and one `ScalarDemand`, on the scalar pool coupled to that unit
+    pool (the `InferenceQueue` shape: one slot plus its KV tokens). An allocator may hold several
+    such pool pairs, but a request never spans two of them.
+    """
 
     requester: str
     scheduling_class: SchedulingClass
@@ -246,6 +253,13 @@ class AllocationRequest:
     telemetry_persistable: bool = True
     parent_lease_id: str | None = None
     track_task_ownership: bool = True
+
+    def __post_init__(self) -> None:
+        if len(self.unit_demands) != 1 or len(self.scalar_demands) != 1:
+            raise ValueError(
+                "AllocationRequest needs exactly one UnitDemand and one ScalarDemand "
+                f"(got {len(self.unit_demands)} and {len(self.scalar_demands)})"
+            )
 
 
 @dataclass(frozen=True)
@@ -706,6 +720,8 @@ class PriorityResourceAllocator:
             raise ValueError(
                 f"Sum of unit reserves ({sum(reserves.values())}) exceeds units ({len(spec.unit_ids)})"
             )
+        if spec.coupled_scalar_pool is None:
+            raise ValueError(f"Unit pool {spec.resource_id!r} needs a coupled_scalar_pool")
         if spec.coupled_scalar_pool is not None:
             if spec.coupled_scalar_pool not in self._scalar_pools:
                 raise ValueError(
@@ -1489,9 +1505,11 @@ class PriorityResourceAllocator:
                 f"Request {req.requester!r} interrupted before admission ({best_pre.name})",
                 cause=best_pre,
             )
-        if not req.scalar_demands and not req.unit_demands:
+        coupled = self._scalar_to_unit_pool.get(req.scalar_demands[0].resource_id)
+        if coupled is None or coupled != req.unit_demands[0].resource_id:
             raise InfeasibleResourceDemandError(
-                "AllocationRequest must declare at least one demand"
+                f"Scalar demand on {req.scalar_demands[0].resource_id!r} is not the pool coupled "
+                f"to unit pool {req.unit_demands[0].resource_id!r}"
             )
 
         seen_scalars: set[ResourceId] = set()

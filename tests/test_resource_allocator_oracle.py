@@ -2,13 +2,15 @@
 Deterministic brute-force oracle tests for `PriorityResourceAllocator`.
 
 Compares `_plan_reclaim_or_preempt()` and `_evaluate_immediate_plan()` against an independent
-exhaustive subset-enumeration ground-truth oracle across four seeded domains:
-1. Single-pool & dual-pool reconciliation with `ClassReserve`s, aged `WORKER`/`EXECUTIVE` waiters,
+exhaustive subset-enumeration ground-truth oracle across two seeded domains, on one slot pool
+coupled to one KV pool (requests never span pools):
+1. Reconciliation with `ClassReserve`s, aged `WORKER`/`EXECUTIVE` waiters,
    `prefer_elastic`/`prefer_full`, and `hard_abort`/`graceful_yield` (verifying validity, strict
    subset minimality, strict `H3` minimum victim count `k`, and zero higher-class starvation).
-2. Zero-higher-waiter dual-pool + cross-pool leases (`H3` minimum `k` and subset minimality).
-3. Cross-pool leases with explicit `pinned_unit` demands (`proven_inplace_peak_bound` True/False).
-4. Three-pool immediate warm-reuse permutation symmetry across all 6 demand orderings.
+2. Explicit `pinned_unit` demands (`proven_inplace_peak_bound` True/False).
+
+The ground truth calls the allocator's own fairness and reserve helpers; the frozen golden in
+`test_resource_allocator_prod_oracle.py` does not.
 
 Zero production code hooks; intended as a permanent regression safety net for any future
 allocator refactor (see `docs/POSTMORTEM_ALLOCATOR_AUDIT_LOOP.md §6`).
@@ -173,13 +175,12 @@ async def _cleanup_tasks_and_leases(
             await alloc.release(lease)
 
 
-async def test_oracle_single_and_dual_pool_reconciliation() -> None:
-    """150 seeded single/dual-pool trials verifying validity, strict subset minimality,
-    strict `H3` minimum active-victim count `k`, and zero higher-class false starvation."""
+async def test_oracle_single_pool_reconciliation() -> None:
+    """150 seeded trials verifying validity, strict subset minimality, strict `H3` minimum
+    active-victim count `k`, and zero higher-class false starvation."""
     rng = random.Random(131313)
     tested = 0
     for trial in range(150):
-        multi = rng.choice([False, True])
         alloc = PriorityResourceAllocator(aging_interval_sec=0.05)
         alloc.register_scalar_pool(
             ScalarPoolSpec(
@@ -203,26 +204,8 @@ async def test_oracle_single_and_dual_pool_reconciliation() -> None:
                 ),
             )
         )
-        if multi:
-            alloc.register_scalar_pool(
-                ScalarPoolSpec(
-                    resource_id="aux_kv",
-                    capacity=10000,
-                    reserves=(ClassReserve(SchedulingClass.EXECUTIVE, 3000),),
-                )
-            )
-            alloc.register_unit_pool(
-                UnitPoolSpec(
-                    resource_id="aux",
-                    unit_ids=(0, 1, 2),
-                    coupled_scalar_pool="aux_kv",
-                    proven_inplace_peak_bound=False,
-                    reserves=(ClassReserve(SchedulingClass.EXECUTIVE, 1),),
-                )
-            )
-
         active: list[ResourceLease] = []
-        pools = [("slot", "kv", 4)] + ([("aux", "aux_kv", 3)] if multi else [])
+        pools = [("slot", "kv", 4)]
         for up_id, sid, nu in pools:
             for uid in range(nu):
                 mode = rng.choice(["avail", "cached", "active", "active"])
@@ -231,8 +214,6 @@ async def test_oracle_single_and_dual_pool_reconciliation() -> None:
                 cls = rng.choice(
                     [SchedulingClass.PERCEPTION, SchedulingClass.EXECUTIVE, SchedulingClass.WORKER]
                 )
-                if up_id == "aux" and cls == SchedulingClass.PERCEPTION:
-                    cls = SchedulingClass.EXECUTIVE
                 bp = {
                     SchedulingClass.PERCEPTION: 10,
                     SchedulingClass.EXECUTIVE: rng.choice([20, 22]),
@@ -408,204 +389,8 @@ async def test_oracle_single_and_dual_pool_reconciliation() -> None:
     assert tested >= 100
 
 
-async def test_oracle_zero_waiter_cross_pool_h3_minimality() -> None:
-    """100 seeded zero-waiter dual-pool + cross-pool trials verifying validity, subset minimality,
-    and strict `H3` minimum active-victim count `k` (`REA14-03`)."""
-    rng = random.Random(141414)
-    tested = 0
-    for trial in range(100):
-        alloc = PriorityResourceAllocator()
-        alloc.register_scalar_pool(
-            ScalarPoolSpec(
-                resource_id="kv",
-                capacity=10000,
-                reserves=(
-                    ClassReserve(SchedulingClass.PERCEPTION, 2000),
-                    ClassReserve(SchedulingClass.EXECUTIVE, 3000),
-                ),
-            )
-        )
-        alloc.register_scalar_pool(
-            ScalarPoolSpec(
-                resource_id="aux_kv",
-                capacity=10000,
-                reserves=(ClassReserve(SchedulingClass.EXECUTIVE, 3000),),
-            )
-        )
-        alloc.register_unit_pool(
-            UnitPoolSpec(
-                resource_id="slot",
-                unit_ids=(0, 1, 2, 3),
-                coupled_scalar_pool="kv",
-                reserves=(
-                    ClassReserve(SchedulingClass.PERCEPTION, 1),
-                    ClassReserve(SchedulingClass.EXECUTIVE, 1),
-                ),
-            )
-        )
-        alloc.register_unit_pool(
-            UnitPoolSpec(
-                resource_id="aux",
-                unit_ids=(0, 1, 2),
-                coupled_scalar_pool="aux_kv",
-                reserves=(ClassReserve(SchedulingClass.EXECUTIVE, 1),),
-            )
-        )
-        active: list[ResourceLease] = []
-        used_s: set[int] = set()
-        used_a: set[int] = set()
-        for ci in range(rng.choice([0, 1, 2])):
-            fs = [u for u in range(4) if u not in used_s]
-            fa = [u for u in range(3) if u not in used_a]
-            if not fs or not fa:
-                break
-            su, au = rng.choice(fs), rng.choice(fa)
-            cls = rng.choice([SchedulingClass.EXECUTIVE, SchedulingClass.WORKER])
-            bp = 22 if cls == SchedulingClass.EXECUTIVE else rng.choice([25, 30, 35])
-            kv1, kv2 = rng.choice([1500, 2000, 3000]), rng.choice([1500, 2000, 3000])
-            pol = rng.choice(["hard_abort", "graceful_yield", "non_preemptible"])
-            try:
-                lease = await alloc.acquire(
-                    AllocationRequest(
-                        requester=f"cross_{ci}",
-                        scheduling_class=cls,
-                        base_priority=bp,
-                        unit_demands=(
-                            UnitDemand("slot", pinned_unit=su),
-                            UnitDemand("aux", pinned_unit=au),
-                        ),
-                        scalar_demands=(
-                            ScalarDemand("kv", min_units=kv1, desired_units=kv1),
-                            ScalarDemand("aux_kv", min_units=kv2, desired_units=kv2),
-                        ),
-                        preempt_policy=pol,  # type: ignore[arg-type]
-                        timeout_sec=0.05,
-                        track_task_ownership=False,
-                    )
-                )
-                lease.mark_active()
-                active.append(lease)
-                used_s.add(su)
-                used_a.add(au)
-            except _SETUP_ACQUIRE_ERRORS:
-                continue
-        for up_id, sid, used, nu in (("slot", "kv", used_s, 4), ("aux", "aux_kv", used_a, 3)):
-            for uid in range(nu):
-                if uid in used:
-                    continue
-                mode = rng.choice(["avail", "cached", "active"])
-                if mode == "avail":
-                    continue
-                cls = rng.choice(
-                    [
-                        SchedulingClass.PERCEPTION
-                        if up_id == "slot"
-                        else SchedulingClass.EXECUTIVE,
-                        SchedulingClass.EXECUTIVE,
-                        SchedulingClass.WORKER,
-                    ]
-                )
-                bp = {
-                    SchedulingClass.PERCEPTION: 10,
-                    SchedulingClass.EXECUTIVE: 22,
-                    SchedulingClass.WORKER: rng.choice([25, 30, 35]),
-                }[cls]
-                kv = rng.choice([1000, 2000, 3000, 4000])
-                pol = rng.choice(["hard_abort", "graceful_yield", "non_preemptible"])
-                try:
-                    lease = await alloc.acquire(
-                        AllocationRequest(
-                            requester=f"{up_id}_{uid}",
-                            scheduling_class=cls,
-                            base_priority=bp,
-                            unit_demands=(UnitDemand(up_id, pinned_unit=uid),),
-                            scalar_demands=(ScalarDemand(sid, min_units=kv, desired_units=kv),),
-                            preempt_policy=pol,  # type: ignore[arg-type]
-                            timeout_sec=0.05,
-                            track_task_ownership=False,
-                        )
-                    )
-                    lease.mark_active()
-                    if mode == "cached":
-                        lease.set_release_disposition(
-                            aborted=False, cached_scalars={sid: kv}, wipe_units=False
-                        )
-                        await alloc.release(lease)
-                    else:
-                        active.append(lease)
-                except _SETUP_ACQUIRE_ERRORS:
-                    continue
-
-        req = AllocationRequest(
-            requester="fg",
-            scheduling_class=SchedulingClass.EXECUTIVE,
-            base_priority=20,
-            unit_demands=(
-                UnitDemand("slot", pinned_unit=None),
-                UnitDemand("aux", pinned_unit=None),
-            ),
-            scalar_demands=(
-                ScalarDemand("kv", min_units=rng.choice([2000, 3000, 4000]), desired_units=4000),
-                ScalarDemand(
-                    "aux_kv", min_units=rng.choice([2000, 3000, 4000]), desired_units=4000
-                ),
-            ),
-            preempt_lower_priority=True,
-            timeout_sec=0.05,
-            track_task_ownership=False,
-        )
-        if alloc._evaluate_immediate_plan(req) is None:
-            tested += 1
-            inc_gy = rng.choice([False, True])
-            ok, evicts, victims, _ = alloc._plan_reclaim_or_preempt(
-                req, target_desired=False, include_hard_abort=True, include_graceful_yield=inc_gy
-            )
-            pols = {"hard_abort"} | ({"graceful_yield"} if inc_gy else set())
-            all_c = [
-                (up, s.unit_id)
-                for up in ("slot", "aux")
-                for s in alloc._unit_pools[up].units.values()
-                if s.state == "cached"
-            ]
-            all_v = [
-                lv
-                for lv in alloc._active_leases.values()
-                if alloc._lease_is_live_holder(lv)
-                and lv.preempt_policy in pols
-                and lv.base_priority > 20
-            ]
-            if ok:
-                ev_keys = frozenset(evicts)
-                assert _ground_truth_unpinned_plan_valid(
-                    alloc,
-                    req,
-                    eff_now=None,
-                    target_desired=False,
-                    ev_keys=ev_keys,
-                    victims=victims,
-                ), f"Trial {trial}: invalid zero-waiter plan"
-                if len(victims) >= 1 and len(all_c) <= 4 and len(all_v) <= 5:
-                    for ks in range(len(victims)):
-                        for vc in itertools.combinations(all_v, ks):
-                            for rc in range(len(all_c) + 1):
-                                for cc in itertools.combinations(all_c, rc):
-                                    assert not _ground_truth_unpinned_plan_valid(
-                                        alloc,
-                                        req,
-                                        eff_now=None,
-                                        target_desired=False,
-                                        ev_keys=frozenset(cc),
-                                        victims=vc,
-                                    ), (
-                                        f"Trial {trial}: zero-waiter H3 over-preempted "
-                                        f"k={len(victims)} vs k={ks}"
-                                    )
-        await _cleanup_tasks_and_leases(alloc, (), active)
-    assert tested >= 50
-
-
-async def test_oracle_cross_pool_and_pinned_safety() -> None:
-    """100 seeded cross-pool + explicit pinned-unit trials verifying zero pin/backfill breaches."""
+async def test_oracle_pinned_safety() -> None:
+    """100 seeded explicit pinned-unit trials verifying zero pin/backfill breaches."""
     rng = random.Random(20261222)
     tested = 0
     for trial in range(100):
@@ -632,9 +417,7 @@ async def test_oracle_cross_pool_and_pinned_safety() -> None:
                 ),
             )
         )
-        alloc.register_unit_pool(UnitPoolSpec(resource_id="aux", unit_ids=(0, 1, 2)))
         active: list[ResourceLease] = []
-        used_aux: set[int] = set()
         for uid in range(4):
             mode = rng.choice(["avail", "cached", "active", "active"])
             if mode == "avail":
@@ -650,12 +433,6 @@ async def test_oracle_cross_pool_and_pinned_safety() -> None:
             kv = rng.choice([1000, 2000, 3000, 4000])
             pol = rng.choice(["non_preemptible", "hard_abort", "graceful_yield"])
             uds = [UnitDemand("slot", pinned_unit=uid)]
-            au = None
-            if mode == "active" and rng.random() < 0.5:
-                free_a = [a for a in (0, 1, 2) if a not in used_aux]
-                if free_a:
-                    au = rng.choice(free_a)
-                    uds.append(UnitDemand("aux", pinned_unit=au))
             try:
                 lease = await alloc.acquire(
                     AllocationRequest(
@@ -679,8 +456,6 @@ async def test_oracle_cross_pool_and_pinned_safety() -> None:
                 await alloc.release(lease)
             else:
                 active.append(lease)
-                if au is not None:
-                    used_aux.add(au)
 
         wt: list[asyncio.Task[ResourceLease]] = []
         for wi in range(rng.choice([1, 2, 3])):
@@ -689,8 +464,6 @@ async def test_oracle_cross_pool_and_pinned_safety() -> None:
             )
             w_bp = 30 if w_cls == SchedulingClass.WORKER else 18
             w_uds = [UnitDemand("slot", pinned_unit=rng.choice([None, 0, 1, 2, 3]))]
-            if rng.random() < 0.5:
-                w_uds.append(UnitDemand("aux", pinned_unit=rng.choice([0, 1, 2])))
             wt.append(
                 asyncio.create_task(
                     alloc.acquire(
@@ -784,130 +557,3 @@ async def test_oracle_cross_pool_and_pinned_safety() -> None:
                     )
         await _cleanup_tasks_and_leases(alloc, wt, active)
     assert tested >= 60
-
-
-async def test_oracle_three_pool_immediate_warm_permutation_symmetry() -> None:
-    """100 seeded 3-pool warm trials verifying all 6 demand orderings agree (`REA14-04`)."""
-    rng = random.Random(303030)
-    tested = 0
-    for trial in range(100):
-        alloc = PriorityResourceAllocator(aging_interval_sec=0.05)
-        for sid in ("kv", "aux_kv", "p3_kv"):
-            alloc.register_scalar_pool(
-                ScalarPoolSpec(
-                    resource_id=sid,
-                    capacity=10000,
-                    reserves=(ClassReserve(SchedulingClass.PERCEPTION, rng.choice([0, 2000])),),
-                )
-            )
-        for up_id, sid in (("slot", "kv"), ("aux", "aux_kv"), ("p3", "p3_kv")):
-            alloc.register_unit_pool(
-                UnitPoolSpec(
-                    resource_id=up_id,
-                    unit_ids=(0, 1, 2),
-                    coupled_scalar_pool=sid,
-                    proven_inplace_peak_bound=True,
-                    reserves=(ClassReserve(SchedulingClass.PERCEPTION, rng.choice([0, 1])),),
-                )
-            )
-        active: list[ResourceLease] = []
-        for up_id, sid in (("slot", "kv"), ("aux", "aux_kv"), ("p3", "p3_kv")):
-            for uid in (0, 1, 2):
-                mode = rng.choice(["avail", "cached", "active"])
-                if mode == "avail":
-                    continue
-                cls = rng.choice(
-                    [SchedulingClass.PERCEPTION, SchedulingClass.EXECUTIVE, SchedulingClass.WORKER]
-                )
-                bp = {
-                    SchedulingClass.PERCEPTION: 10,
-                    SchedulingClass.EXECUTIVE: 22,
-                    SchedulingClass.WORKER: 30,
-                }[cls]
-                kv = rng.choice([1000, 2000, 3000, 4000])
-                try:
-                    lease = await alloc.acquire(
-                        AllocationRequest(
-                            requester=f"{up_id}_{uid}",
-                            scheduling_class=cls,
-                            base_priority=bp,
-                            unit_demands=(UnitDemand(up_id, pinned_unit=uid),),
-                            scalar_demands=(ScalarDemand(sid, min_units=kv, desired_units=kv),),
-                            preempt_policy="non_preemptible",
-                            timeout_sec=0.05,
-                            track_task_ownership=False,
-                        )
-                    )
-                    lease.mark_active()
-                    if mode == "cached":
-                        lease.set_release_disposition(
-                            aborted=False, cached_scalars={sid: kv}, wipe_units=False
-                        )
-                        await alloc.release(lease)
-                    else:
-                        active.append(lease)
-                except _SETUP_ACQUIRE_ERRORS:
-                    continue
-        wt: list[asyncio.Task[ResourceLease]] = []
-        for up_id, sid in (("slot", "kv"), ("aux", "aux_kv"), ("p3", "p3_kv")):
-            if rng.random() < 0.7:
-                wt.append(
-                    asyncio.create_task(
-                        alloc.acquire(
-                            AllocationRequest(
-                                requester=f"h_{up_id}",
-                                scheduling_class=SchedulingClass.WORKER,
-                                base_priority=30,
-                                unit_demands=(
-                                    UnitDemand(up_id, pinned_unit=rng.choice([None, 0, 1, 2])),
-                                ),
-                                scalar_demands=(
-                                    ScalarDemand(
-                                        sid,
-                                        min_units=rng.choice([3000, 4000, 5000]),
-                                        desired_units=5000,
-                                    ),
-                                ),
-                                preempt_lower_priority=False,
-                                timeout_sec=0.2,
-                                track_task_ownership=False,
-                            )
-                        )
-                    )
-                )
-        await asyncio.sleep(0.002)
-        for w in alloc._waiters:
-            w.enqueued_at_mono -= 100.0
-        if alloc._waiters:
-            tested += 1
-            eff_now = alloc._waiters[0].enqueued_at_mono + 100.0
-            uds = {
-                up: UnitDemand(
-                    up, pinned_unit=rng.choice([None, None, 0, 1]), reuse_eligible=lambda _: True
-                )
-                for up in ("slot", "aux", "p3")
-            }
-            sds = (
-                ScalarDemand("kv", min_units=1000, desired_units=1000),
-                ScalarDemand("aux_kv", min_units=1000, desired_units=1000),
-                ScalarDemand("p3_kv", min_units=1000, desired_units=1000),
-            )
-            outcomes = {
-                alloc._evaluate_immediate_plan(
-                    AllocationRequest(
-                        requester="p",
-                        scheduling_class=SchedulingClass.EXECUTIVE,
-                        base_priority=20,
-                        unit_demands=tuple(uds[k] for k in perm),
-                        scalar_demands=sds,
-                        preempt_lower_priority=False,
-                    ),
-                    higher_waiters=alloc._waiters,
-                    now_mono=eff_now,
-                )
-                is not None
-                for perm in itertools.permutations(("slot", "aux", "p3"))
-            }
-            assert len(outcomes) == 1, f"Trial {trial}: asymmetric 3-pool warm outcomes"
-        await _cleanup_tasks_and_leases(alloc, wt, active)
-    assert tested >= 50

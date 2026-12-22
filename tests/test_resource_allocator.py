@@ -115,7 +115,6 @@ def _make_standard_allocator(
     *,
     slots: int = 3,
     kv_cap: int = 24576,
-    vram_cap: int | None = None,
     hooks: _MockLifecycleHooks | None = None,
     proven_inplace_peak_bound: bool = True,
     max_queue_depth: int = 32,
@@ -149,15 +148,6 @@ def _make_standard_allocator(
             proven_inplace_peak_bound=proven_inplace_peak_bound,
         )
     )
-    if vram_cap is not None:
-        alloc.register_scalar_pool(
-            ScalarPoolSpec(
-                resource_id="vram",
-                capacity=vram_cap,
-                unit_name="mib",
-                reserves=(ClassReserve(SchedulingClass.PERCEPTION, 512),),
-            )
-        )
     return alloc
 
 
@@ -166,47 +156,46 @@ def _make_standard_allocator(
 # ---------------------------------------------------------------------------
 
 
-async def test_multi_pool_atomic_all_or_nothing_no_partial_hold() -> None:
-    alloc = _make_standard_allocator(slots=3, kv_cap=24576, vram_cap=4096)
+async def test_slot_and_kv_atomic_all_or_nothing_no_partial_hold() -> None:
+    alloc = _make_standard_allocator(slots=3, kv_cap=24576)
 
-    # Hold 3,000 MiB VRAM with an uncoupled non-preemptible lease -> 1,096 MiB left
-    vram_holder = await alloc.acquire(
+    # A non-preemptible EXECUTIVE holds slot + 14,000 KV: 24,576 - 14,000 - 2,560 (PERCEPTION
+    # reserve) = 8,016 KV remain for EXECUTIVE, although two slots are free.
+    holder = await alloc.acquire(
         AllocationRequest(
-            requester="vision_adapter",
-            scheduling_class=SchedulingClass.PERCEPTION,
-            base_priority=10,
-            scalar_demands=(ScalarDemand("vram", 3000, 3000),),
+            requester="exec_holder",
+            scheduling_class=SchedulingClass.EXECUTIVE,
+            base_priority=20,
+            unit_demands=(UnitDemand("slot", pinned_unit=0),),
+            scalar_demands=(ScalarDemand("kv", 14000, 14000),),
             preempt_policy="non_preemptible",
         )
     )
 
-    # Request needing BOTH slot + kv + 2000 MiB VRAM must queue holding ZERO slots and ZERO kv!
+    # A request needing a slot AND 12,000 KV must queue holding ZERO slots and ZERO extra KV!
     blocked = asyncio.create_task(
         alloc.acquire(
             AllocationRequest(
-                requester="exec_vram",
+                requester="exec_big",
                 scheduling_class=SchedulingClass.EXECUTIVE,
                 base_priority=20,
                 unit_demands=(UnitDemand("slot"),),
-                scalar_demands=(
-                    ScalarDemand("kv", 4000, 8000),
-                    ScalarDemand("vram", 2000, 2000),
-                ),
+                scalar_demands=(ScalarDemand("kv", 12000, 16000),),
             )
         )
     )
     await _yield_loop()
     assert not blocked.done()
     snap = alloc.snapshot_state()
-    assert snap["scalar_pools"]["kv"]["total_charged"] == 0
-    assert all(u["state"] == "available" for u in snap["unit_pools"]["slot"]["units"].values())
+    assert snap["scalar_pools"]["kv"]["total_charged"] == 14000
+    units = snap["unit_pools"]["slot"]["units"]
+    assert [units[str(u)]["state"] for u in (1, 2)] == ["available", "available"]
 
-    # Releasing vram_holder admits the full 3-pool vector atomically!
-    await alloc.release(vram_holder)
+    # Releasing the holder admits slot + KV together.
+    await alloc.release(holder)
     lease = await asyncio.wait_for(blocked, timeout=1.0)
     assert lease.assigned_unit("slot") in (0, 1, 2)
-    assert lease.granted_scalar("kv") == 8000
-    assert lease.granted_scalar("vram") == 2000
+    assert lease.granted_scalar("kv") == 16000
     await alloc.release(lease)
 
 
@@ -225,34 +214,41 @@ async def test_upfront_feasibility_and_task_anti_nesting_guards() -> None:
             )
         )
 
-    # Unknown pool, duplicate demand, invalid pinned unit, invalid count != 1
-    with pytest.raises(InfeasibleResourceDemandError):
-        await alloc.acquire(
+    # A request is exactly one unit plus its coupled scalar pool
+    for units, scalars in (
+        ((), (ScalarDemand("kv", 100, 100),)),
+        ((UnitDemand("slot"),), ()),
+        ((UnitDemand("slot"),), (ScalarDemand("kv", 100, 100), ScalarDemand("kv", 100, 100))),
+    ):
+        with pytest.raises(ValueError, match="exactly one UnitDemand and one ScalarDemand"):
             AllocationRequest(
-                requester="bad",
+                requester="bad_shape",
                 scheduling_class=SchedulingClass.EXECUTIVE,
                 base_priority=20,
-                scalar_demands=(ScalarDemand("nonexistent", 10, 10),),
+                unit_demands=units,
+                scalar_demands=scalars,
             )
-        )
-    with pytest.raises(InfeasibleResourceDemandError):
-        await alloc.acquire(
-            AllocationRequest(
-                requester="dup",
-                scheduling_class=SchedulingClass.EXECUTIVE,
-                base_priority=20,
-                scalar_demands=(ScalarDemand("kv", 100, 100), ScalarDemand("kv", 100, 100)),
+    alloc.register_scalar_pool(ScalarPoolSpec(resource_id="vram", capacity=4096))
+    with pytest.raises(ValueError, match="needs a coupled_scalar_pool"):
+        alloc.register_unit_pool(UnitPoolSpec(resource_id="gate", unit_ids=(0,)))
+
+    # Unknown or uncoupled scalar pool, unknown unit pool, invalid pinned unit, count != 1
+    for unit_pool, scalar_pool, pin in (
+        ("slot", "nonexistent", None),
+        ("slot", "vram", None),
+        ("nonexistent", "kv", None),
+        ("slot", "kv", 99),
+    ):
+        with pytest.raises(InfeasibleResourceDemandError):
+            await alloc.acquire(
+                AllocationRequest(
+                    requester="bad",
+                    scheduling_class=SchedulingClass.EXECUTIVE,
+                    base_priority=20,
+                    unit_demands=(UnitDemand(unit_pool, pinned_unit=pin),),
+                    scalar_demands=(ScalarDemand(scalar_pool, 10, 10),),
+                )
             )
-        )
-    with pytest.raises(InfeasibleResourceDemandError):
-        await alloc.acquire(
-            AllocationRequest(
-                requester="bad_pin",
-                scheduling_class=SchedulingClass.EXECUTIVE,
-                base_priority=20,
-                unit_demands=(UnitDemand("slot", pinned_unit=99),),
-            )
-        )
     with pytest.raises(ValueError, match="count must be 1"):
         UnitDemand("slot", count=2)
 
@@ -1067,21 +1063,18 @@ async def test_telemetry_honors_capture_policy_no_store_flag() -> None:
 
 async def test_randomized_allocator_state_machine_conservation_and_no_leaks() -> None:
     """
-    Randomized concurrent stress test over `(slot + kv + vram)` verifying on EVERY step:
+    Randomized concurrent stress test over `(slot + kv)` verifying on EVERY step:
     - Total charged obligations never exceed pool capacity (`C1`, `P2-C2`)
     - Active leases hold disjoint units
     - Zero leaked leases or background tasks after drain + shutdown.
     """
     rng = random.Random(20261221)
     hooks = _MockLifecycleHooks(evict_result=True, confirm_result=True)
-    alloc = _make_standard_allocator(
-        slots=4, kv_cap=24576, vram_cap=8192, hooks=hooks, max_queue_depth=64
-    )
+    alloc = _make_standard_allocator(slots=4, kv_cap=24576, hooks=hooks, max_queue_depth=64)
 
     def _assert_invariants() -> None:
         snap = alloc.snapshot_state()
         assert snap["scalar_pools"]["kv"]["total_charged"] <= 24576
-        assert snap["scalar_pools"]["vram"]["total_charged"] <= 8192
         active_unit_ids: list[UnitId] = []
         for l_obj in alloc.active_leases.values():
             uid = l_obj.assigned_unit("slot")
@@ -1089,16 +1082,16 @@ async def test_randomized_allocator_state_machine_conservation_and_no_leaks() ->
             active_unit_ids.append(uid)
 
     profiles = [
-        (SchedulingClass.PERCEPTION, 10, "non_preemptible", 1024, 2560, 256),
-        (SchedulingClass.EXECUTIVE, 18, "non_preemptible", 3000, 9000, 512),
-        (SchedulingClass.EXECUTIVE, 20, "non_preemptible", 3000, 12000, 512),
-        (SchedulingClass.EXECUTIVE, 22, "non_preemptible", 3000, 8000, 512),
-        (SchedulingClass.WORKER, 30, "graceful_yield", 3500, 12000, 1024),
-        (SchedulingClass.CONSOLIDATION, 40, "hard_abort", 2048, 8000, 512),
+        (SchedulingClass.PERCEPTION, 10, "non_preemptible", 1024, 2560),
+        (SchedulingClass.EXECUTIVE, 18, "non_preemptible", 3000, 9000),
+        (SchedulingClass.EXECUTIVE, 20, "non_preemptible", 3000, 12000),
+        (SchedulingClass.EXECUTIVE, 22, "non_preemptible", 3000, 8000),
+        (SchedulingClass.WORKER, 30, "graceful_yield", 3500, 12000),
+        (SchedulingClass.CONSOLIDATION, 40, "hard_abort", 2048, 8000),
     ]
 
     async def _one_op(idx: int) -> None:
-        cls, prio, ppol, min_kv, max_kv, vram_u = rng.choice(profiles)
+        cls, prio, ppol, min_kv, max_kv = rng.choice(profiles)
         pref = "prefer_full" if rng.random() < 0.25 else "prefer_elastic"
         scope = frozenset({f"stream:s{idx % 3}"})
         abort_ev = asyncio.Event()
@@ -1107,10 +1100,7 @@ async def test_randomized_allocator_state_machine_conservation_and_no_leaks() ->
             scheduling_class=cls,
             base_priority=prio,
             unit_demands=(UnitDemand("slot", affinity_key=f"{cls.name.lower()}:s{idx % 3}"),),
-            scalar_demands=(
-                ScalarDemand("kv", min_kv, rng.randint(min_kv, max_kv)),
-                ScalarDemand("vram", vram_u, vram_u),
-            ),
+            scalar_demands=(ScalarDemand("kv", min_kv, rng.randint(min_kv, max_kv)),),
             preempt_policy=ppol,  # type: ignore[arg-type]
             allocation_preference=pref,  # type: ignore[arg-type]
             drain_grace_ms=rng.choice([0.0, 2.0, 5.0]),
@@ -1161,13 +1151,10 @@ async def test_randomized_allocator_state_machine_conservation_and_no_leaks() ->
     assert snap_end["active_lease_count"] == 0
     assert snap_end["queue_depth"] == 0
     assert snap_end["scalar_pools"]["kv"]["total_charged"] == 0
-    assert snap_end["scalar_pools"]["vram"]["total_charged"] == 0
     await alloc.aclose()
 
 
-async def test_cancel_during_release_stale_evict_callback_shrink_and_whole_vector_prefer_full() -> (
-    None
-):
+async def test_cancel_during_release_stale_evict_callback_and_shrink() -> None:
     # 1. CancelledError during release confirmation -> conservative quarantine (`C1`)
     confirm_gate = asyncio.Event()
     hooks = _MockLifecycleHooks(confirm_gate=confirm_gate, evict_result=True)
@@ -1233,7 +1220,7 @@ async def test_cancel_during_release_stale_evict_callback_shrink_and_whole_vecto
     await alloc2.release(l_new)
 
     # 3. shrink_scalar respects min_occupied_floor and wakes waiting requests (`C1`)
-    alloc3 = _make_standard_allocator(slots=3, kv_cap=24576, vram_cap=4096)
+    alloc3 = _make_standard_allocator(slots=3, kv_cap=24576)
     l_big = await _acquire_as_actor(
         alloc3,
         AllocationRequest(
@@ -1266,54 +1253,6 @@ async def test_cancel_during_release_stale_evict_callback_shrink_and_whole_vecto
     await alloc3.release(l_w)
     await alloc3.release(l_big)
 
-    # 4. PREFER_FULL MUST NOT preempt hard_abort victim if another pool blocks desired_units (`H3`)
-    # VRAM non-preemptible holder takes 3000/4096 (leaving 1096 VRAM, so desired VRAM=2000 is infeasible)
-    v_hold = await _acquire_as_actor(
-        alloc3,
-        AllocationRequest(
-            requester="vram_fixed",
-            scheduling_class=SchedulingClass.PERCEPTION,
-            base_priority=10,
-            scalar_demands=(ScalarDemand("vram", 3000, 3000),),
-            preempt_policy="non_preemptible",
-        ),
-    )
-    cons_kv = await _acquire_as_actor(
-        alloc3,
-        AllocationRequest(
-            requester="cons_kv",
-            scheduling_class=SchedulingClass.CONSOLIDATION,
-            base_priority=40,
-            unit_demands=(UnitDemand("slot", pinned_unit=2),),
-            scalar_demands=(ScalarDemand("kv", 14000, 14000),),
-            preempt_policy="hard_abort",
-        ),
-    )
-    # Exec wants prefer_full with kv=[4000, 16000], vram=[512, 2000].
-    # Even if cons_kv is preempted, vram desired=2000 cannot be reached because v_hold is non_preemptible!
-    # So Exec MUST co-schedule elastically WITHOUT preempting cons_kv!
-    ex_pf = await _acquire_as_actor(
-        alloc3,
-        AllocationRequest(
-            requester="exec_whole_vector",
-            scheduling_class=SchedulingClass.EXECUTIVE,
-            base_priority=20,
-            unit_demands=(UnitDemand("slot"),),
-            scalar_demands=(
-                ScalarDemand("kv", 4000, 16000),
-                ScalarDemand("vram", 512, 2000),
-            ),
-            allocation_preference="prefer_full",
-        ),
-    )
-    assert not cons_kv.preempt_event.is_set()
-    assert ex_pf.granted_scalar("kv") == 8016
-    assert (
-        ex_pf.granted_scalar("vram") == 1096
-    )  # 4096 - 3000 (v_hold satisfies PERCEPTION reserve!)
-    await alloc3.release(ex_pf)
-    await alloc3.release(cons_kv)
-    await alloc3.release(v_hold)
     await alloc.aclose()
     await alloc2.aclose()
     await alloc3.aclose()

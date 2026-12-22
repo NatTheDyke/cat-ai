@@ -121,7 +121,7 @@ def _make_single_slot_allocator(
 
 async def test_aud01_path_a_unstarted_rollback_evicts_invalidated_cached_snapshot() -> None:
     hooks = _RecordingHooks()
-    alloc = _make_single_slot_allocator(hooks, units=(0,), capacity=10000)
+    alloc = _make_single_slot_allocator(hooks, units=(0, 1), capacity=10000)
 
     # Seed slot 0 with cached secret KV
     l1 = await alloc.acquire(
@@ -139,11 +139,12 @@ async def test_aud01_path_a_unstarted_rollback_evicts_invalidated_cached_snapsho
     await alloc.release(l1)
     assert alloc.snapshot_state()["unit_pools"]["slot"]["units"]["0"]["state"] == "cached"
 
-    # Occupy KV with an uncoupled lease so a waiter queues, then grant it synchronously onto slot 0
+    # Occupy KV from slot 1 so a waiter queues, then grant it synchronously onto slot 0
     blocker = await alloc.acquire(
         AllocationRequest(
             scheduling_class=SchedulingClass.EXECUTIVE,
             base_priority=20,
+            unit_demands=(UnitDemand(resource_id="slot", pinned_unit=1),),
             scalar_demands=(ScalarDemand(resource_id="kv", min_units=8500, desired_units=8500),),
             requester="blocker",
         )
@@ -667,80 +668,35 @@ async def test_aud04a_cross_epoch_release_never_erases_new_epoch_slot() -> None:
             await rel_task
 
 
-async def test_aud04b_late_race_evict_cancellation_quarantines_cleanly() -> None:
+async def test_aud04b_release_erase_cancellation_quarantines_cleanly() -> None:
+    """Cancelling a release while it awaits the backend erase must quarantine the slot (the
+    erase may or may not have happened) without wedging it in `"releasing"` or leaking the lease
+    or its task ownership. (With one unit per lease, the multi-unit late-race sweep this test
+    originally drove cannot occur.)"""
     evict_started = asyncio.Event()
     evict_gate = asyncio.Event()
-    hooks1 = _RecordingHooks()
-    hooks2 = _RecordingHooks(evict_gate=evict_gate, evict_started=evict_started)
-
-    alloc = PriorityResourceAllocator()
-    alloc.register_scalar_pool(ScalarPoolSpec(resource_id="kv1", capacity=10000))
-    alloc.register_scalar_pool(ScalarPoolSpec(resource_id="kv2", capacity=10000))
-    alloc.register_unit_pool(
-        UnitPoolSpec(
-            resource_id="slot1",
-            unit_ids=(0,),
-            coupled_scalar_pool="kv1",
-            hooks=hooks1,
-            backend_id="b1",
-        )
-    )
-    alloc.register_unit_pool(
-        UnitPoolSpec(
-            resource_id="slot2",
-            unit_ids=(0,),
-            coupled_scalar_pool="kv2",
-            hooks=hooks2,
-            backend_id="b2",
-        )
-    )
-
-    # Trigger scope invalidation during pool-1's erase so pool-2 hits the late-race erase branch
-    orig_evict1 = hooks1.evict_cached_unit
-
-    async def _evict1_and_invalidate(
-        unit_id: Any, *, timeout_sec: float, backend_epoch: int
-    ) -> tuple[bool, float]:
-        res = await orig_evict1(unit_id, timeout_sec=timeout_sec, backend_epoch=backend_epoch)
-        alloc.invalidate_scopes(scope_tags=frozenset({"s:late"}), evict_cached=False)
-        return res
-
-    hooks1.evict_cached_unit = _evict1_and_invalidate  # type: ignore[method-assign]
-
+    hooks = _RecordingHooks(evict_gate=evict_gate, evict_started=evict_started)
+    alloc = _make_single_slot_allocator(hooks, units=(0,), capacity=10000)
     lease = await alloc.acquire(
         AllocationRequest(
             scheduling_class=SchedulingClass.EXECUTIVE,
             base_priority=20,
-            unit_demands=(
-                UnitDemand(resource_id="slot1", preferred_unit=0),
-                UnitDemand(resource_id="slot2", preferred_unit=0),
-            ),
-            scalar_demands=(
-                ScalarDemand(resource_id="kv1", min_units=1000, desired_units=1000),
-                ScalarDemand(resource_id="kv2", min_units=1000, desired_units=1000),
-            ),
+            unit_demands=(UnitDemand(resource_id="slot", preferred_unit=0),),
+            scalar_demands=(ScalarDemand(resource_id="kv", min_units=1000, desired_units=1000),),
             scope_tags=frozenset({"s:late"}),
-            requester="multi_pool",
+            requester="wiping_release",
         )
     )
     lease.mark_active()
-    # Pool 1 wipes (triggering invalidation mid-release), pool 2 wanted to cache -> hits late-race erase
-    lease.set_release_disposition(
-        aborted=False,
-        cached_scalars={"kv2": 500},
-        wipe_units=False,
-    )
-
+    lease.set_release_disposition(aborted=False, wipe_units=True)
     rel_task = asyncio.create_task(alloc.release(lease))
     await asyncio.wait_for(evict_started.wait(), timeout=2.0)
     rel_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await rel_task
-
-    # Must NOT wedge in "releasing" or leak active leases / task ownership!
     snap = alloc.snapshot_state()
-    assert snap["unit_pools"]["slot2"]["units"]["0"]["state"] == "quarantined"
-    assert snap["unit_pools"]["slot2"]["units"]["0"]["ambiguous_remote_op"] is True
+    assert snap["unit_pools"]["slot"]["units"]["0"]["state"] == "quarantined"
+    assert snap["unit_pools"]["slot"]["units"]["0"]["ambiguous_remote_op"] is True
     assert snap["active_lease_count"] == 0
     assert not alloc._task_owned_leases
 

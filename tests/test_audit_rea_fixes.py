@@ -66,67 +66,6 @@ class _Hooks:
         return True, True
 
 
-# ---------------------------------------------------------------------------
-# REA-01: Multi-unit late-race invalidation & unstarted relabeling
-# ---------------------------------------------------------------------------
-
-
-async def test_rea01_multi_unit_late_race_invalidation_erases_earlier_cached_unit() -> None:
-    alloc = PriorityResourceAllocator()
-    h1 = _Hooks()
-
-    def _invalidate_during_h2(_uid: Any, _ep: int) -> None:
-        alloc.invalidate_scopes(scope_tags=frozenset({"src:secret"}), evict_cached=True)
-
-    h2 = _Hooks(on_evict=_invalidate_during_h2)
-    alloc.register_scalar_pool(ScalarPoolSpec(resource_id="kv1", capacity=10000))
-    alloc.register_scalar_pool(ScalarPoolSpec(resource_id="kv2", capacity=10000))
-    alloc.register_unit_pool(
-        UnitPoolSpec(
-            resource_id="s1",
-            unit_ids=(0,),
-            coupled_scalar_pool="kv1",
-            hooks=h1,
-            backend_id="b1",
-        )
-    )
-    alloc.register_unit_pool(
-        UnitPoolSpec(
-            resource_id="s2",
-            unit_ids=(0,),
-            coupled_scalar_pool="kv2",
-            hooks=h2,
-            backend_id="b2",
-        )
-    )
-
-    lease = await alloc.acquire(
-        AllocationRequest(
-            scheduling_class=SchedulingClass.EXECUTIVE,
-            base_priority=20,
-            unit_demands=(
-                UnitDemand(resource_id="s1", preferred_unit=0),
-                UnitDemand(resource_id="s2", preferred_unit=0),
-            ),
-            scalar_demands=(
-                ScalarDemand(resource_id="kv1", min_units=1000, desired_units=1000),
-                ScalarDemand(resource_id="kv2", min_units=1000, desired_units=1000),
-            ),
-            scope_tags=frozenset({"src:secret"}),
-            requester="multi",
-        )
-    )
-    lease.mark_active()
-    lease.set_release_disposition(aborted=False, cached_scalars={"kv1": 500}, wipe_units=False)
-    await alloc.release(lease)
-
-    snap = alloc.snapshot_state()
-    assert h2.evict_calls == [(0, 1)]
-    assert h1.evict_calls == [(0, 1)]
-    assert snap["unit_pools"]["s1"]["units"]["0"]["state"] == "available"
-    assert snap["unit_pools"]["s2"]["units"]["0"]["state"] == "available"
-
-
 async def test_rea01_unstarted_release_cannot_relabel_invalidated_prior_cache() -> None:
     hooks = _Hooks()
     alloc = PriorityResourceAllocator()

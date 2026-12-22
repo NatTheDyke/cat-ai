@@ -829,7 +829,7 @@ async def test_rea3_05_unpinned_and_scalar_reclaim_skip_reserve_bound_higher_cla
 # ---------------------------------------------------------------------------
 
 
-async def test_rea3_06_multi_backend_slot_epoch_stamp_and_grace_fire_abort_guard() -> None:
+async def test_rea3_06_per_backend_slot_epoch_stamp_and_grace_fire_abort_guard() -> None:
     alloc = _make_alloc(
         scalar_pools=[
             ScalarPoolSpec(resource_id="s1", capacity=5000),
@@ -852,23 +852,24 @@ async def test_rea3_06_multi_backend_slot_epoch_stamp_and_grace_fire_abort_guard
     )
     alloc.handle_backend_restart(backend_id="backend_a")  # a=2, b=1
 
-    lease = await alloc.acquire(
-        AllocationRequest(
-            requester="mb",
-            scheduling_class=SchedulingClass.EXECUTIVE,
-            base_priority=20,
-            unit_demands=(UnitDemand("u1", pinned_unit=0), UnitDemand("u2", pinned_unit=0)),
-            scalar_demands=(
-                ScalarDemand("s1", min_units=1000, desired_units=1000),
-                ScalarDemand("s2", min_units=1000, desired_units=1000),
-            ),
-            track_task_ownership=False,
+    leases = [
+        await alloc.acquire(
+            AllocationRequest(
+                requester=f"mb_{up}",
+                scheduling_class=SchedulingClass.EXECUTIVE,
+                base_priority=20,
+                unit_demands=(UnitDemand(up, pinned_unit=0),),
+                scalar_demands=(ScalarDemand(sp, min_units=1000, desired_units=1000),),
+                track_task_ownership=False,
+            )
         )
-    )
+        for up, sp in (("u1", "s1"), ("u2", "s2"))
+    ]
     snap = alloc.snapshot_state()["unit_pools"]
     assert snap["u1"]["units"]["0"]["backend_epoch"] == 2
     assert snap["u2"]["units"]["0"]["backend_epoch"] == 1
-    await alloc.release(lease)
+    for lease in leases:
+        await alloc.release(lease)
 
     # Grace-fire guard: if waiter's deadline expires (or abort/invalidation occurs) before
     # _grace_fire runs, _grace_fire MUST remove waiter without signaling SCHEDULER_PREEMPT!
