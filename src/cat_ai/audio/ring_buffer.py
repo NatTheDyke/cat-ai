@@ -343,6 +343,7 @@ class BoundedPlaybackRingBuffer:
         max_buffered_ms: int = 4000,
         initial_epoch: int = 1,
         clock_mono: Callable[[], float] | None = None,
+        event_wakeup: CoalescedWakeup | None = None,
     ) -> None:
         if sample_rate_hz <= 0:
             raise ValueError("sample_rate_hz must be positive")
@@ -352,6 +353,8 @@ class BoundedPlaybackRingBuffer:
         self._max_segments = int(max_segments)
         self._max_buffered_samples = int((self._sample_rate_hz * max_buffered_ms) // 1000)
         self._clock_mono = clock_mono
+        self._event_wakeup: CoalescedWakeup | None = event_wakeup
+        self._first_audible_mono_by_playback: dict[UUID, float] = {}
 
         # Atomic-style callback-readable epoch & ducking controls (lock-free read/write)
         self._active_epoch: int = int(initial_epoch)
@@ -434,6 +437,20 @@ class BoundedPlaybackRingBuffer:
             )
             total_samples = queued_live + rem_cur
         return (total_samples * 1000.0) / self._sample_rate_hz
+
+    def set_event_wakeup(self, wakeup: CoalescedWakeup | None) -> None:
+        """Attach or detach a coalesced wakeup signaled when playback completion events arrive."""
+        self._event_wakeup = wakeup
+
+    def pop_first_audible_mono(self, playback_id: UUID) -> float | None:
+        """Return and clear the monotonic timestamp of the first audible block for `playback_id`."""
+        with self._lock:
+            return self._first_audible_mono_by_playback.pop(playback_id, None)
+
+    def _notify_event_wakeup(self) -> None:
+        w = self._event_wakeup
+        if w is not None:
+            w.notify_from_callback()
 
     def set_duck_gain(self, gain: float) -> None:
         """Set playback gain in `[0.0, 1.0]` for two-stage barge-in ducking (lock-free)."""
@@ -558,6 +575,7 @@ class BoundedPlaybackRingBuffer:
                 reason=reason,
             )
         )
+        self._notify_event_wakeup()
 
     def read_for_device_callback(self, n_samples: int) -> tuple[bytes, bool]:
         """
@@ -645,6 +663,14 @@ class BoundedPlaybackRingBuffer:
                     )
                     if gain > 0.0 and any(chunk_out):
                         has_audible = True
+                        if seg.playback_id not in self._first_audible_mono_by_playback:
+                            self._first_audible_mono_by_playback[seg.playback_id] = self._now_mono()
+                            while (
+                                len(self._first_audible_mono_by_playback)
+                                > self._max_completed_history
+                            ):
+                                first_key = next(iter(self._first_audible_mono_by_playback))
+                                self._first_audible_mono_by_playback.pop(first_key, None)
 
                 if self._current_offset_bytes >= len(seg.pcm16):
                     finished = seg

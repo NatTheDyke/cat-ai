@@ -69,6 +69,20 @@ class AudioIngressVerifier:
             self._pending.pop(tok, None)
         return len(to_remove)
 
+    def revoke_voiceprint(self, voiceprint_id: str) -> int:
+        """Purge any pending unconsumed attestations referencing a revoked `voiceprint_id` (case-insensitive)."""
+        target = voiceprint_id.strip().lower()
+        if not target:
+            return 0
+        to_remove = [
+            tok
+            for tok, att in self._pending.items()
+            if att.voiceprint_id is not None and att.voiceprint_id.strip().lower() == target
+        ]
+        for tok in to_remove:
+            self._pending.pop(tok, None)
+        return len(to_remove)
+
     def is_session_active(self, adapter_session_id: str) -> bool:
         return adapter_session_id in self._active_sessions
 

@@ -1,4 +1,4 @@
-"""Phase 3.3 Local Audio Pipeline — Real-time device seam, SPSC rings, VAD, and AEC gate."""
+"""Phase 3.3 Local Audio Pipeline — Real-time device seam, engines, enrollment, and room adapter."""
 
 from cat_ai.audio.aec_gate import (
     AecController,
@@ -18,6 +18,30 @@ from cat_ai.audio.devices import (
     make_silence_pcm16,
     make_sine_pcm16,
 )
+from cat_ai.audio.engines import (
+    FasterWhisperSttEngine,
+    KokoroTtsEngine,
+    MockSpeakerVerifier,
+    MockSttEngine,
+    MockTtsEngine,
+    PiperTtsEngine,
+    SpeakerMatchResult,
+    SpeakerVerifier,
+    SpectralSpeakerVerifier,
+    SttEngine,
+    SttSegment,
+    SttTranscript,
+    TtsEngine,
+    evaluate_silence_artifact,
+    split_sentences,
+)
+from cat_ai.audio.enrollment import (
+    VoiceTemplate,
+    VoiceTemplateStore,
+    load_wav_as_16k_mono_pcm16,
+    normalize_embedding,
+)
+from cat_ai.audio.output_sink import AudioOutputSink
 from cat_ai.audio.realtime_seam import RealtimeAudioSeam
 from cat_ai.audio.resampler import FramedPcmChunk, PcmFrameNormalizer, resample_pcm16_mono
 from cat_ai.audio.ring_buffer import (
@@ -26,6 +50,7 @@ from cat_ai.audio.ring_buffer import (
     CoalescedWakeup,
     SpscPcmRingBuffer,
 )
+from cat_ai.audio.room_adapter import AudioRoomAdapter
 from cat_ai.audio.types import (
     AecProbeResult,
     AudioLatencyMetrics,
@@ -52,6 +77,8 @@ __all__ = [
     "AudioClock",
     "AudioLatencyMetrics",
     "AudioOutputDevice",
+    "AudioOutputSink",
+    "AudioRoomAdapter",
     "BargeInAction",
     "BoundedPlaybackRingBuffer",
     "CaptureReadResult",
@@ -63,21 +90,40 @@ __all__ = [
     "FakeAudioCaptureDevice",
     "FakeAudioClock",
     "FakeAudioOutputDevice",
+    "FasterWhisperSttEngine",
     "FramedPcmChunk",
+    "KokoroTtsEngine",
     "ListeningMode",
+    "MockSpeakerVerifier",
+    "MockSttEngine",
+    "MockTtsEngine",
     "PcmFrameNormalizer",
+    "PiperTtsEngine",
     "PlaybackCompletionEvent",
     "PlaybackSegment",
     "RealtimeAudioSeam",
     "SileroOnnxVadEngine",
+    "SpeakerMatchResult",
+    "SpeakerVerifier",
+    "SpectralSpeakerVerifier",
     "SpscPcmRingBuffer",
+    "SttEngine",
+    "SttSegment",
+    "SttTranscript",
     "SystemAudioClock",
+    "TtsEngine",
     "UtteranceEndpointer",
     "UtteranceSession",
     "VadEngine",
+    "VoiceTemplate",
+    "VoiceTemplateStore",
     "build_synthetic_probe_result",
+    "evaluate_silence_artifact",
+    "load_wav_as_16k_mono_pcm16",
     "make_silence_pcm16",
     "make_sine_pcm16",
     "measure_echo_rejection_db",
+    "normalize_embedding",
     "resample_pcm16_mono",
+    "split_sentences",
 ]

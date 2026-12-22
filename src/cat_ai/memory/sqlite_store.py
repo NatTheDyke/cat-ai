@@ -1391,6 +1391,32 @@ class SqliteCognitiveStore:
             )
         return ident_id
 
+    async def delete_identity(
+        self,
+        *,
+        channel: str,
+        external_id: str | None = None,
+        person_id: str | None = None,
+    ) -> int:
+        """Delete channel identity bindings (e.g. revoking a local_audio voiceprint)."""
+        if external_id is None and person_id is None:
+            raise ValueError("Must specify at least one of external_id or person_id")
+        clauses = ["channel = ?"]
+        params: list[Any] = [channel]
+        if external_id is not None:
+            clauses.append("lower(external_id) = lower(?)")
+            params.append(external_id)
+        if person_id is not None:
+            clauses.append("person_id = ?")
+            params.append(person_id)
+        where_sql = " AND ".join(clauses)
+        async with self.transaction() as conn:
+            cur = await conn.execute(
+                f"DELETE FROM person_identities WHERE {where_sql}",
+                tuple(params),
+            )
+            return int(cur.rowcount or 0)
+
     async def get_person(self, person_id: str) -> PersonRecord | None:
         async with self.read_conn.execute(
             """

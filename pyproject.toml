@@ -30,6 +30,7 @@ dev = [
 cat-ai-probes = "cat_ai.probes.runner:cli_main"
 cat-ai-eval = "cat_ai.eval.harness:cli_main"
 cat-ai-sim = "cat_ai.sensory.text_sim:cli_main"
+cat-ai-voice-enroll = "cat_ai.audio.enrollment:cli_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cat_ai"]
