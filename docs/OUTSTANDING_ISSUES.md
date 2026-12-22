@@ -985,4 +985,21 @@ Run by a new independent read-only auditor against `337ffd4`.
 | `REA12-04` | Low | `_evaluate_immediate_plan()` only scanned `pending_uds[ud_idx + 1:]` for `later_pinned_warm` and gated loop continuation on `constraints_satisfied`, missing joint `pinned + unpinned` warm exclusions. | Generalized tentative later-warm fallback across `(*pending_uds[ud_idx + 1 :], *deferred_uds)` for both pinned and unpinned warm pools (exact final validation post-loop) and continued deferred passes whenever `made_progress` is True. Regression: `test_rea12_04_*`. |
 | `REA12-05` | Low | `test_rea11_03` ran `gc.collect()` without warming up CPython's Task freelist or yielding an event-loop tick, so `id(task)` did not recycle in isolated runs. | Added 30-task freelist warmup + `await asyncio.sleep(0)` before `gc.collect()` and asserted `len(seen_task_ids) < 50` in `tests/test_audit_rea11_fixes.py`. |
 
-All regressions in `tests/test_audit_rea12_fixes.py` (11 test cases). Pending Fresh-Eyes Re-Audit 13.
+All regressions in `tests/test_audit_rea12_fixes.py` (11 test cases).
+
+### 8.13 Fresh-Eyes Re-Audit 13 (`a1e2400..04e5637`) — December 22, 2026
+
+Run by a new independent read-only auditor against `04e5637`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 4 Medium (invariant-touching) · 0 Medium (hygiene) · 1 Low`.
+**Closed:** `REA12-01`, `REA12-02`, `REA12-03`, `REA12-04`, `REA12-05` (all 11 `REA12` tests + upgraded `test_rea11_03` verified non-trivial against `337ffd4`/`7b0d482`); `1040 passed` (`-W error`), `0` safety/pin/`REA4-02` breaches across 600+ fuzz trials, `0` formatting drift, and `0` `GEMINI.md` boundary violations.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA13-01` | Medium (invariant) | `_cache_is_reserve_bound()` unconditionally dropped reserve-bound higher-class idle caches even when needed for physical `has_usable` unit availability outside `post_reserved_pinned`, causing spurious `hard_abort` of active `EXECUTIVE` leases (`H3`). | Included reserve-bound higher-class idle caches on demanded unpinned pools as a secondary physical-unit escape hatch (`rb_rank = 1`, tried after non-reserve-bound caches and pruned first if unused). Regression: `test_rea13_01_*`. |
+| `REA13-02` | Medium (invariant) | Monolithic multi-pool `cache_tiers[1]` bundled soft-pinned caches from unrelated pools, and single-pass pruning left unneeded secondary-pool active `EXECUTIVE` preemptions (`H3`). | Replaced monolithic tiers with per-combo `_combo_cache_tiers()` filtered via exact `combo_pins` (`caller_preempt_policies=frozenset()`, `exclude_leases=full_v`) and fixed-point whole-plan backward pruning (`while changed:`). Regression: `test_rea13_02_*`. |
+| `REA13-03` | Medium (invariant) | `_req_has_unsatisfied_reserve_for_unit_pool()` and `_lease_preemptible_by_caller()` treated caches/leases locked by higher/equal-class waiter pins as caller-evictable/preemptible, causing total starvation in single-pool `B2` and multi-pool `k = 0`. | Computed monotone fixed-point `immutable_pins` up front in `_higher_waiter_constraints()`, enforced `immutable_pins` in `_lease_preemptible_by_caller()`, `_req_has_unsatisfied_reserve_for_unit_pool()`, and all `_non_preemptible_*` helpers. Regressions: `test_rea13_03{a,b,c}_*`. |
+| `REA13-04` | Medium (invariant) | Eager Step-1/Step-2 mutations baked unneeded victims and soft-pinned caches into `idle_to_evict`/`leases_to_preempt` ahead of `_post_check()`, causing `2`-for-`1` `hard_abort` over-preemption, redundant Step-1/2 idle evictions, and soft-pin priority inversions (`H3` / `H2`). | Added pure complete-plan validator `_evaluate_candidate_plan()`, clean-baseline band-ordered `k = 0..n` solver from `(mandatory_evicts, mandatory_victims)`, and whole-plan fixed-point backward pruning across both reconciled and Step-1/2 plans. Regressions: `test_rea13_04{a,b}_*`. |
+| `REA13-05` | Low | `later_warm_tentative` in `_evaluate_immediate_plan()` selected unpinned warm candidates by raw `scalar_charge`, picking reserve-bound higher-class caches (`0` net headroom) over smaller lower-class caches. | Ranked `later_warm_tentative` candidates via `_warm_headroom_key` using exact reserve-adjusted headroom (`own-class` > non-reserve-bound by net excess > reserve-bound). Regression: `test_rea13_05_*`. |
+
+All regressions in `tests/test_audit_rea13_fixes.py` (9 test cases). Pending Fresh-Eyes Re-Audit 14.
