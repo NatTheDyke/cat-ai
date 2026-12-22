@@ -585,7 +585,6 @@ class _UnitSlot:
 class _ScalarPoolState:
     spec: ScalarPoolSpec
     reserves_by_class: dict[SchedulingClass, int]
-    # Uncoupled active scalar charges (for scalar pools not bound to a unit pool):
 
 
 @dataclass
@@ -738,16 +737,15 @@ class PriorityResourceAllocator:
             )
         if spec.coupled_scalar_pool is None:
             raise ValueError(f"Unit pool {spec.resource_id!r} needs a coupled_scalar_pool")
-        if spec.coupled_scalar_pool is not None:
-            if spec.coupled_scalar_pool not in self._scalar_pools:
-                raise ValueError(
-                    f"Coupled scalar pool {spec.coupled_scalar_pool!r} must be registered first"
-                )
-            if spec.coupled_scalar_pool in self._scalar_to_unit_pool:
-                raise ValueError(
-                    f"Scalar pool {spec.coupled_scalar_pool!r} is already coupled to another unit pool"
-                )
-            self._scalar_to_unit_pool[spec.coupled_scalar_pool] = spec.resource_id
+        if spec.coupled_scalar_pool not in self._scalar_pools:
+            raise ValueError(
+                f"Coupled scalar pool {spec.coupled_scalar_pool!r} must be registered first"
+            )
+        if spec.coupled_scalar_pool in self._scalar_to_unit_pool:
+            raise ValueError(
+                f"Scalar pool {spec.coupled_scalar_pool!r} is already coupled to another unit pool"
+            )
+        self._scalar_to_unit_pool[spec.coupled_scalar_pool] = spec.resource_id
 
         self._backend_epochs.setdefault(spec.backend_id, 1)
         self._backend_identities.setdefault(spec.backend_id, "initial")
@@ -1112,8 +1110,6 @@ class PriorityResourceAllocator:
         now_mono: float,
         *,
         req_effective_priority: int | None = None,
-        caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
-        caller_can_evict_cached: bool = False,
         include_transient_draining: bool = True,
         exclude_leases: frozenset[str] = frozenset(),
         exclude_cached_units: frozenset[tuple[ResourceId, UnitId]] = frozenset(),
@@ -1126,15 +1122,13 @@ class PriorityResourceAllocator:
 
         - **Pins.** A slot pinned by a waiter of `req`'s class or higher is untouchable. Pins of
           lower-class waiters become untouchable too, unless `req` still lacks its own unit or
-          KV `ClassReserve` on the pool (counting neither caches it may evict nor leases it may
-          preempt, unless those are pinned).
+          KV `ClassReserve` on the pool (excluding caches and leases a candidate plan clears).
         - **FIFO.** `req` may not overtake a waiter of the same priority (effective or base)
           in its own class or a lower one that wants an unpinned slot or the slot `req` pins.
         - **Backfill.** `req` may take only as much KV as still leaves each waiter its
           `min_units` (and, for a `prefer_full` waiter that could reach it, its
-          `desired_units`) beside everything neither of them can clear, and must leave a slot.
+          `desired_units`) beside everything it cannot clear, and must leave a slot.
 
-        `caller_preempt_policies` / `caller_can_evict_cached` say what `req` itself may clear;
         `exclude_leases` / `exclude_cached_units` are leases and caches a candidate plan clears.
 
         Returns `(allowed, {slot_pool: untouchable slots}, {kv_pool: max KV req may take})`.
@@ -1154,30 +1148,24 @@ class PriorityResourceAllocator:
 
         def _pins_of(waiters: Iterable[_AllocatorWaiter]) -> set[UnitId]:
             return {
-                pin
-                for hw in waiters
-                if (pin := hw.request.unit_demands[0].pinned_unit) is not None
+                pin for hw in waiters if (pin := hw.request.unit_demands[0].pinned_unit) is not None
             }
 
         pins = _pins_of(hw for hw in ahead if req.scheduling_class >= hw.request.scheduling_class)
         lower_class = [hw for hw in ahead if req.scheduling_class < hw.request.scheduling_class]
         if _pins_of(lower_class) - pins and not self._req_lacks_own_reserve(
             req,
-            pins,
-            caller_preempt_policies=caller_preempt_policies,
-            caller_can_evict_cached=caller_can_evict_cached,
             exclude_leases=exclude_leases,
             exclude_cached_units=exclude_cached_units,
         ):
             pins |= _pins_of(lower_class)
         pins_by_pool = {up_id: pins} if pins else {}
-        immutable = {up_id: pins}
 
         def _kv_uncleared(
-            hw: _AllocatorWaiter, *, hard_abort_only: bool, by_caller: bool, draining: bool
+            hw: _AllocatorWaiter, *, hard_abort_only: bool, draining: bool
         ) -> tuple[int, dict[SchedulingClass, int]]:
-            """KV that neither `hw` (all its policies, or `hard_abort` alone as if it could
-            preempt) nor, when `by_caller`, `req` can clear."""
+            """KV that `hw` cannot clear (under all its policies, or `hard_abort` alone as if it
+            could preempt)."""
             pin = hw.request.unit_demands[0].pinned_unit
             return self._non_preemptible_scalar_usage_by_class(
                 sid,
@@ -1190,10 +1178,6 @@ class PriorityResourceAllocator:
                     else frozenset({"hard_abort", "graceful_yield"})
                 ),
                 include_transient_draining=draining,
-                caller_priority=req.base_priority if by_caller else None,
-                caller_preempt_policies=caller_preempt_policies if by_caller else frozenset(),
-                caller_can_evict_cached=caller_can_evict_cached and by_caller,
-                caller_immutable_pins=immutable if by_caller else None,
                 exclude_leases=exclude_leases,
                 exclude_cached_units=exclude_cached_units,
             )
@@ -1201,7 +1185,7 @@ class PriorityResourceAllocator:
         def _kv_left_for(
             hw: _AllocatorWaiter, usage: tuple[int, dict[SchedulingClass, int]], need: int
         ) -> int:
-            """KV `req` may take while `hw` keeps `need` beside the `usage` neither clears;
+            """KV `req` may take while `hw` keeps `need` beside the `usage` it cannot clear;
             `req` consuming its own still-withheld reserve costs `hw` nothing (`REA7-01`)."""
             uncleared, by_class = usage
             withheld = _withheld_below(sp.reserves_by_class, by_class, hw.request.scheduling_class)
@@ -1224,8 +1208,10 @@ class PriorityResourceAllocator:
 
             # FIFO, and never a slot pinned by a waiter ahead (`REA7-01`: an aged lower-class
             # waiter never bypasses the reserve protection of a strictly higher-class caller).
-            if ud.pinned_unit is not None and ud.pinned_unit == hud.pinned_unit and (
-                ud.pinned_unit in pins
+            if (
+                ud.pinned_unit is not None
+                and ud.pinned_unit == hud.pinned_unit
+                and ud.pinned_unit in pins
             ):
                 return False, pins_by_pool, {}
             same_rank = req.scheduling_class >= hw_cls and (
@@ -1235,26 +1221,20 @@ class PriorityResourceAllocator:
                 return False, pins_by_pool, {}
 
             # Backfill: leave `hw` its `min_units` (`REA2-04`, `REA3-02`, `REA3-03`, `REA4-02`).
-            usage = _kv_uncleared(
-                hw, hard_abort_only=False, by_caller=True, draining=include_transient_draining
-            )
+            usage = _kv_uncleared(hw, hard_abort_only=False, draining=include_transient_draining)
             cap = _kv_left_for(hw, usage, hsd.min_units)
             if cap < sd.min_units:
                 return False, pins_by_pool, {}
             # ...and its `desired_units` when a `prefer_full` waiter could reach them by
-            # `hard_abort` alone, judged without `req`'s own optimism (`REA6-03`, `REA14-02`).
+            # `hard_abort` alone (`REA6-03`, `REA14-02`).
             if (
                 hw.request.allocation_preference == "prefer_full"
                 and hw.request.preempt_lower_priority
                 and hsd.desired_units > hsd.min_units
             ):
-                reach = _kv_uncleared(hw, hard_abort_only=True, by_caller=False, draining=False)
+                reach = _kv_uncleared(hw, hard_abort_only=True, draining=False)
                 reach_withheld = _withheld_below(sp.reserves_by_class, reach[1], hw_cls)
                 if sp.spec.capacity - reach[0] - reach_withheld >= hsd.desired_units:
-                    if caller_preempt_policies or caller_can_evict_cached:
-                        reach = _kv_uncleared(
-                            hw, hard_abort_only=True, by_caller=True, draining=False
-                        )
                     cap_full = _kv_left_for(hw, reach, hsd.desired_units)
                     if cap_full < sd.min_units:
                         return False, pins_by_pool, {}
@@ -1268,20 +1248,15 @@ class PriorityResourceAllocator:
                 exclude_units=set() if hud.pinned_unit is None else {hud.pinned_unit},
                 can_preempt=hw.request.preempt_lower_priority,
                 include_transient_draining=include_transient_draining,
-                caller_priority=req.base_priority,
-                caller_preempt_policies=caller_preempt_policies,
-                caller_can_evict_cached=caller_can_evict_cached,
-                caller_immutable_pins=immutable,
                 exclude_leases=exclude_leases,
                 exclude_cached_units=exclude_cached_units,
             )
             with_req = dict(by_class_u)
             with_req[req.scheduling_class] = with_req.get(req.scheduling_class, 0) + 1
             withheld_after = _withheld_below(up.reserves_by_class, with_req, hw_cls)
-            if (
-                1 + withheld_after > _withheld_below(up.reserves_by_class, by_class_u, hw_cls)
-                and uncleared_u + 2 + withheld_after > len(up.units)
-            ):
+            if 1 + withheld_after > _withheld_below(
+                up.reserves_by_class, by_class_u, hw_cls
+            ) and uncleared_u + 2 + withheld_after > len(up.units):
                 return False, pins_by_pool, {}
 
         return True, pins_by_pool, ({sid: backfill} if ahead else {})
@@ -1289,57 +1264,33 @@ class PriorityResourceAllocator:
     def _req_lacks_own_reserve(
         self,
         req: AllocationRequest,
-        pins: set[UnitId],
         *,
-        caller_preempt_policies: frozenset[PreemptPolicy],
-        caller_can_evict_cached: bool,
         exclude_leases: frozenset[str],
         exclude_cached_units: frozenset[tuple[ResourceId, UnitId]],
     ) -> bool:
         """
         True iff `req`'s class holds less than its unit or KV `ClassReserve` on `req`'s pools,
-        not counting caches `req` may evict or leases it may preempt (unless their slot is in
-        `pins`), nor caches and leases a candidate plan clears (`REA8-01`, `REA9-01`,
-        `REA13-03`).
+        not counting caches and leases a candidate plan clears (`REA8-01`, `REA9-01`, `REA13-03`).
         """
-        ud = req.unit_demands[0]
-        up_id = ud.resource_id
+        up_id = req.unit_demands[0].resource_id
         up = self._unit_pools[up_id]
         sp = self._scalar_pools[req.scalar_demands[0].resource_id]
-
-        def _preemptible_by_caller(lease_id: str) -> bool:
-            lv = self._active_leases.get(lease_id)
-            return (
-                bool(caller_preempt_policies)
-                and lv is not None
-                and self._lease_is_live_holder(lv)
-                and lv.preempt_policy in caller_preempt_policies
-                and lv.base_priority > req.base_priority
-                and lv._assigned_units.get(up_id) not in pins
-            )
-
-        def _cleared(s: _UnitSlot) -> bool:
-            if s.state == "cached":
-                return (caller_can_evict_cached and s.unit_id not in pins) or (
-                    up_id,
-                    s.unit_id,
-                ) in exclude_cached_units
-            return s.lease_id is not None and (
-                s.lease_id in exclude_leases or _preemptible_by_caller(s.lease_id)
-            )
-
         held = [
             s
             for s in up.units.values()
             if s.owner_class == req.scheduling_class
             and s.state in ("cached", "reserved", "active")
-            and not _cleared(s)
+            and not (
+                (s.state == "cached" and (up_id, s.unit_id) in exclude_cached_units)
+                or (s.lease_id is not None and s.lease_id in exclude_leases)
+            )
         ]
         unit_reserve = up.reserves_by_class.get(req.scheduling_class, 0)
         kv_reserve = sp.reserves_by_class.get(req.scheduling_class, 0)
         return (unit_reserve > 0 and len(held) < unit_reserve) or (
             kv_reserve > 0 and sum(max(0, s.scalar_charge) for s in held) < kv_reserve
         )
+
     def _higher_waiters_for(
         self, waiter: _AllocatorWaiter, now_mono: float
     ) -> list[_AllocatorWaiter]:
@@ -1503,18 +1454,22 @@ class PriorityResourceAllocator:
         fair, pins_by_pool, backfill_by_pool = self._higher_waiter_constraints(
             req, higher_waiters, eff_now, req_effective_priority=req_effective_priority
         )
-        ahead = [hw for hw in higher_waiters if self._effective_queue_priority(hw, eff_now) <= req_eff]
+        ahead = [
+            hw
+            for hw in higher_waiters
+            if hw.request.unit_demands[0].resource_id == up_id
+            and self._effective_queue_priority(hw, eff_now) <= req_eff
+        ]
         soft_pins = {
-            hud.pinned_unit
-            for hw in ahead
-            for hud in hw.request.unit_demands
-            if hud.resource_id == up_id and hud.pinned_unit is not None
+            pin for hw in ahead if (pin := hw.request.unit_demands[0].pinned_unit) is not None
         }
         lower_class_ahead = any(req.scheduling_class < hw.request.scheduling_class for hw in ahead)
 
         def _reuses_in_place(slot: _UnitSlot) -> bool:
-            return bool(higher_waiters) and slot.state == "cached" and (
-                ud.pinned_unit == slot.unit_id or lower_class_ahead
+            return (
+                bool(higher_waiters)
+                and slot.state == "cached"
+                and (ud.pinned_unit == slot.unit_id or lower_class_ahead)
             )
 
         candidates: list[tuple[tuple[Any, ...], _UnitSlot]] = []
@@ -1599,34 +1554,16 @@ class PriorityResourceAllocator:
         hw_priority: int,
         hw_can_preempt: bool,
         hw_preempt_policies: frozenset[PreemptPolicy] = frozenset({"hard_abort", "graceful_yield"}),
-        caller_priority: int | None,
-        caller_preempt_policies: frozenset[PreemptPolicy],
-        caller_immutable_pins: dict[ResourceId, set[UnitId]] | None = None,
         exclude_leases: frozenset[str],
     ) -> bool:
-        """Return True if `lease` cannot be cleared by `hw` (nor by `caller` in reclaim planning)."""
+        """Return True if `lease` cannot be cleared by `hw` (and is not in `exclude_leases`)."""
         if lease.lease_id in exclude_leases:
             return False
-        hw_preempts = (
+        return not (
             hw_can_preempt
             and lease.preempt_policy in hw_preempt_policies
             and lease.base_priority > hw_priority
         )
-        if hw_preempts:
-            return False
-        caller_preempts = (
-            caller_priority is not None
-            and lease.preempt_policy in caller_preempt_policies
-            and lease.base_priority > caller_priority
-            and not (
-                caller_immutable_pins
-                and any(
-                    uid_v in caller_immutable_pins.get(up_v, ())
-                    for up_v, uid_v in lease._assigned_units.items()
-                )
-            )
-        )
-        return not caller_preempts
 
     def _non_preemptible_scalar_usage_by_class(
         self,
@@ -1637,10 +1574,6 @@ class PriorityResourceAllocator:
         can_preempt: bool = True,
         hw_preempt_policies: frozenset[PreemptPolicy] = frozenset({"hard_abort", "graceful_yield"}),
         include_transient_draining: bool = True,
-        caller_priority: int | None = None,
-        caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
-        caller_can_evict_cached: bool = False,
-        caller_immutable_pins: dict[ResourceId, set[UnitId]] | None = None,
         exclude_leases: frozenset[str] = frozenset(),
         exclude_cached_units: frozenset[tuple[ResourceId, UnitId]] = frozenset(),
     ) -> tuple[int, dict[SchedulingClass, int]]:
@@ -1648,15 +1581,13 @@ class PriorityResourceAllocator:
         Compute non-preemptible scalar charge total and healthy-only `by_class` map (`P2-C3`,
         `REA3-02`, `REA3-03`, `REA4-02`, `REA6-03`, `REA13-03`). Quarantined/releasing/evicting
         slots contribute to `total` only (zero `by_class` credit). When `not can_preempt`,
-        un-evictable idle `cached` slots also count in `total` and `by_class` unless excluded or
-        caller-evictable outside `caller_immutable_pins`.
+        un-evictable idle `cached` slots also count in `total` and `by_class` unless excluded.
         """
         total = 0
         by_class: dict[SchedulingClass, int] = {}
         coupled_up_id = self._scalar_to_unit_pool.get(pool_id)
         if coupled_up_id is not None:
             up = self._unit_pools[coupled_up_id]
-            imm_c = caller_immutable_pins.get(coupled_up_id, ()) if caller_immutable_pins else ()
             for slot in up.units.values():
                 if slot.state == "quarantined":
                     total += slot.scalar_charge
@@ -1670,8 +1601,6 @@ class PriorityResourceAllocator:
                     if exclude_units and slot.unit_id in exclude_units:
                         continue
                     if (coupled_up_id, slot.unit_id) in exclude_cached_units:
-                        continue
-                    if caller_can_evict_cached and slot.unit_id not in imm_c:
                         continue
                     total += slot.scalar_charge
                     if slot.owner_class is not None and slot.scalar_charge > 0:
@@ -1687,9 +1616,6 @@ class PriorityResourceAllocator:
                         hw_priority=hw_priority,
                         hw_can_preempt=can_preempt,
                         hw_preempt_policies=hw_preempt_policies,
-                        caller_priority=caller_priority,
-                        caller_preempt_policies=caller_preempt_policies,
-                        caller_immutable_pins=caller_immutable_pins,
                         exclude_leases=exclude_leases,
                     ):
                         total += slot.scalar_charge
@@ -1706,10 +1632,6 @@ class PriorityResourceAllocator:
         exclude_units: set[UnitId] | None = None,
         can_preempt: bool = True,
         include_transient_draining: bool = True,
-        caller_priority: int | None = None,
-        caller_preempt_policies: frozenset[PreemptPolicy] = frozenset(),
-        caller_can_evict_cached: bool = False,
-        caller_immutable_pins: dict[ResourceId, set[UnitId]] | None = None,
         exclude_leases: frozenset[str] = frozenset(),
         exclude_cached_units: frozenset[tuple[ResourceId, UnitId]] = frozenset(),
     ) -> tuple[int, dict[SchedulingClass, int]]:
@@ -1718,11 +1640,9 @@ class PriorityResourceAllocator:
         `REA3-02`, `REA3-03`, `REA4-02`, `REA13-03`, `REA14-01`). Quarantined/releasing/evicting
         slots contribute to `total` only (zero `by_class` credit); releasing/evicting slots are
         skipped when `not include_transient_draining`. When `not can_preempt`, un-evictable
-        idle `cached` slots also count in `total` and `by_class` unless excluded or caller-evictable
-        outside `caller_immutable_pins`.
+        idle `cached` slots also count in `total` and `by_class` unless excluded.
         """
         up = self._unit_pools[pool_id]
-        imm_u = caller_immutable_pins.get(pool_id, ()) if caller_immutable_pins else ()
         total = 0
         by_class: dict[SchedulingClass, int] = {}
         for slot in up.units.values():
@@ -1739,8 +1659,6 @@ class PriorityResourceAllocator:
                     continue
                 if (pool_id, slot.unit_id) in exclude_cached_units:
                     continue
-                if caller_can_evict_cached and slot.unit_id not in imm_u:
-                    continue
                 total += 1
                 if slot.owner_class is not None:
                     by_class[slot.owner_class] = by_class.get(slot.owner_class, 0) + 1
@@ -1752,9 +1670,6 @@ class PriorityResourceAllocator:
                     lease,
                     hw_priority=hw_priority,
                     hw_can_preempt=can_preempt,
-                    caller_priority=caller_priority,
-                    caller_preempt_policies=caller_preempt_policies,
-                    caller_immutable_pins=caller_immutable_pins,
                     exclude_leases=exclude_leases,
                 ):
                     total += 1
@@ -1843,7 +1758,13 @@ class PriorityResourceAllocator:
                 band = 1
             else:
                 band = 2
-            return (s.unit_id in soft_pins, band, -s.scalar_charge, s.last_used_mono, str(s.unit_id))
+            return (
+                s.unit_id in soft_pins,
+                band,
+                -s.scalar_charge,
+                s.last_used_mono,
+                str(s.unit_id),
+            )
 
         def _victim_rank(lv: ResourceLease) -> tuple[Any, ...]:
             return (
@@ -1857,6 +1778,7 @@ class PriorityResourceAllocator:
 
         cached.sort(key=_eviction_rank)
         victims.sort(key=_victim_rank)
+
         def _plans_in_order() -> Iterator[tuple[tuple[_UnitSlot, ...], tuple[ResourceLease, ...]]]:
             for n_victims in range(len(victims) + 1):
                 for victim_set in itertools.combinations(victims, n_victims):
@@ -1876,7 +1798,12 @@ class PriorityResourceAllocator:
                 req_effective_priority=req_effective_priority,
                 now_mono=eff_now,
             ):
-                return True, [(up_id, s.unit_id) for s in evict_set], list(victim_set), bool(draining)
+                return (
+                    True,
+                    [(up_id, s.unit_id) for s in evict_set],
+                    list(victim_set),
+                    bool(draining),
+                )
         return False, [], [], False
 
     def _reclaim_plan_is_valid(
@@ -1922,7 +1849,7 @@ class PriorityResourceAllocator:
         pins: set[UnitId] = set()
         backfill: int | None = None
         if higher_waiters:
-            kept_caches = evicts | ({warm.unit_id} if warm is not None else set())
+            excluded_caches = evicts | ({warm.unit_id} if warm is not None else set())
             ok, pinned_by_pool, backfill_by_pool = self._higher_waiter_constraints(
                 req,
                 higher_waiters,
@@ -1930,10 +1857,10 @@ class PriorityResourceAllocator:
                 req_effective_priority=req_effective_priority,
                 include_transient_draining=False,
                 exclude_leases=victim_ids,
-                exclude_cached_units=frozenset((up_id, u) for u in kept_caches),
+                exclude_cached_units=frozenset((up_id, u) for u in excluded_caches),
             )
             pins = pinned_by_pool.get(up_id, set())
-            if not ok or pins & (kept_caches | victim_units):
+            if not ok or pins & (excluded_caches | victim_units):
                 return False
             backfill = backfill_by_pool.get(sd.resource_id)
 
@@ -1991,7 +1918,9 @@ class PriorityResourceAllocator:
             need = max(warm.scalar_charge, need)
             s_tot -= warm.scalar_charge
             if warm.owner_class is not None:
-                s_cls[warm.owner_class] = max(0, s_cls.get(warm.owner_class, 0) - warm.scalar_charge)
+                s_cls[warm.owner_class] = max(
+                    0, s_cls.get(warm.owner_class, 0) - warm.scalar_charge
+                )
         withheld = _withheld_below(sp.reserves_by_class, s_cls, req.scheduling_class)
         available = max(sp.spec.capacity - withheld - s_tot, 0)
         if backfill is not None:

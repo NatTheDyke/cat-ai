@@ -127,9 +127,13 @@ def _gen_scenario(rng: random.Random) -> Scenario:
                 "cls": cls,
                 "bp": {"P": 10, "E": rng.choice([18, 20, 22]), "W": 30, "C": 40}[cls],
                 "kv": tok(rng.choice([1024, 2048, 4096, 6144, 8192, 12288])),
-                "pol": rng.choice(["non_preemptible", "hard_abort", "hard_abort", "graceful_yield"]),
+                "pol": rng.choice(
+                    ["non_preemptible", "hard_abort", "hard_abort", "graceful_yield"]
+                ),
                 "compat": rng.random() < 0.5,
-                "aff": rng.choice([None, "executive:static", "slot0:s1:rev1:pub", "slot0:s2:rev1:pub"]),
+                "aff": rng.choice(
+                    [None, "executive:static", "slot0:s1:rev1:pub", "slot0:s2:rev1:pub"]
+                ),
             }
         )
     waiters = []
@@ -400,8 +404,6 @@ def _plan_valid_today(
             req,
             alloc._waiters,
             BASE,
-            caller_preempt_policies=frozenset(),
-            caller_can_evict_cached=False,
             include_transient_draining=False,
             exclude_leases=v_ids,
             exclude_cached_units=frozenset(("slot", u) for u in evicts) | warm_keys,
@@ -512,11 +514,12 @@ def _immediate_today(built: Built, sc: Scenario) -> list[list[int] | None]:
     out: list[list[int] | None] = []
     for desired in (False, True):
         plan = built.alloc._evaluate_immediate_plan(
-            _request(sc), require_desired=desired, higher_waiters=built.alloc._waiters, now_mono=BASE
+            _request(sc),
+            require_desired=desired,
+            higher_waiters=built.alloc._waiters,
+            now_mono=BASE,
         )
-        out.append(
-            None if plan is None else [plan[0]["slot"], plan[1]["kv"], plan[2]["kv"]]
-        )
+        out.append(None if plan is None else [plan[0]["slot"], plan[1]["kv"], plan[2]["kv"]])
     return out
 
 
@@ -603,7 +606,9 @@ def test_golden_covers_every_outcome() -> None:
     assert sum(1 for m in masks if m == 0) >= 50  # infeasible
     assert sum(1 for m in masks if m & 1) >= 50  # feasible with no eviction or preemption
     assert sum(1 for m in masks if m and not m & 1) >= 30  # feasible only by reclaim
-    assert sum(1 for m in masks if m and min(_victim_count(p) for p in range(64) if m >> p & 1)) >= 5
+    assert (
+        sum(1 for m in masks if m and min(_victim_count(p) for p in range(64) if m >> p & 1)) >= 5
+    )
     modes = [s["mode"] for c in cases for s in c["scenario"]["slots"]]
     for mode in ("evicting", "releasing", "quarantined"):
         assert modes.count(mode) >= 40, mode
@@ -620,8 +625,71 @@ def test_golden_covers_every_outcome() -> None:
     assert sum(1 for m in drained if m) >= 30  # feasible once a drain completes
 
 
+def _check_immediate_invariants(
+    built: Built, sc: Scenario, *, desired: bool, decision: list[int] | None
+) -> None:
+    """Independent safety check on an immediate admission decision (reserves, peak, pins, backfill)."""
+    if decision is None:
+        return
+    u, granted, charged = decision
+    alloc = built.alloc
+    req = _request(sc)
+    ud = req.unit_demands[0]
+    sd = req.scalar_demands[0]
+    up = alloc._unit_pools["slot"]
+    sp = alloc._scalar_pools["kv"]
+    assert u in SLOTS
+    assert ud.pinned_unit is None or u == ud.pinned_unit
+    slot = up.units[u]
+    assert slot.state in ("available", "cached")
+    warm = slot.state == "cached"
+    old = slot.scalar_charge if warm else 0
+    if warm:
+        assert alloc._unit_is_cache_compatible(slot, ud, req)
+        assert old == 0 or up.spec.proven_inplace_peak_bound
+    target = sd.desired_units if desired else sd.min_units
+    assert target <= granted <= sd.desired_units
+    assert charged == max(old, granted)
+
+    u_tot, u_cls0 = alloc._unit_charges("slot")
+    u_cls = dict(u_cls0)
+    if warm and slot.owner_class is not None:
+        u_cls[slot.owner_class] = max(0, u_cls.get(slot.owner_class, 0) - 1)
+    u_cls[req.scheduling_class] = u_cls.get(req.scheduling_class, 0) + 1
+    assert alloc._check_post_grant_reserves(
+        capacity=len(up.units),
+        reserves=up.reserves_by_class,
+        total_post=u_tot if warm else u_tot + 1,
+        class_post=u_cls,
+        caller_class=req.scheduling_class,
+    )
+
+    s_tot, s_cls0 = alloc._scalar_charges("kv")
+    s_cls = dict(s_cls0)
+    if warm and slot.owner_class is not None and old > 0:
+        s_cls[slot.owner_class] = max(0, s_cls.get(slot.owner_class, 0) - old)
+    s_cls[req.scheduling_class] = s_cls.get(req.scheduling_class, 0) + charged
+    assert alloc._check_post_grant_reserves(
+        capacity=sp.spec.capacity,
+        reserves=sp.reserves_by_class,
+        total_post=(s_tot - old) + charged,
+        class_post=s_cls,
+        caller_class=req.scheduling_class,
+    )
+
+    if alloc._waiters:
+        excl = frozenset({("slot", u)}) if warm else frozenset()
+        ok, pins, backfill = alloc._higher_waiter_constraints(
+            req, alloc._waiters, BASE, exclude_cached_units=excl
+        )
+        assert ok
+        assert u not in pins.get("slot", ())
+        if "kv" in backfill:
+            assert charged <= backfill["kv"]
+
+
 async def test_immediate_plan_matches_golden() -> None:
-    """Immediate admission is frozen as characterized at generation: same slot, grant, charge."""
+    """Immediate admission is frozen as characterized at generation and satisfies safety invariants."""
     changed = []
     for case in await _cases():
         sc = case["scenario"]
@@ -629,11 +697,15 @@ async def test_immediate_plan_matches_golden() -> None:
         assert built is not None, f"scenario no longer materializes: {json.dumps(sc)}"
         try:
             now = _immediate_today(built, sc)
+            for desired, decision in zip((False, True), now, strict=True):
+                _check_immediate_invariants(built, sc, desired=desired, decision=decision)
         finally:
             await _teardown(built)
         if now != case["immediate"]:
             changed.append((case["immediate"], now, sc))
-    assert not changed, "\n".join(f"{was} -> {now}: {json.dumps(sc)}" for was, now, sc in changed[:5])
+    assert not changed, "\n".join(
+        f"{was} -> {now}: {json.dumps(sc)}" for was, now, sc in changed[:5]
+    )
 
 
 def _victim_rank(sc: Scenario, u: int) -> tuple[int, int]:
@@ -678,6 +750,8 @@ async def test_planned_reclaim_is_valid_minimal_and_preempts_least() -> None:
 
 async def test_planner_finds_a_plan_whenever_one_exists() -> None:
     missed = [
-        sc for sc, valid, kind, plan in await _replay() if kind == "reclaim" and plan is None and valid
+        sc
+        for sc, valid, kind, plan in await _replay()
+        if kind == "reclaim" and plan is None and valid
     ]
     assert not missed, f"{len(missed)} missed, e.g. {json.dumps(missed[0])}"

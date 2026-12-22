@@ -535,4 +535,3 @@ async def test_rea14_02b_prefer_full_reachability_ignores_b3_graceful_yield_leas
     if not isinstance(res, BaseException):
         await alloc.release(res)
     await alloc.release(g1)
-

@@ -447,4 +447,3 @@ async def test_rea12_03a_bystander_pinned_cache_never_poisons_combined_reconcili
     await alloc.release(ex_lease)
     await alloc.release(e4)
     await alloc.release(p0)
-

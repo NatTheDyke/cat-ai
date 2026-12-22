@@ -338,6 +338,7 @@ async def test_rea13_03a_single_pool_immutable_pin_prevents_b2_total_starvation(
     for lease in (hw_ex_lease, hw_w_lease):
         await alloc.release(lease)
 
+
 # ---------------------------------------------------------------------------
 # REA13-04a: Whole-plan pruning eliminates 2-for-1 hard_abort over-preemption
 # ---------------------------------------------------------------------------
@@ -622,4 +623,3 @@ async def test_rea13_04b_clean_baseline_prevents_soft_pin_priority_inversion() -
     await alloc.release(hw_lease)
     await alloc.release(ex_lease)
     await alloc.release(e1)
-

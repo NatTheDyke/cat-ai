@@ -1256,3 +1256,141 @@ async def test_cancel_during_release_stale_evict_callback_and_shrink() -> None:
     await alloc.aclose()
     await alloc2.aclose()
     await alloc3.aclose()
+
+
+async def test_immediate_admission_ignores_lower_class_waiters_on_other_pool_pair() -> None:
+    """Waiters queued on an unrelated `(slot_b, kv_b)` pair must not alter immediate admission
+    (specifically `lower_class_ahead` / warm in-place reuse) on `(slot_a, kv_a)`."""
+    alloc = PriorityResourceAllocator(aging_interval_sec=0.05)
+    for up_id, sid in (("slot_a", "kv_a"), ("slot_b", "kv_b")):
+        alloc.register_scalar_pool(ScalarPoolSpec(resource_id=sid, capacity=10000))
+        alloc.register_unit_pool(
+            UnitPoolSpec(
+                resource_id=up_id,
+                unit_ids=(0, 1, 2),
+                coupled_scalar_pool=sid,
+                proven_inplace_peak_bound=True,
+            )
+        )
+
+    # Pool A: slot 0 cached (4000 KV), slot 1 active (2000 KV), slot 2 active (1000 KV).
+    a0 = await alloc.acquire(
+        AllocationRequest(
+            requester="a0_cache",
+            scheduling_class=SchedulingClass.EXECUTIVE,
+            base_priority=20,
+            unit_demands=(UnitDemand("slot_a", pinned_unit=0),),
+            scalar_demands=(ScalarDemand("kv_a", 4000, 4000),),
+            track_task_ownership=False,
+        )
+    )
+    a0.mark_active()
+    a0.set_release_disposition(aborted=False, cached_scalars={"kv_a": 4000}, wipe_units=False)
+    await alloc.release(a0)
+
+    a1 = await alloc.acquire(
+        AllocationRequest(
+            requester="a1_hold",
+            scheduling_class=SchedulingClass.EXECUTIVE,
+            base_priority=18,
+            unit_demands=(UnitDemand("slot_a", pinned_unit=1),),
+            scalar_demands=(ScalarDemand("kv_a", 2000, 2000),),
+            preempt_policy="non_preemptible",
+            track_task_ownership=False,
+        )
+    )
+    a1.mark_active()
+
+    a2 = await alloc.acquire(
+        AllocationRequest(
+            requester="a2_hold",
+            scheduling_class=SchedulingClass.EXECUTIVE,
+            base_priority=18,
+            unit_demands=(UnitDemand("slot_a", pinned_unit=2),),
+            scalar_demands=(ScalarDemand("kv_a", 1000, 1000),),
+            preempt_policy="non_preemptible",
+            track_task_ownership=False,
+        )
+    )
+    a2.mark_active()
+
+    # Queue same-class waiter on Pool A (bp=18, pinned_unit=2, preempt_lower_priority=False, min=3000).
+    # Excluding its pinned slot 2, hw_a sees 4000 + 2000 = 6000 uncleared KV -> backfill is
+    # 10000 - 6000 - 3000 = 1000 < req_a.min_units (3000), so fair=False.
+    # If lower_class_ahead were falsely set True by an unrelated Pool B waiter, _reuses_in_place
+    # would exclude slot 0 (uncleared=2000 -> backfill=5000 >= max(4000, 3000)) and admit req_a!
+    hw_a = asyncio.create_task(
+        alloc.acquire(
+            AllocationRequest(
+                requester="hw_a",
+                scheduling_class=SchedulingClass.EXECUTIVE,
+                base_priority=18,
+                unit_demands=(UnitDemand("slot_a", pinned_unit=2),),
+                scalar_demands=(ScalarDemand("kv_a", 3000, 3000),),
+                preempt_lower_priority=False,
+                timeout_sec=1.0,
+                track_task_ownership=False,
+            )
+        )
+    )
+    await _yield_loop()
+    assert len(alloc._waiters) == 1
+
+    # Baseline on Pool A without any Pool B waiter: unpinned EXECUTIVE (bp=20, min=3000) must be None.
+    req_a = AllocationRequest(
+        requester="req_a",
+        scheduling_class=SchedulingClass.EXECUTIVE,
+        base_priority=20,
+        unit_demands=(UnitDemand("slot_a", reuse_eligible=lambda _: True),),
+        scalar_demands=(ScalarDemand("kv_a", 3000, 3000),),
+        track_task_ownership=False,
+    )
+    now = alloc._waiters[0].enqueued_at_mono + 100.0
+    assert (
+        alloc._evaluate_immediate_plan(req_a, higher_waiters=alloc._waiters, now_mono=now) is None
+    )
+
+    # Hold Pool B slot 0 and queue an aged WORKER waiter on Pool B.
+    b0 = await alloc.acquire(
+        AllocationRequest(
+            requester="b0_hold",
+            scheduling_class=SchedulingClass.EXECUTIVE,
+            base_priority=18,
+            unit_demands=(UnitDemand("slot_b", pinned_unit=0),),
+            scalar_demands=(ScalarDemand("kv_b", 4000, 4000),),
+            preempt_policy="non_preemptible",
+            track_task_ownership=False,
+        )
+    )
+    b0.mark_active()
+    hw_b = asyncio.create_task(
+        alloc.acquire(
+            AllocationRequest(
+                requester="hw_b",
+                scheduling_class=SchedulingClass.WORKER,
+                base_priority=30,
+                unit_demands=(UnitDemand("slot_b", pinned_unit=0),),
+                scalar_demands=(ScalarDemand("kv_b", 2000, 2000),),
+                preempt_lower_priority=False,
+                timeout_sec=1.0,
+                track_task_ownership=False,
+            )
+        )
+    )
+    await _yield_loop()
+    assert len(alloc._waiters) == 2
+    for w in alloc._waiters:
+        w.enqueued_at_mono = now - 100.0
+
+    # Unrelated aged WORKER on Pool B must NOT flip `lower_class_ahead` for Pool A!
+    assert (
+        alloc._evaluate_immediate_plan(req_a, higher_waiters=alloc._waiters, now_mono=now) is None
+    )
+
+    for task in (hw_a, hw_b):
+        task.cancel()
+    await asyncio.gather(hw_a, hw_b, return_exceptions=True)
+    await alloc.release(a1)
+    await alloc.release(a2)
+    await alloc.release(b0)
+    await alloc.aclose()
