@@ -29,6 +29,7 @@ from collections import deque
 from typing import Self
 from uuid import uuid4
 
+from cat_ai.audio.allocator import StaleAudioJobError
 from cat_ai.audio.devices import AudioClock, SystemAudioClock
 from cat_ai.audio.engines import (
     SpeakerMatchResult,
@@ -230,6 +231,10 @@ class AudioRoomAdapter:
 
     # --- Utterance Processing Pipeline (STT + Parallel Attribution -> Canonical Percept) ---
 
+    def is_utterance_stale(self, session: UtteranceSession) -> bool:
+        """Public staleness predicate usable as an A3 allocator `session_validator`."""
+        return self._is_utterance_stale(session)
+
     def _is_utterance_stale(self, session: UtteranceSession) -> bool:
         if not self._running:
             return True
@@ -243,10 +248,13 @@ class AudioRoomAdapter:
             return True
         return not self._engine.identity.audio_ingress.is_session_active(self._ingress_session_id)
 
-    async def _run_stt(self, session: UtteranceSession) -> SttTranscript | None:
+    async def _run_stt(self, session: UtteranceSession) -> tuple[SttTranscript | None, bool]:
+        """Run STT for `session`, returning `(transcript_or_none, discarded_as_stale)`."""
         timeout = self._engine.config.audio.stt.timeout_sec
         try:
-            return await asyncio.wait_for(self._stt.transcribe(session), timeout=timeout)
+            return await asyncio.wait_for(self._stt.transcribe(session), timeout=timeout), False
+        except StaleAudioJobError:
+            return None, True
         except Exception as exc:  # noqa: BLE001 - fail closed without crashing room loop
             self._stt_errors += 1
             logger.warning(
@@ -255,7 +263,7 @@ class AudioRoomAdapter:
                 session.stream_id,
                 exc,
             )
-            return None
+            return None, False
 
     async def _run_speaker_id(self, session: UtteranceSession) -> SpeakerMatchResult:
         spk_cfg = self._engine.config.audio.speaker_id
@@ -297,9 +305,18 @@ class AudioRoomAdapter:
                     voiced_duration_ms=session.voiced_duration_ms,
                     rejected_reason="no_active_templates",
                 )
-            return await asyncio.wait_for(
+            res = await asyncio.wait_for(
                 self._speaker_verifier.verify(session, templates),
                 timeout=spk_cfg.timeout_sec,
+            )
+            if res.rejected_reason == "speaker_id_timeout":
+                self._speaker_id_timeouts += 1
+            return res
+        except StaleAudioJobError:
+            return SpeakerMatchResult(
+                utterance_id=session.utterance_id,
+                voiced_duration_ms=session.voiced_duration_ms,
+                rejected_reason="stale_utterance",
             )
         except Exception as exc:  # noqa: BLE001 - timeout/error fails closed to unknown
             self._speaker_id_timeouts += 1
@@ -337,13 +354,13 @@ class AudioRoomAdapter:
             return None
 
         # A-H4: Run STT and speaker attribution concurrently on the SAME immutable session.
-        transcript, spk_match = await asyncio.gather(
+        (transcript, stt_stale), spk_match = await asyncio.gather(
             self._run_stt(session),
             self._run_speaker_id(session),
         )
 
-        # Re-check staleness AFTER async STT/speaker verification (mute/reset/revocation race!).
-        if self._is_utterance_stale(session):
+        # Re-check staleness AFTER async STT/speaker verification (count strictly once!).
+        if stt_stale or self._is_utterance_stale(session):
             self._discarded_stale_utterances += 1
             return None
 

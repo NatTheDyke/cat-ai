@@ -523,6 +523,60 @@ class AudioRoomPolicyConfig(FrozenModel):
     finalized_speech_only: bool = True
 
 
+class AudioAllocatorConfig(FrozenModel):
+    """
+    Bounded transient audio pool & reserve settings registered on `PriorityResourceAllocator`
+    (Phase 3.3 Milestone A3, A-H5).
+
+    Tracks transient scratch/compute capacity strictly separate from static resident model
+    footprints so resident weights are never double-charged as KV or transient scratch.
+    """
+
+    worker_count: int = Field(default=3, ge=1, le=16)
+    total_memory_mib: int = Field(default=4096, gt=0)
+    transient_pool_capacity: int = Field(default=1024, gt=0)
+    scalar_unit_name: Literal["mib"] = "mib"
+    release_timeout_sec: float = Field(default=5.0, gt=0.0)
+    perception_reserved_units: int = Field(default=1, ge=0)
+    executive_reserved_units: int = Field(default=1, ge=0)
+    perception_reserved_scalar: int = Field(default=384, ge=0)
+    executive_reserved_scalar: int = Field(default=256, ge=0)
+    stt_transient_mib: int = Field(default=256, ge=1)
+    speaker_id_transient_mib: int = Field(default=64, ge=1)
+    tts_transient_mib: int = Field(default=128, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_budget_invariants(self) -> AudioAllocatorConfig:
+        if self.transient_pool_capacity > self.total_memory_mib:
+            raise ValueError(
+                f"transient_pool_capacity ({self.transient_pool_capacity}) cannot exceed "
+                f"total_memory_mib ({self.total_memory_mib})"
+            )
+        if self.perception_reserved_units + self.executive_reserved_units > self.worker_count:
+            raise ValueError(
+                "perception_reserved_units + executive_reserved_units cannot exceed worker_count"
+            )
+        if (
+            self.perception_reserved_scalar + self.executive_reserved_scalar
+            > self.transient_pool_capacity
+        ):
+            raise ValueError(
+                "perception_reserved_scalar + executive_reserved_scalar cannot exceed "
+                "transient_pool_capacity"
+            )
+        for label, demand in (
+            ("stt_transient_mib", self.stt_transient_mib),
+            ("speaker_id_transient_mib", self.speaker_id_transient_mib),
+            ("tts_transient_mib", self.tts_transient_mib),
+        ):
+            if demand > self.transient_pool_capacity:
+                raise ValueError(
+                    f"{label} ({demand}) cannot exceed transient_pool_capacity "
+                    f"({self.transient_pool_capacity})"
+                )
+        return self
+
+
 class AudioConfig(FrozenModel):
     """Local audio pipeline configuration (`config/audio.yaml`, disabled by default)."""
 
@@ -537,6 +591,51 @@ class AudioConfig(FrozenModel):
     tts: AudioTtsConfig = Field(default_factory=AudioTtsConfig)
     aec: AudioAecConfig = Field(default_factory=AudioAecConfig)
     room_policy: AudioRoomPolicyConfig = Field(default_factory=AudioRoomPolicyConfig)
+    allocator: AudioAllocatorConfig = Field(default_factory=AudioAllocatorConfig)
+
+    @model_validator(mode="after")
+    def _validate_allocator_role_feasibility(self) -> AudioConfig:
+        """Fail fast if enabled roles sharing a pool have zero feasible capacity under reserves."""
+        alloc = self.allocator
+        # TTS (EXECUTIVE) must fit under PERCEPTION reserves on its device pool.
+        if alloc.worker_count - alloc.perception_reserved_units < 1:
+            raise ValueError(
+                f"TTS (EXECUTIVE) requires at least 1 unit outside perception_reserved_units "
+                f"(worker_count={alloc.worker_count}, "
+                f"perception_reserved_units={alloc.perception_reserved_units})"
+            )
+        if (
+            alloc.transient_pool_capacity - alloc.perception_reserved_scalar
+            < alloc.tts_transient_mib
+        ):
+            raise ValueError(
+                f"TTS demand ({alloc.tts_transient_mib} MiB) exceeds unreserved scalar capacity "
+                f"after perception_reserved_scalar ({alloc.perception_reserved_scalar} MiB)"
+            )
+        # Speaker verification (WORKER) must fit under PERCEPTION + EXECUTIVE reserves when enabled.
+        if self.speaker_id.enabled:
+            worker_units = (
+                alloc.worker_count
+                - alloc.perception_reserved_units
+                - alloc.executive_reserved_units
+            )
+            if worker_units < 1:
+                raise ValueError(
+                    f"Speaker verification (WORKER) requires at least 1 unit outside "
+                    f"perception+executive reserves (worker_count={alloc.worker_count}, "
+                    f"reserved={alloc.perception_reserved_units + alloc.executive_reserved_units})"
+                )
+            worker_scalar = (
+                alloc.transient_pool_capacity
+                - alloc.perception_reserved_scalar
+                - alloc.executive_reserved_scalar
+            )
+            if worker_scalar < alloc.speaker_id_transient_mib:
+                raise ValueError(
+                    f"Speaker verification demand ({alloc.speaker_id_transient_mib} MiB) exceeds "
+                    f"unreserved scalar capacity ({worker_scalar} MiB) after reserves"
+                )
+        return self
 
 
 class SalienceConfig(FrozenModel):

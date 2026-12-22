@@ -59,3 +59,19 @@ room_policy:
   default_capture_policy: "no_store"
   allow_ambient_persistence: false
   finalized_speech_only: true
+
+allocator:
+  # Dedicated transient audio pool registered on PriorityResourceAllocator (A-H5).
+  # Resident model weights are accounted separately from transient scratch/compute capacity.
+  worker_count: 3
+  total_memory_mib: 4096
+  transient_pool_capacity: 1024
+  scalar_unit_name: "mib"
+  release_timeout_sec: 5.0
+  perception_reserved_units: 1
+  executive_reserved_units: 1
+  perception_reserved_scalar: 384
+  executive_reserved_scalar: 256
+  stt_transient_mib: 256
+  speaker_id_transient_mib: 64
+  tts_transient_mib: 128

@@ -291,6 +291,10 @@ class FasterWhisperSttEngine:
             artifact_reason=reason,
         )
 
+    def transcribe_sync(self, session: UtteranceSession) -> SttTranscript:
+        """Synchronous native transcription entry point for bounded A3 worker executors."""
+        return self._transcribe_sync(session)
+
     async def transcribe(self, session: UtteranceSession) -> SttTranscript:
         return await asyncio.to_thread(self._transcribe_sync, session)
 
@@ -559,6 +563,14 @@ class SpectralSpeakerVerifier:
             voiced_duration_ms=session.voiced_duration_ms,
         )
 
+    def verify_sync(
+        self,
+        session: UtteranceSession,
+        templates: Sequence[VoiceTemplate],
+    ) -> SpeakerMatchResult:
+        """Synchronous native speaker verification entry point for bounded A3 worker executors."""
+        return self._verify_sync(session, templates)
+
     async def verify(
         self,
         session: UtteranceSession,
@@ -716,6 +728,10 @@ class KokoroTtsEngine:
         arr = np.clip(np.asarray(samples, dtype=np.float32) * 32767.0, -32768.0, 32767.0)
         return arr.astype("<i2").tobytes()
 
+    def synthesize_sentence_sync(self, text: str, *, voice: str) -> bytes:
+        """Synchronous native Kokoro synthesis entry point for bounded A3 worker executors."""
+        return self._synthesize_sync(text, voice)
+
     async def synthesize_sentence(self, text: str, *, voice: str) -> bytes:
         return await asyncio.to_thread(self._synthesize_sync, text, voice)
 
@@ -741,6 +757,11 @@ class PiperTtsEngine:
                 self._voice = PiperVoice.load(self._model_path)
             chunks = [bytes(raw) for raw in self._voice.synthesize_stream_raw(text)]
         return b"".join(chunks)
+
+    def synthesize_sentence_sync(self, text: str, *, voice: str) -> bytes:
+        """Synchronous native Piper synthesis entry point for bounded A3 worker executors."""
+        _ = voice
+        return self._synthesize_sync(text)
 
     async def synthesize_sentence(self, text: str, *, voice: str) -> bytes:
         _ = voice

@@ -28,6 +28,7 @@ from collections import OrderedDict
 from typing import Self
 from uuid import UUID
 
+from cat_ai.audio.allocator import StaleAudioJobError
 from cat_ai.audio.engines import TtsEngine, split_sentences
 from cat_ai.audio.realtime_seam import RealtimeAudioSeam
 from cat_ai.audio.resampler import resample_pcm16_mono
@@ -180,7 +181,12 @@ class AudioOutputSink:
                 timeout=timeout,
             )
             return pcm, self._primary_tts.sample_rate_hz
+        except StaleAudioJobError as exc:
+            return None, f"revoked:{exc}"
         except Exception as exc:  # noqa: BLE001 - fall back or fail closed cleanly
+            revoked = self._ticket_revocation_reason(ticket)
+            if revoked is not None:
+                return None, f"revoked:{revoked}"
             self._primary_failures += 1
             logger.warning(
                 "Primary TTS failed for playback %s on %s: %s",
@@ -203,7 +209,12 @@ class AudioOutputSink:
                 timeout=timeout,
             )
             return pcm, self._fallback_tts.sample_rate_hz
+        except StaleAudioJobError as exc:
+            return None, f"revoked:{exc}"
         except Exception as exc:  # noqa: BLE001
+            revoked = self._ticket_revocation_reason(ticket)
+            if revoked is not None:
+                return None, f"revoked:{revoked}"
             logger.warning(
                 "Fallback TTS failed for playback %s on %s: %s",
                 ticket.playback_id,
