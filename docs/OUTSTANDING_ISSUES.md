@@ -838,4 +838,23 @@ Run by a new independent read-only auditor against `c267fee`.
 | `REA3-05` | Low | Unpinned Step 1 and scalar Step 2 cache loops did not skip reserve-bound higher-class cached slots (`owner_class < req.scheduling_class` and `charge <= reserve`). | Added exact reserve-bound skip in unpinned Step 1 (`has_free_already or reserve_fails`) and scalar Step 2 (`_is_scalar_reserve_bound`). Regression: `test_rea3_05_*`. |
 | `REA3-06` | Low | `_commit_grant_sync` stamped first-pool `b_epoch` onto every slot in multi-backend leases, and `_grace_fire()` did not re-check `deadline_mono`, `abort_event`, or `invalidation_event`. | Stamped `b_epochs.get(up_id, b_epoch)` per unit pool and guarded `_grace_fire()` on deadline, abort, and invalidation events. Regression: `test_rea3_06_*`. |
 
-All regressions in `tests/test_audit_rea3_fixes.py` (11 test cases). Pending Fresh-Eyes Re-Audit 4.
+All regressions in `tests/test_audit_rea3_fixes.py` (11 test cases).
+
+### 8.4 Fresh-Eyes Re-Audit 4 (`a1e2400..2002fce`) — December 22, 2026
+
+Run by a new independent read-only auditor against `2002fce`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 5 Medium (invariant-touching) · 0 Medium (hygiene) · 2 Low`.
+**Closed:** `REA3-01`, `REA3-02`, `REA3-05`, `REA3-06`; zero regressions across `958 passed`. All remaining findings localized to `src/cat_ai/runtime/resource_allocator.py`.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA4-01` | Medium (invariant) | Warm-reused `"reserved"`/`"active"` slots did not track inherited prior cached `scope_tags`, allowing `invalidate_scopes()` on a prior event's tag to miss the slot across Checkpoint 2, `_mark_lease_active()`, and `release()`. | Added per-unit `lease._inherited_cache_scopes` + `_lease_prior_cache_invalidated()` checked in `invalidate_scopes()`, Checkpoint 2, `_mark_lease_active()`, and `release()`, propagated merged tags on cache retention, and replaced epoch bumps with a monotonic `_invalidation_seq`. Regressions: `test_rea4_01a_*`, `test_rea4_01b_*`. |
+| `REA4-02` | Medium (invariant) | `_non_preemptible_*_usage_by_class` omitted un-evictable idle `"cached"` slots when `hw.request.preempt_lower_priority == False`, allowing backfillers to starve `hw` on both scalar and unit pools. | Counted non-excluded idle `"cached"` slots in `total` and `by_class` whenever `not can_preempt` (excluding caller-evicted `idle_to_evict` in post-simulation verification). Regressions: `test_rea4_02a_*`, `test_rea4_02b_*`. |
+| `REA4-03` | Medium (invariant) | Ignoring in-flight `"evicting"` slots plus unconditional `_dispatch_waiters()` in `acquire()` caused warm-cache self-eviction (`old_cached > target`) and spurious `hard_abort` of active leases (`H3`). | Simulated in-flight `"evicting"` slots in `_plan_reclaim_or_preempt()`, returned early in B1/Case A on `pending_evicting`, and only called `_dispatch_waiters()` in `acquire()` when a synchronous (`hooks=None`) eviction completed. Regressions: `test_rea4_03a_*`, `test_rea4_03b_*`. |
+| `REA4-04` | Medium (invariant) | Synchronous (`hooks=None`) `_start_eviction()` inside `_dispatch_waiters()` and `_grace_fire()` left slots `"available"` without re-dispatching, deadlocking queued waiters until `TimeoutError`. | Added `_start_evictions_sync_aware()`, bounded re-dispatch pass loop in `_dispatch_waiters()`, and post-eviction `_dispatch_waiters()` in `_grace_fire()`. Regression: `test_rea4_04_*`. |
+| `REA4-05` | Medium (invariant) | `acquire()` `finally:` suppressed outer `asyncio.CancelledError` during wait-task teardown and returned a live `ResourceLease`. | Replaced `contextlib.suppress` teardown with `cur_task.cancelling()`-aware drain that rolls back any granted unstarted lease and re-raises `CancelledError`. Regression: `test_rea4_05_*`. |
+| `REA4-06` | Low | `shrink_lease_scalar()` while `"reserved"` could lower `slot.scalar_charge` below `previous_cached_snapshot[6]`. | Clamped floor to `max(min_occupied_floor, slot.previous_cached_snapshot[6])` while `"reserved"`. Regression: `test_rea4_06_*`. |
+| `REA4-07` | Low | `halt_pool()` did not cancel armed grace timers, and `_grace_fire()` checked `abort_event` before `validate_context`/`invalidation_event` and omitted halted-pool guards. | Added `_fail_halted_waiters()` in `halt_pool()`, enforced `H4` precedence + halted-pool check in `_grace_fire()`, and unified `can_preserve_warm` dry-run for all `old_cached > target`. Regression: `test_rea4_07_*`. |
+
+All regressions in `tests/test_audit_rea4_fixes.py` (10 test cases). Pending Fresh-Eyes Re-Audit 5.
