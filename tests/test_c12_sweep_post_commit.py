@@ -13,6 +13,8 @@ resync).
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -176,3 +178,141 @@ async def test_a_failed_post_commit_step_runs_the_rest_then_raises_the_first(
     assert privacy.is_fenced(conf_id)
     assert privacy._fence_claims == {}
     assert privacy._retention_anchor_fence_suppress == set()
+
+
+# ---------------------------------------------------------------------------
+# R-PC1 parity: `PrivacyManager.purge_events` post-commit steps
+# ---------------------------------------------------------------------------
+
+PURGE_STEPS = ["ram_evict", "wal_checkpoint"]
+
+
+async def _purge_rig(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail: set[str],
+    *,
+    cancel: set[str] | None = None,
+) -> tuple[list[str], Callable[[], Any], PrivacyManager, SqliteCognitiveStore, str]:
+    cancel_steps = cancel or set()
+    store = SqliteCognitiveStore(tmp_path / "purge_post_commit.db")
+    await store.open()
+    ev_id = "ev_purge_pc"
+    await store.append_short_term_event(
+        event_id=ev_id,
+        trace_id="trace_purge_pc",
+        stream_id=S,
+        visibility_scope=f"stream:{S}",
+        speaker_person_id="olive",
+        raw_content="SECRET_PURGE_PC",
+        provenance="user_stated",
+        event_timestamp=T0,
+    )
+    calls: list[str] = []
+    orig_checkpoint = store.checkpoint_wal_truncate
+
+    def _evict(ids: set[str]) -> None:
+        calls.append("ram_evict")
+        if "ram_evict" in cancel_steps:
+            raise asyncio.CancelledError("evict cancelled")
+        if "ram_evict" in fail:
+            raise RuntimeError("purge evict failed")
+
+    async def _checkpoint(**kwargs: Any) -> bool:
+        calls.append("wal_checkpoint")
+        if "wal_checkpoint" in cancel_steps:
+            raise asyncio.CancelledError("checkpoint cancelled")
+        if "wal_checkpoint" in fail:
+            raise RuntimeError("purge checkpoint failed")
+        return await orig_checkpoint(**kwargs)
+
+    monkeypatch.setattr(store, "checkpoint_wal_truncate", _checkpoint)
+    privacy = PrivacyManager(
+        store,
+        security_cfg=load_config("config").security,
+        on_ram_evict=_evict,
+    )
+
+    async def _run() -> Any:
+        return await privacy.purge_events([ev_id], now=SWEEP_AT)
+
+    return calls, _run, privacy, store, ev_id
+
+
+async def _stm_wiped(store: SqliteCognitiveStore, ev_id: str) -> tuple[str, bool]:
+    async with store.read_conn.execute(
+        "SELECT raw_content, tombstoned_at IS NOT NULL FROM short_term_events WHERE event_id = ?",
+        (ev_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    assert row is not None
+    return str(row[0]), bool(row[1])
+
+
+async def test_purge_post_commit_steps_all_run_when_none_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls, run, privacy, store, ev_id = await _purge_rig(tmp_path, monkeypatch, set())
+    try:
+        report = await run()
+        assert calls == PURGE_STEPS
+        assert report.stm_purged == 1 and report.wal_truncated is True
+        assert await _stm_wiped(store, ev_id) == ("", True)
+        assert privacy.is_fenced(ev_id) and privacy._fence_claims == {}
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    ("fail", "raised", "expect_second_log"),
+    [
+        ({"ram_evict"}, "purge evict failed", False),
+        ({"wal_checkpoint"}, "purge checkpoint failed", False),
+        ({"ram_evict", "wal_checkpoint"}, "purge evict failed", True),
+    ],
+)
+async def test_purge_failed_post_commit_step_runs_the_rest_then_raises_the_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fail: set[str],
+    raised: str,
+    expect_second_log: bool,
+) -> None:
+    calls, run, privacy, store, ev_id = await _purge_rig(tmp_path, monkeypatch, fail)
+    try:
+        with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match=raised):
+            await run()
+        assert calls == PURGE_STEPS
+        assert await _stm_wiped(store, ev_id) == ("", True)
+        assert privacy.is_fenced(ev_id) and privacy._fence_claims == {}
+        if expect_second_log:
+            assert any("wal_checkpoint" in rec.message for rec in caplog.records)
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    ("cancel_step", "expected_calls"),
+    [
+        ("ram_evict", ["ram_evict"]),
+        ("wal_checkpoint", ["ram_evict", "wal_checkpoint"]),
+    ],
+)
+async def test_purge_post_commit_cancellation_propagates_immediately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_step: str,
+    expected_calls: list[str],
+) -> None:
+    calls, run, privacy, store, ev_id = await _purge_rig(
+        tmp_path, monkeypatch, set(), cancel={cancel_step}
+    )
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await run()
+        assert calls == expected_calls
+        assert await _stm_wiped(store, ev_id) == ("", True)
+        assert privacy.is_fenced(ev_id) and privacy._fence_claims == {}
+    finally:
+        await store.close()

@@ -207,9 +207,7 @@ def build_engine_components(
         effective_checker = make_mock_aware_slot_checker(current_client, current_queue)
 
     aging_interval = (
-        profile.server.scheduler.aging_interval_sec
-        if profile.server is not None
-        else 10.0
+        profile.server.scheduler.aging_interval_sec if profile.server is not None else 10.0
     )
     resource_allocator = PriorityResourceAllocator(
         max_queue_depth=32,
@@ -270,6 +268,7 @@ def build_engine_components(
         world_state=world_state,
         personal_server=personal_mcp,
         home_server=home_mcp,
+        enabled_toolsets=app_config.mcp_servers.enabled_executive_toolsets(),
     )
 
     micro_gate = MicroGate(

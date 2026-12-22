@@ -79,8 +79,6 @@ _EXECUTED_OR_INFLIGHT_STATES = frozenset(
 )
 
 
-
-
 def compute_ltm_retention_expiry(
     source_event_time: datetime,
     tier: PermissionTier,
@@ -125,8 +123,6 @@ class PurgeReport:
     belief_vecs_deleted: int = 0
     goals_redacted: int = 0
     goals_reconciled: int = 0
-
-
 
 
 class _FenceClaim:
@@ -227,9 +223,7 @@ class PrivacyManager:
         """Record RAM-only / ephemeral evicted IDs in the Purge Fence as well (CRITICAL-3).
         These entries are permanent: no flow's rollback removes them (R-FN1)."""
         if self._retention_anchor_fence_suppress:
-            added = [
-                rid for rid in record_ids if rid not in self._retention_anchor_fence_suppress
-            ]
+            added = [rid for rid in record_ids if rid not in self._retention_anchor_fence_suppress]
         else:
             added = list(record_ids)
         self._purge_fence.update(added)
@@ -882,7 +876,13 @@ class PrivacyManager:
                             """,
                             batch,
                         ) as cur:
-                            for aid, tool_name, target_res, state, red_reason in await cur.fetchall():
+                            for (
+                                aid,
+                                tool_name,
+                                target_res,
+                                state,
+                                red_reason,
+                            ) in await cur.fetchall():
                                 if (
                                     preserve_safety_stubs
                                     and str(state) in _EXECUTED_OR_INFLIGHT_STATES
@@ -1089,11 +1089,32 @@ class PrivacyManager:
             raise
         fence_claim.commit()
 
+        # After the commit (R-PC1): RAM eviction and the WAL checkpoint each run even if an
+        # earlier one failed, since the purge is already durable. The first failure is re-raised
+        # at the end; later ones are logged. Cancellation still propagates at once.
+        post_commit_error: Exception | None = None
+
+        def _post_commit_failed(step: str, exc: Exception) -> None:
+            nonlocal post_commit_error
+            if post_commit_error is None:
+                post_commit_error = exc
+            else:
+                logger.error("Purge post-commit step %s also failed: %r", step, exc)
+
         # Evict RAM ONLY after the SQLite transaction has committed cleanly (H3).
         if self._on_ram_evict is not None:
-            self._on_ram_evict(all_purged | gc_removed_anchors)
+            try:
+                self._on_ram_evict(all_purged | gc_removed_anchors)
+            except Exception as exc:  # noqa: BLE001 - re-raised after the remaining steps
+                _post_commit_failed("ram_evict", exc)
 
-        wal_truncated = await self._store.checkpoint_wal_truncate()
+        try:
+            wal_truncated = await self._store.checkpoint_wal_truncate()
+        except Exception as exc:  # noqa: BLE001 - re-raised after the remaining steps
+            wal_truncated = False
+            _post_commit_failed("wal_checkpoint", exc)
+        if post_commit_error is not None:
+            raise post_commit_error
 
         return PurgeReport(
             root_event_ids=tuple(root_ids),
@@ -1179,10 +1200,11 @@ class PrivacyManager:
                             has_anchors = (await cur_a.fetchone()) is not None
                         if has_anchors:
                             gc_removed_anchors.clear()
-                            anchors_removed, edges_deleted = (
-                                await self._store._gc_orphan_source_anchors_in_tx(
-                                    conn, removed_ids_out=gc_removed_anchors
-                                )
+                            (
+                                anchors_removed,
+                                edges_deleted,
+                            ) = await self._store._gc_orphan_source_anchors_in_tx(
+                                conn, removed_ids_out=gc_removed_anchors
                             )
                             if gc_removed_anchors:
                                 fence_claim.claim(gc_removed_anchors)
@@ -1231,9 +1253,7 @@ class PrivacyManager:
             if post_commit_error is None:
                 post_commit_error = exc
             else:
-                logger.error(
-                    "Retention sweep post-commit step %s also failed: %r", step, exc
-                )
+                logger.error("Retention sweep post-commit step %s also failed: %r", step, exc)
 
         # Evict ONLY the actually-wiped IDs from RAM after commit succeeds.
         evictor = self._on_retention_ram_evict or self._on_ram_evict

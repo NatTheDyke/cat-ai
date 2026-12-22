@@ -1,13 +1,14 @@
 # Scoped MCP Server & Toolset Configuration (ARCHITECTURE.md v2.3 §9)
 #
-# Fixed canonical ordering for Executive fast toolsets (`personal`, `home`) ensures
-# KV prefix cache invariance across turns. High-noise toolsets (`web_research`,
-# `dev_tools`) are strictly quarantined to isolated workers (id_slot=2) and MUST
-# NEVER appear in `executive_fixed_toolsets`.
+# Fixed canonical ordering for Executive fast toolsets ensures KV prefix cache
+# invariance across turns. `home` (`virtual_home`) is disabled in default runtime
+# until live Home Assistant MCP is configured (re-enabled in tests via tests/conftest.py).
+# High-noise toolsets (`web_research`, `dev_tools`) are strictly quarantined to
+# isolated workers (id_slot=2) and MUST NEVER appear in `executive_fixed_toolsets`.
 
 executive_fixed_toolsets:
   - "personal"
-  - "home"
+  # - "home"
 
 worker_toolsets:
   research:
@@ -32,7 +33,7 @@ servers:
   home:
     transport: "builtin"
     module: "cat_ai.mcp.builtin_servers.virtual_home"
-    enabled: true
+    enabled: false
   web_research:
     transport: "builtin"
     module: "cat_ai.mcp.builtin_servers.readability_fetch"

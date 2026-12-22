@@ -128,7 +128,6 @@ logger = logging.getLogger(__name__)
 _MAX_CONFLICT_NOTES_PER_STREAM: int = 32
 
 
-
 class CognitiveEngine:
     """End-to-end Phase 2 cognitive runtime (v2.3) with restart persistence and full observability."""
 
@@ -265,6 +264,7 @@ class CognitiveEngine:
             render_goal_context=self._goal_context.render_goal_context,
             update_goal_status=self._goal_ops.update_goal_status,
             grounded_reply_text=grounded_reply_text,
+            mark_watch_fired=self.agenda.mark_fired,
         )
         self._control = ControlLane(
             config=self.config,
@@ -372,9 +372,6 @@ class CognitiveEngine:
     async def wait_idle(self) -> None:
         """Await completion of all pending turn tasks and active Slot 2 worker jobs."""
         await self._turns.wait_idle(self.workers)
-
-            # TODO(D-I): tell the owner privately that the work was dropped. Deferred in this
-            # phase (docs/REMAINING_WORK.md §4).
 
     def _evict_belief_conflicts(self, target_ids: set[str]) -> None:
         if not target_ids or not self._belief_conflicts_by_stream:
@@ -540,7 +537,8 @@ class CognitiveEngine:
         self,
         stream_id: str,
         *,
-        audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] | None = None,
+        audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"]
+        | None = None,
         known_audience_ids: tuple[str, ...] | None = None,
         capture_policy: CapturePolicy | None = None,
     ) -> SituationalState:
@@ -581,7 +579,8 @@ class CognitiveEngine:
         self,
         stream_id: str,
         *,
-        audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] | None = None,
+        audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"]
+        | None = None,
         known_audience_ids: tuple[str, ...] | None = None,
         capture_policy: CapturePolicy | None = None,
     ) -> SituationalState:
@@ -898,7 +897,9 @@ class CognitiveEngine:
     # Internal Helpers & Bus Callbacks
     # ------------------------------------------------------------------
 
-    def _ensure_private_dm_situation(self, dm_stream: str, owner_person_id: str) -> SituationalState:
+    def _ensure_private_dm_situation(
+        self, dm_stream: str, owner_person_id: str
+    ) -> SituationalState:
         """Ensure dm:<owner> defaults to private_dm without clobbering existing config."""
         return ensure_private_dm_situation(self.world_state, dm_stream, owner_person_id)
 
@@ -992,7 +993,11 @@ class CognitiveEngine:
             delivery_id = event.payload.get("delivery_id")
             vis_scope = str(
                 event.payload.get("visibility_scope")
-                or (f"private:{owner}" if (event.stream_id.startswith("dm:") and owner) else "household")
+                or (
+                    f"private:{owner}"
+                    if (event.stream_id.startswith("dm:") and owner)
+                    else "household"
+                )
             )
 
             # Gather ALL lineage & fence IDs (reminder, goal, source_event_id, persisted parents)
@@ -1226,7 +1231,9 @@ class CognitiveEngine:
             return
         payload = event.payload or {}
         raw_ids = payload.get("assertion_ids")
-        assertion_ids = tuple(str(aid) for aid in raw_ids if aid) if isinstance(raw_ids, list) else ()
+        assertion_ids = (
+            tuple(str(aid) for aid in raw_ids if aid) if isinstance(raw_ids, list) else ()
+        )
         if assertion_ids and self.privacy.any_parent_fenced(assertion_ids):
             return
         notes = self._belief_conflicts_by_stream.setdefault(stream_id, [])

@@ -197,7 +197,9 @@ class ServerLaunchConfig(FrozenModel):
         - `kv_unified=False`: `min(model_max_ctx, ctx_size // max(parallel_slots, 1))`.
         """
         if self.kv_unified:
-            raw = self.kv_unified_per_slot if self.kv_unified_per_slot is not None else self.ctx_size
+            raw = (
+                self.kv_unified_per_slot if self.kv_unified_per_slot is not None else self.ctx_size
+            )
             return max(min(raw, self.ctx_size, self.model_max_ctx), 1)
         return max(min(self.ctx_size // max(self.parallel_slots, 1), self.model_max_ctx), 1)
 
@@ -400,6 +402,19 @@ class McpServersConfig(FrozenModel):
             )
         return self
 
+    def is_executive_toolset_enabled(self, toolset: str) -> bool:
+        """Return True iff `toolset` is mounted for Executive and not disabled under `servers`."""
+        if toolset not in self.executive_fixed_toolsets:
+            return False
+        entry = self.servers.get(toolset)
+        return True if entry is None else entry.enabled
+
+    def enabled_executive_toolsets(self) -> frozenset[str]:
+        """Return the set of enabled fast Executive toolsets."""
+        return frozenset(
+            t for t in self.executive_fixed_toolsets if self.is_executive_toolset_enabled(t)
+        )
+
 
 class ModelsConfig(FrozenModel):
     active_profile: str
@@ -587,7 +602,9 @@ def load_config(
     security_cfg = SecurityConfig.model_validate(_load_yaml(base / "security.yaml"))
 
     mcp_raw = _load_optional_yaml(base / "mcp_servers.yaml")
-    mcp_cfg = McpServersConfig.model_validate(mcp_raw) if mcp_raw is not None else McpServersConfig()
+    mcp_cfg = (
+        McpServersConfig.model_validate(mcp_raw) if mcp_raw is not None else McpServersConfig()
+    )
 
     embeddings_raw = _load_optional_yaml(base / "embeddings.yaml")
     if embeddings_raw is not None:

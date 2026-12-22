@@ -47,6 +47,7 @@ from cat_ai.security.context_assembler import (
     assemble_context_bundle,
     combine_labels,
     label_from_watch_item,
+    label_not_expired,
     label_permits_persistence,
     label_permitted_for_audience,
     owner_scoped_observation_label,
@@ -84,6 +85,7 @@ class PrivateWatchLane:
         render_goal_context: Callable[..., tuple[dict[str, UUID], str, str]],
         update_goal_status: Callable[..., Awaitable[Any]],
         grounded_reply_text: Callable[[object, ExecutiveCallResult], str | None],
+        mark_watch_fired: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self.config = config
         self.world_state = world_state
@@ -97,6 +99,7 @@ class PrivateWatchLane:
         self._render_goal_context = render_goal_context
         self._update_goal_status = update_goal_status
         self._grounded_reply_text = grounded_reply_text
+        self._mark_watch_fired = mark_watch_fired
 
     async def emit_out_of_band(
         self,
@@ -106,12 +109,15 @@ class PrivateWatchLane:
         is_ephemeral: bool,
         percept_label: InformationLabel,
         private_by_owner: dict[str, list[WatchItem]],
+        turn_abort: asyncio.Event | None = None,
     ) -> None:
         """
         Deliver concise out-of-band private DM nudge(s) per distinct owner when a direct
         addressed turn (or public watch) also matched private_dm_only WatchItem(s) (A1 / M1).
         """
         for owner_pid, owner_watches in private_by_owner.items():
+            if turn_abort is not None and turn_abort.is_set():
+                break
             dm_stream = f"dm:{owner_pid}"
             dm_sit = ensure_private_dm_situation(self.world_state, dm_stream, owner_pid)
             dm_allowed_scopes = await self._allowed_scopes_for_stream(dm_sit)
@@ -120,15 +126,18 @@ class PrivateWatchLane:
             if not label_permitted_for_audience(obs_label, dm_allowed_scopes):
                 continue
             # P4H-1: a watch whose label the DM may not show (e.g. it also carries the scope of
-            # the channel it came from) is left out, so the rest are still nudged.
-            owner_watches = [
-                w
-                for w in owner_watches
-                if label_permitted_for_audience(label_from_watch_item(w), dm_allowed_scopes)
-            ]
-            if not owner_watches:
+            # the channel it came from, or has expired) is left out, so the rest are still nudged.
+            admitted_watches: list[tuple[WatchItem, InformationLabel]] = []
+            for w in owner_watches:
+                w_label = label_from_watch_item(w)
+                if label_permitted_for_audience(w_label, dm_allowed_scopes) and label_not_expired(
+                    w_label, now=percept.timestamp
+                ):
+                    admitted_watches.append((w, w_label))
+            if not admitted_watches:
                 continue
-            watch_labels = [label_from_watch_item(w) for w in owner_watches]
+            owner_watches = [w for w, _ in admitted_watches]
+            watch_labels = [lbl for _, lbl in admitted_watches]
             nudge_label = combine_labels([obs_label, *watch_labels], retention_class="derived")
             dm_ephemeral = (
                 is_ephemeral
@@ -144,12 +153,14 @@ class PrivateWatchLane:
             if self.privacy.any_parent_fenced(owner_source_ids):
                 continue
             nudge_goal_id = (
-                next((w.source_goal_id for w in owner_watches if w.source_goal_id is not None), None)
+                next(
+                    (w.source_goal_id for w in owner_watches if w.source_goal_id is not None), None
+                )
                 or uuid4()
             )
             watch_summary = "; ".join(w.description for w in owner_watches)
             nudge_text = f"Private heads-up (from {percept.stream_id}): {watch_summary}"
-            await self.output.emit(
+            emitted = await self.output.emit(
                 trace_id=percept.trace_id,
                 goal_id=nudge_goal_id,
                 target_stream_id=dm_stream,
@@ -163,7 +174,15 @@ class PrivateWatchLane:
                 retention_expires_at=nudge_label.content_expires_at,
                 allowed_scopes=dm_allowed_scopes,
                 now=percept.timestamp,
+                abort_event=turn_abort,
             )
+            if emitted is not None and self._mark_watch_fired is not None:
+                for watch in owner_watches:
+                    await self._mark_watch_fired(
+                        watch.watch_id,
+                        now=percept.timestamp,
+                        persist=(not dm_ephemeral),
+                    )
 
     async def handle_ambient(
         self,
@@ -191,6 +210,8 @@ class PrivateWatchLane:
         last_emitted: OutgoingAction | None = None
 
         for owner_pid, owner_watches in private_by_owner.items():
+            if turn_abort.is_set():
+                break
             dm_stream = f"dm:{owner_pid}"
             dm_sit = ensure_private_dm_situation(self.world_state, dm_stream, owner_pid)
             dm_allowed_scopes = await self._allowed_scopes_for_stream(dm_sit)
@@ -198,10 +219,14 @@ class PrivateWatchLane:
 
             owner_person = await self.store.get_person(owner_pid)
             owner_tier = (
-                owner_person.permission_tier if owner_person is not None else PermissionTier.HOUSEHOLD
+                owner_person.permission_tier
+                if owner_person is not None
+                else PermissionTier.HOUSEHOLD
             )
 
-            def _can_read_for_owner(entity_id: str, _tier: PermissionTier = owner_tier, _pid: str = owner_pid) -> bool:
+            def _can_read_for_owner(
+                entity_id: str, _tier: PermissionTier = owner_tier, _pid: str = owner_pid
+            ) -> bool:
                 return self.policy.can_read_resource(
                     entity_id,
                     permission_tier=_tier,
@@ -233,9 +258,7 @@ class PrivateWatchLane:
                     for sc in t.effective_label.visibility_constraints
                 ):
                     continue
-                scoped_turn_label = owner_scoped_observation_label(
-                    t.effective_label, owner_pid
-                )
+                scoped_turn_label = owner_scoped_observation_label(t.effective_label, owner_pid)
                 if not label_permitted_for_audience(scoped_turn_label, dm_allowed_scopes):
                     continue
                 owner_window_frags.append(
@@ -293,7 +316,9 @@ class PrivateWatchLane:
                 str(w.source_event_id) for w in owner_watches if w.source_event_id is not None
             ]
             owner_source_ids = list(
-                dict.fromkeys([event_id, *owner_watch_src_ids, *dm_bundle.effective_label.source_ids])
+                dict.fromkeys(
+                    [event_id, *owner_watch_src_ids, *dm_bundle.effective_label.source_ids]
+                )
             )
             if self.privacy.any_parent_fenced(owner_source_ids):
                 continue
@@ -319,9 +344,7 @@ class PrivateWatchLane:
                 f"[{watch_summary}]. Compose a concise private nudge to be sent to {dm_stream}; "
                 f"stay silent in {percept.stream_id}."
             )
-            dm_history = tuple(
-                f.content for f in dm_bundle.fragments if f.kind == "window_turn"
-            )
+            dm_history = tuple(f.content for f in dm_bundle.fragments if f.kind == "window_turn")
             exec_res = await self._deliberate_with_optional_stream(
                 stream_target=dm_stream,
                 target_sit=dm_sit,
@@ -344,7 +367,11 @@ class PrivateWatchLane:
                 now=percept.timestamp,
                 priority=PRIORITY_EXECUTIVE_ASYNC,
             )
-            if exec_res.aborted or self.privacy.any_parent_fenced(owner_source_ids):
+            if (
+                exec_res.aborted
+                or turn_abort.is_set()
+                or self.privacy.any_parent_fenced(owner_source_ids)
+            ):
                 continue
 
             trace_cap = CapturePolicy.NO_STORE if dm_ephemeral else effective_capture
@@ -378,9 +405,7 @@ class PrivateWatchLane:
             # written from that whole bundle (room turns included), so the purge and the
             # retention sweep must reach it through any of them.
             dm_goal_parents = tuple(
-                dict.fromkeys(
-                    (*owner_watch_src_ids, *dm_bundle.effective_label.source_ids)
-                )
+                dict.fromkeys((*owner_watch_src_ids, *dm_bundle.effective_label.source_ids))
             )
             dm_goal = await self.goals.create_goal(
                 stream_id=dm_stream,
@@ -389,7 +414,9 @@ class PrivateWatchLane:
                 visibility_constraints=dm_bundle.effective_label.visibility_constraints,
                 audience_revision=dm_sit.audience_revision,
                 label=dm_bundle.effective_label,
-                summary=getattr(out, "goal_summary", None) or watch_summary[:120] or "Private nudge",
+                summary=getattr(out, "goal_summary", None)
+                or watch_summary[:120]
+                or "Private nudge",
                 source_event_id=event_id,
                 extra_parent_event_ids=dm_goal_parents,
                 ephemeral=dm_ephemeral,
@@ -415,7 +442,15 @@ class PrivateWatchLane:
                 retention_expires_at=dm_bundle.effective_label.content_expires_at,
                 allowed_scopes=dm_allowed_scopes,
                 now=percept.timestamp,
+                abort_event=turn_abort,
             )
             if emitted is not None:
                 last_emitted = emitted
+                if self._mark_watch_fired is not None:
+                    for watch in owner_watches:
+                        await self._mark_watch_fired(
+                            watch.watch_id,
+                            now=percept.timestamp,
+                            persist=(not dm_ephemeral),
+                        )
         return last_emitted

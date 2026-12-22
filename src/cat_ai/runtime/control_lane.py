@@ -268,9 +268,7 @@ class ControlLane:
                 aborted_cnt = self._turns.abort_stream_turns(
                     percept.stream_id,
                     only_owner_person_id=(
-                        None
-                        if (is_owner_cancel and cancel_kind == "plural")
-                        else ident.person_id
+                        None if (is_owner_cancel and cancel_kind == "plural") else ident.person_id
                     ),
                 )
                 if aborted_cnt == 0 and is_owner_cancel:
@@ -409,17 +407,15 @@ class ControlLane:
         stream_confs = self.goals.pending_confirmations_for_stream(
             percept.stream_id, now=percept.timestamp
         )
-        visible_confs = []
+        visible_confs: list[tuple[Any, GoalRecord]] = []
         prompt_source_ids: list[str] = [source_event_id]
         for c in stream_confs:
             if ident.person_id is None or ident.person_id not in c.required_approver_ids:
                 continue
             parent_goal = self.goals.get_goal(c.goal_id) or await self.store.get_goal(c.goal_id)
-            if parent_goal is None or not goal_visible_to_audience(
-                parent_goal, allowed_scopes
-            ):
+            if parent_goal is None or not goal_visible_to_audience(parent_goal, allowed_scopes):
                 continue
-            visible_confs.append(c)
+            visible_confs.append((c, parent_goal))
             conf_src = self.goals.source_event_for_confirmation(c.confirmation_id)
             if conf_src:
                 prompt_source_ids.append(conf_src)
@@ -428,21 +424,17 @@ class ControlLane:
         dedup_sources = list(dict.fromkeys(s for s in prompt_source_ids if s))
         # P4C-1: the prompt lists the proposals' own text, so it carries their labels too.
         listed_labels: list[InformationLabel] = [percept_label]
-        for c in visible_confs:
-            conf_goal = self.goals.get_goal(c.goal_id)
-            if conf_goal is not None:
-                listed_labels.append(conf_goal.label or unclassified_goal_label(conf_goal))
-                listed_labels.append(confirmation_proposal_label(c, conf_goal))
-            elif c.label is not None:
-                listed_labels.append(c.label)
+        for c, conf_goal in visible_confs:
+            listed_labels.append(conf_goal.label or unclassified_goal_label(conf_goal))
+            listed_labels.append(confirmation_proposal_label(c, conf_goal))
         listed_label = combine_labels(listed_labels, retention_class="derived")
         if visible_confs:
-            listed = "; ".join(c.action_summary for c in visible_confs)
+            listed = "; ".join(c.action_summary for c, _ in visible_confs)
             prompt_text = (
                 "Multiple confirmations are pending in this stream—please specify which "
                 f"action you are approving ({listed})."
             )
-            prompt_goal_id = visible_confs[0].goal_id
+            prompt_goal_id = visible_confs[0][0].goal_id
         else:
             prompt_text = (
                 "You have multiple pending confirmations; please specify which one you mean."
@@ -518,7 +510,9 @@ class ControlLane:
             and vis_scope == f"private:{ident.person_id}"
         ):
             target_stream = f"dm:{ident.person_id}"
-            target_sit = ensure_private_dm_situation(self.world_state, target_stream, ident.person_id)
+            target_sit = ensure_private_dm_situation(
+                self.world_state, target_stream, ident.person_id
+            )
             target_allowed_scopes = await self._allowed_scopes_for_stream(target_sit)
 
         cancel_source_ids: list[str] = [source_event_id]
@@ -536,9 +530,7 @@ class ControlLane:
             else:
                 # P4C-2: an unclassified (legacy) goal counts as tainted, never clean, and its
                 # summary stays withheld here as it is from prompts (C3, D-B).
-                cancel_labels.append(
-                    unclassified_goal_label(ref_g, source_ids=tuple(goal_sources))
-                )
+                cancel_labels.append(unclassified_goal_label(ref_g, source_ids=tuple(goal_sources)))
                 summary = UNCLASSIFIED_GOAL_SUMMARY
             cancel_source_ids.extend(goal_sources)
             acts = await self.actions.list_for_goal(g.goal_id)
@@ -561,7 +553,11 @@ class ControlLane:
         dedup_sources = list(dict.fromkeys(s for s in cancel_source_ids if s))
         combined_cancel_label = combine_labels(cancel_labels, retention_class="derived")
         combined_cancel_label = combined_cancel_label.model_copy(
-            update={"source_ids": tuple(dict.fromkeys([*combined_cancel_label.source_ids, *dedup_sources]))}
+            update={
+                "source_ids": tuple(
+                    dict.fromkeys([*combined_cancel_label.source_ids, *dedup_sources])
+                )
+            }
         )
         return await self.output.emit(
             trace_id=percept.trace_id,
@@ -570,7 +566,9 @@ class ControlLane:
             text=msg,
             source_event_ids=dedup_sources,
             visibility_scope=vis_scope,
-            persist_efference=(persist_efference and label_permits_persistence(combined_cancel_label)),
+            persist_efference=(
+                persist_efference and label_permits_persistence(combined_cancel_label)
+            ),
             label=combined_cancel_label,
             expected_audience_revision=target_sit.audience_revision,
             retention_expires_at=combined_cancel_label.content_expires_at,
@@ -601,9 +599,7 @@ class ControlLane:
                 if self.goals.is_ephemeral(pending_conf.goal_id)
                 else await self.goals.refresh_goal_from_store(pending_conf.goal_id)
             )
-            if parent_goal is None or not goal_visible_to_audience(
-                parent_goal, allowed_scopes
-            ):
+            if parent_goal is None or not goal_visible_to_audience(parent_goal, allowed_scopes):
                 return await self.output.emit(
                     trace_id=percept.trace_id,
                     goal_id=uuid4(),
@@ -669,9 +665,7 @@ class ControlLane:
             else:
                 # C3: an unclassifiable (legacy) parent goal counts as tainted, never clean.
                 label_inputs.append(
-                    unclassified_goal_label(
-                        parent_goal, source_ids=tuple(outcome.source_event_ids)
-                    )
+                    unclassified_goal_label(parent_goal, source_ids=tuple(outcome.source_event_ids))
                 )
             if pending_conf is not None:
                 # P4B-1: the reply reports the proposal's output, so it carries its label.

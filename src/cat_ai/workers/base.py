@@ -17,6 +17,7 @@ import logging
 import math
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -61,6 +62,7 @@ ALLOWED_WORKER_TOOLSETS: dict[str, frozenset[str]] = {
 _UNTRUSTED_CLOSE_TAG = "</untrusted_external_data>"
 _UNTRUSTED_OPEN_TAG = "<untrusted_external_data>"
 _UNTRUSTED_CLOSE_RE = re.compile(r"</\s*untrusted_external_data\s*>", re.IGNORECASE)
+_MAX_REPORTED_DROPS: int = 1024
 
 
 @runtime_checkable
@@ -406,7 +408,9 @@ class BaseWorker:
             name = spec.get("tool_name", "")
             desc = spec.get("description", "")
             args = spec.get("args", {})
-            args_str = ", ".join(f"{k}: {v}" for k, v in args.items()) if isinstance(args, dict) else ""
+            args_str = (
+                ", ".join(f"{k}: {v}" for k, v in args.items()) if isinstance(args, dict) else ""
+            )
             lines.append(f"- {name}({args_str}): {desc}")
         return "\n".join(lines)
 
@@ -547,7 +551,10 @@ class BaseWorker:
             # First run role-level budget truncation guardrail if text exceeds role budget.
             # Then trim observations cleanly before touching task context.
             obs_budget_total = max(
-                user_max_chars - len(f"=== TASK CONTEXT ===\n{cur_context}") - len(round_footer) - 80,
+                user_max_chars
+                - len(f"=== TASK CONTEXT ===\n{cur_context}")
+                - len(round_footer)
+                - 80,
                 0,
             )
             if obs_list and obs_budget_total <= 0:
@@ -1293,7 +1300,7 @@ class WorkerRunner:
         self._consumed_job_ids: set[UUID] = set()
         self._closed: bool = False
         self._drop_listener: Callable[[SubmittedWorkerJob], None] | None = None
-        self._reported_drops: set[UUID] = set()
+        self._reported_drops: OrderedDict[UUID, None] = OrderedDict()
 
     def set_drop_listener(self, listener: Callable[[SubmittedWorkerJob], None] | None) -> None:
         """
@@ -1309,7 +1316,9 @@ class WorkerRunner:
             return
         if job.job_id in self._reported_drops:
             return
-        self._reported_drops.add(job.job_id)
+        self._reported_drops[job.job_id] = None
+        while len(self._reported_drops) > _MAX_REPORTED_DROPS:
+            self._reported_drops.popitem(last=False)
         try:
             self._drop_listener(job)
         except Exception:
@@ -1776,6 +1785,7 @@ class WorkerRunner:
         self._closed = True
         self._submitted_jobs.clear()
         self._completed_records.clear()
+        self._reported_drops.clear()
         handles = list(self._active_handles.values())
         for handle in handles:
             self._suppressed_job_ids.add(handle.job_id)
@@ -1783,3 +1793,4 @@ class WorkerRunner:
         await self.wait_idle()
         self._submitted_jobs.clear()
         self._completed_records.clear()
+        self._reported_drops.clear()

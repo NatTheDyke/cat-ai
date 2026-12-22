@@ -83,9 +83,7 @@ def grounded_reply_text(out: object, res: ExecutiveCallResult) -> str | None:
     return reply_text
 
 
-def receipt_reply_text(
-    res: ExecutiveCallResult, outcomes: Sequence[ToolExecutionOutcome]
-) -> str:
+def receipt_reply_text(res: ExecutiveCallResult, outcomes: Sequence[ToolExecutionOutcome]) -> str:
     """
     The reply after a tool batch. A missing reply, or one with an ungrounded action
     claim, is replaced by the fallback built from the batch's receipts (M3 / P11).
@@ -179,9 +177,7 @@ class StanceHandlers:
 
             call_risk = self.policy.risk_tier_for(call.tool_name)
             call_is_write = call_risk != ToolRiskTier.READ_ONLY
-            call_label = (
-                st.commitment_label if call_is_write else st.broad_bundle.effective_label
-            )
+            call_label = st.commitment_label if call_is_write else st.broad_bundle.effective_label
             call_ephemeral = (
                 st.commitment_ephemeral
                 if call_is_write
@@ -226,11 +222,9 @@ class StanceHandlers:
         # Use isolated receipt context if commitment was isolated away from NO_STORE broad window
         receipt_history = () if st.commitment_isolated else ex.admitted_window_lines
         receipt_recalled = (
-            tuple(
-                f.content
-                for f in st.commitment_bundle.fragments
-                if f.kind == "recalled_memory"
-            )[:4]
+            tuple(f.content for f in st.commitment_bundle.fragments if f.kind == "recalled_memory")[
+                :4
+            ]
             if st.commitment_isolated
             else tuple(st.admitted_recalled_lines[:4])
         )
@@ -241,7 +235,9 @@ class StanceHandlers:
                 situation=ex.output_sit,
                 allowed_scopes=ex.output_allowed_scopes,
                 base_label=(
-                    st.commitment_label if st.commitment_isolated else st.broad_bundle.effective_label
+                    st.commitment_label
+                    if st.commitment_isolated
+                    else st.broad_bundle.effective_label
                 ),
                 now=ctx.percept.timestamp,
             )
@@ -251,9 +247,7 @@ class StanceHandlers:
         result_labels = tuple(o.result_label for o in outcomes if o.result_label is not None)
         result_source_ids = [sid for lbl in result_labels for sid in lbl.source_ids]
         receipt_label = fold_result_labels(receipt_label, outcomes)
-        receipt_source_ids = list(
-            dict.fromkeys([ctx.event_id, *receipt_label.source_ids])
-        )
+        receipt_source_ids = list(dict.fromkeys([ctx.event_id, *receipt_label.source_ids]))
         receipt_ephemeral = ctx.is_ephemeral or not label_permits_persistence(receipt_label)
         receipt_tainted, receipt_taint_sources = add_label_taint(
             st.context_tainted,
@@ -506,23 +500,11 @@ class StanceHandlers:
         assert st.active_goal is not None
         # Tool-free streamable stances (RespondOutput / ClarifyOutput / AskConfirmOutput)
         reply_text = grounded_reply_text(st.out, st.exec_res)
-        if isinstance(st.out, RespondOutput) and not self.goals.has_open_confirmations(
-            st.active_goal.goal_id, now=ctx.percept.timestamp
-        ):
-            completed_goal = await self._update_goal_status(
-                st.active_goal.goal_id,
-                "completed",
-                expected_version=st.active_goal.goal_version,
-                now=ctx.percept.timestamp,
-            )
-            if completed_goal is None:
-                return None
 
-        if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(
-            [*st.broad_source_ids, str(st.active_goal.goal_id)]
-        ):
-            return None
-
+        eff_label: InformationLabel | None = None
+        eff_restrictions: tuple[InheritedRestriction, ...] = ()
+        eff_sources: list[str] = []
+        eff_ephemeral = ctx.is_ephemeral
         if reply_text:
             eff_label, eff_restrictions = self._efference_for_reply(
                 reply_text=reply_text,
@@ -537,6 +519,42 @@ class StanceHandlers:
             )
             eff_sources = list(dict.fromkeys([ctx.event_id, *eff_label.source_ids]))
             eff_ephemeral = ctx.is_ephemeral or not label_permits_persistence(eff_label)
+
+        # Re-check abort, audience revision, fence, and reply label admission BEFORE marking
+        # a tool-free `respond` goal completed (matching `hand_off_to_workers`).
+        fence_ids = [*st.broad_source_ids, *eff_sources, str(st.active_goal.goal_id)]
+        cur_output_sit = self.world_state.get_situation(ex.stream_target)
+        if (
+            self._turns.closing
+            or ctx.turn_abort.is_set()
+            or cur_output_sit.audience_revision != ex.output_sit.audience_revision
+            or self.privacy.any_parent_fenced(fence_ids)
+            or (
+                eff_label is not None
+                and (
+                    not label_permitted_for_audience(eff_label, ex.output_allowed_scopes)
+                    or not label_not_expired(eff_label, now=ctx.percept.timestamp)
+                )
+            )
+        ):
+            return None
+
+        if isinstance(st.out, RespondOutput) and not self.goals.has_open_confirmations(
+            st.active_goal.goal_id, now=ctx.percept.timestamp
+        ):
+            completed_goal = await self._update_goal_status(
+                st.active_goal.goal_id,
+                "completed",
+                expected_version=st.active_goal.goal_version,
+                now=ctx.percept.timestamp,
+            )
+            if completed_goal is None:
+                return None
+
+        if ctx.turn_abort.is_set() or self.privacy.any_parent_fenced(fence_ids):
+            return None
+
+        if reply_text and eff_label is not None:
             return await self.output.emit(
                 trace_id=ctx.percept.trace_id,
                 goal_id=st.active_goal.goal_id,

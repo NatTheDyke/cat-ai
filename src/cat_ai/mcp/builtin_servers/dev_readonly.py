@@ -363,6 +363,8 @@ class DevReadonlyToolset:
             # Prune ignored/restricted directories and any symlinked directories before descent
             pruned_dirs: list[str] = []
             for dname in sorted(dirnames):
+                if deadline is not None and deadline.passed():
+                    return
                 if dname in IGNORED_DIR_NAMES or dname.lower() in _IGNORED_DIR_NAMES_LOWER:
                     continue
                 dpath = current_dir / dname
@@ -510,12 +512,17 @@ class DevReadonlyToolset:
             with resolved.open("rb") as fh:
                 sniff = fh.read(_BINARY_SNIFF_BYTES)
                 sniff_may_truncate = st.st_size > len(sniff)
-                if _decode_utf8_strict_or_boundary(sniff, may_be_truncated=sniff_may_truncate) is None:
+                if (
+                    _decode_utf8_strict_or_boundary(sniff, may_be_truncated=sniff_may_truncate)
+                    is None
+                ):
                     return {"ok": False, "error": "binary_file_not_supported", "read_only": True}
 
                 fh.seek(0)
                 max_end_line = start_line + MAX_READ_LINES - 1
-                requested_end = min(end_line, max_end_line) if end_line is not None else max_end_line
+                requested_end = (
+                    min(end_line, max_end_line) if end_line is not None else max_end_line
+                )
                 truncated = bool(end_line is not None and end_line > max_end_line)
 
                 collected_chunks: list[str] = []
@@ -605,7 +612,11 @@ class DevReadonlyToolset:
 
                     decoded_line = _decode_utf8_strict_or_boundary(raw_line, may_be_truncated=False)
                     if decoded_line is None:
-                        return {"ok": False, "error": "binary_file_not_supported", "read_only": True}
+                        return {
+                            "ok": False,
+                            "error": "binary_file_not_supported",
+                            "read_only": True,
+                        }
 
                     line_utf8_len = len(decoded_line.encode("utf-8"))
                     if collected_bytes + line_utf8_len > max_bytes:

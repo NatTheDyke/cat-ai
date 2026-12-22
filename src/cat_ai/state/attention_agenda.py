@@ -16,7 +16,7 @@ from cat_ai.memory.sqlite_store import SqliteCognitiveStore
 from cat_ai.schemas.common import utc_now
 from cat_ai.schemas.state import AttentionAgenda, SituationalState, WatchItem
 from cat_ai.security.commitment_labels import commitment_storage_label
-from cat_ai.security.context_assembler import label_permitted_for_audience
+from cat_ai.security.context_assembler import label_not_expired, label_permitted_for_audience
 
 _PRIORITY_RANK: dict[str, int] = {"low": 0, "normal": 1, "high": 2}
 _MAX_UTC_DT = datetime.max.replace(tzinfo=UTC)
@@ -39,6 +39,7 @@ def _with_storage_label(item: WatchItem) -> WatchItem:
     """`item` with the label a durable commitment keeps (`commitment_storage_label`)."""
     label = commitment_storage_label(item.label)
     return item if label is item.label else item.model_copy(update={"label": label})
+
 
 class AttentionAgendaManager:
     """Manages active WatchItems persisted in WATCH_ITEMS."""
@@ -71,6 +72,10 @@ class AttentionAgendaManager:
                         or (
                             item.source_goal_id is not None
                             and str(item.source_goal_id) in self._pending_evictions
+                        )
+                        or (
+                            item.label is not None
+                            and any(sid in self._pending_evictions for sid in item.label.source_ids)
                         )
                     ):
                         continue
@@ -268,6 +273,8 @@ class AttentionAgendaManager:
         stream_scope = f"stream:{situation.stream_id}"
         filtered: list[WatchItem] = []
         for item in active.items:
+            if item.label is not None and not label_not_expired(item.label, now=active.updated_at):
+                continue
             scope = item.visibility_scope
             if scope.startswith("private:"):
                 owner = scope.split(":", 1)[1]

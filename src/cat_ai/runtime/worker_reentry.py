@@ -261,9 +261,10 @@ class WorkerReentry:
                 if wrc is None:
                     return
 
-
                 turn_abort = asyncio.Event()
-                self._turns.register_turn_abort(stream_id, turn_abort, owner_person_id=adm.owner_person_id)
+                self._turns.register_turn_abort(
+                    stream_id, turn_abort, owner_person_id=adm.owner_person_id
+                )
                 self._turns.register_goal_abort(goal_id, turn_abort)
 
                 async def _goal_still_active_for_reentry() -> GoalRecord | None:
@@ -320,9 +321,7 @@ class WorkerReentry:
                 if self.goals.get_goal(goal_id) is None:
                     self._goal_handoff_confidence.pop(goal_id, None)
 
-    async def validate_reentry(
-        self, wctx: WorkerTurnContext
-    ) -> WorkerReentryAdmission | None:
+    async def validate_reentry(self, wctx: WorkerTurnContext) -> WorkerReentryAdmission | None:
         """
         Worker re-entry phase 1, authoritative validation: job bookkeeping, cancellation and
         expiry, fences, the live goal and its version, the combined label, the audience
@@ -393,21 +392,14 @@ class WorkerReentry:
         sit = self.world_state.get_situation(wctx.stream_id)
         if sit.audience_revision != wctx.handoff_audience_revision:
             return
-        if (
-            goal.audience_revision is not None
-            and sit.audience_revision != goal.audience_revision
-        ):
+        if goal.audience_revision is not None and sit.audience_revision != goal.audience_revision:
             return
 
         owner_person = (
-            await self.store.get_person(owner_person_id)
-            if owner_person_id is not None
-            else None
+            await self.store.get_person(owner_person_id) if owner_person_id is not None else None
         )
         owner_tier = (
-            owner_person.permission_tier
-            if owner_person is not None
-            else PermissionTier.UNTRUSTED
+            owner_person.permission_tier if owner_person is not None else PermissionTier.UNTRUSTED
         )
         owner_display = (
             owner_person.display_name
@@ -466,9 +458,14 @@ class WorkerReentry:
             or adm.effective_label.provenance == "external_untrusted"
             or adm.effective_label.context_tainted
         )
+        goal_summary = (
+            adm.goal.summary
+            if adm.goal.label is not None
+            else "(summary withheld: unlabelled goal)"
+        )
         body_lines = [
             f"worker={wctx.worker_name} status={wctx.status} provenance={adm.effective_label.provenance}",
-            f"goal_summary={adm.goal.summary}",
+            f"goal_summary={goal_summary}",
         ]
         if wctx.summary:
             body_lines.append(f"summary={wctx.summary}")
@@ -594,9 +591,8 @@ class WorkerReentry:
                 f"[remaining_uses={g.remaining_uses}]"
                 for g in active_grants
             ]
-            goals_block = (
-                f"{goals_block}\nActive goal frozen PreApprovedActions:\n"
-                + "\n".join(grant_lines)
+            goals_block = f"{goals_block}\nActive goal frozen PreApprovedActions:\n" + "\n".join(
+                grant_lines
             )
 
         primary_source_event_id = adm.goal_src_ids[0] if adm.goal_src_ids else None
@@ -621,11 +617,7 @@ class WorkerReentry:
         resume_ctx_ids = list(
             dict.fromkeys(
                 [
-                    *(
-                        f.fragment_id
-                        for f in resume_bundle.fragments
-                        if f.kind == "window_turn"
-                    ),
+                    *(f.fragment_id for f in resume_bundle.fragments if f.kind == "window_turn"),
                     *adm.goal_src_ids,
                     *adm.effective_label.source_ids,
                     str(wctx.goal_id),
@@ -673,14 +665,12 @@ class WorkerReentry:
                 visibility_scope=vis_scope,
                 retention_class="derived",
                 created_at=to_utc_iso(wctx.now),
-                content_expires_at=to_utc_iso(
-                    resume_bundle.effective_label.content_expires_at
-                ),
+                content_expires_at=to_utc_iso(resume_bundle.effective_label.content_expires_at),
             )
         exec_role = self.config.models.current_profile.roles["executive"]
         reentry_budget = exec_role.thinking_budgets.get("tool_simple", 256)
         speaker_header = f"{adm.owner_display} ({adm.owner_tier.value}, internal goal resume)"
-        utterance = f"[Async {wctx.worker_name} worker completed for goal: {adm.goal.summary}]"
+        utterance = f"[Async {wctx.worker_name} worker completed for goal: {goal_summary}]"
 
         return WorkerReentryContext(
             worker_result_block=worker_result_block,
@@ -796,9 +786,7 @@ class WorkerReentry:
         with the goal status transition.
         """
         remaining_jobs = [
-            jid
-            for jid in self.workers.active_jobs_for_goal(wctx.goal_id)
-            if jid != wctx.job_uuid
+            jid for jid in self.workers.active_jobs_for_goal(wctx.goal_id) if jid != wctx.job_uuid
         ]
 
         # C8 decision 3: an observe-only re-entry without a coding worker's verbatim block
@@ -1018,9 +1006,7 @@ class WorkerReentry:
                 [adm.effective_label, worker_receipt_label],
                 retention_class="derived",
             )
-            out_sources = list(
-                dict.fromkeys([*adm.goal_src_ids, *out_label.source_ids])
-            )
+            out_sources = list(dict.fromkeys([*adm.goal_src_ids, *out_label.source_ids]))
             out_ephemeral = wrc.resume_ephemeral or not label_permits_persistence(out_label)
             await self.output.emit(
                 trace_id=wctx.trace_id,
@@ -1086,9 +1072,7 @@ class WorkerReentry:
                 [adm.effective_label, wrc.resume_bundle.effective_label],
                 retention_class="derived",
             )
-            out_sources = list(
-                dict.fromkeys([*adm.goal_src_ids, *out_label.source_ids])
-            )
+            out_sources = list(dict.fromkeys([*adm.goal_src_ids, *out_label.source_ids]))
             out_ephemeral = wrc.resume_ephemeral or not label_permits_persistence(out_label)
             await self.output.emit(
                 trace_id=wctx.trace_id,

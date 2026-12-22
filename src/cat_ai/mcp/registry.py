@@ -120,6 +120,7 @@ class MCPRegistry:
         world_state: WorldStateManager,
         personal_server: PersonalMcpServer,
         home_server: VirtualHomeMcpServer,
+        enabled_toolsets: frozenset[str] | Sequence[str] | None = None,
     ) -> None:
         self._store = store
         self._policy = policy
@@ -128,17 +129,36 @@ class MCPRegistry:
         self._world_state = world_state
         self.personal = personal_server
         self.home = home_server
+        self.enabled_toolsets: frozenset[str] = (
+            frozenset(enabled_toolsets)
+            if enabled_toolsets is not None
+            else frozenset({"personal", "home"})
+        )
         self._meta_by_name: dict[str, dict[str, Any]] = {}
-        for spec in (*self.personal.tool_specs(), *self.home.tool_specs()):
+        for spec in self._enabled_tool_specs():
             self._meta_by_name[spec["tool_name"]] = spec
+
+    def _enabled_tool_specs(self) -> list[dict[str, Any]]:
+        specs: list[dict[str, Any]] = []
+        if "personal" in self.enabled_toolsets:
+            specs.extend(self.personal.tool_specs())
+        if "home" in self.enabled_toolsets:
+            specs.extend(self.home.tool_specs())
+        return specs
+
+    def _is_tool_enabled(self, toolset: str, tool_name: str) -> bool:
+        if toolset not in self.enabled_toolsets:
+            return False
+        prefix = tool_name.split(".", 1)[0] if "." in tool_name else ""
+        return not (prefix in ("personal", "home") and prefix not in self.enabled_toolsets)
 
     def fixed_executive_tool_prompt_block(self) -> str:
         """
-        Fixed canonical ordering of `personal` + `home` tools for Executive's static prefix.
+        Fixed canonical ordering of enabled Executive fast tools for Executive's static prefix.
         Never reorders or toggles dynamically so llama-server KV prefix stays 100% cached.
         """
         lines = ["Available fast MCP tools (call ONLY via stance='execute_tools'):"]
-        for spec in (*self.personal.tool_specs(), *self.home.tool_specs()):
+        for spec in self._enabled_tool_specs():
             lines.append(
                 f"  - [{spec['toolset']}] {spec['tool_name']}({json.dumps(spec['args'], sort_keys=True)})"
             )
@@ -348,12 +368,28 @@ class MCPRegistry:
                 source_event_ids=call_source_ids,
             )
 
+        # 0b. Disabled toolset gate (fail-closed: never propose, confirm, or invoke disabled MCP servers)
+        if not self._is_tool_enabled(normalized_call.toolset, normalized_call.tool_name):
+            return ToolExecutionOutcome(
+                action=self._synthetic_blocked_action(
+                    goal=goal,
+                    call=normalized_call,
+                    state=ActionState.DENIED,
+                    reason="toolset_disabled",
+                    meta=meta,
+                    ts=ts,
+                ),
+                decision=PolicyDecision.DENY,
+                reason="toolset_disabled",
+                source_event_ids=call_source_ids,
+            )
+
         # 1. Durable Side-Effect Gate (P2, P6): NO_STORE / ephemeral contexts NEVER dispatch writes!
-        label_blocks_store = (
-            effective_label is not None and not label_permits_persistence(effective_label)
+        label_blocks_store = effective_label is not None and not label_permits_persistence(
+            effective_label
         )
-        goal_label_blocks_store = (
-            goal.label is not None and not label_permits_persistence(goal.label)
+        goal_label_blocks_store = goal.label is not None and not label_permits_persistence(
+            goal.label
         )
         is_eph = (
             ephemeral
@@ -497,9 +533,7 @@ class MCPRegistry:
             )
 
         # 3. Revalidate live speaker permission & policy against FRESH goal (with live grants!)
-        live_permission = await self._resolve_live_permission(
-            speaker_person_id, speaker_permission
-        )
+        live_permission = await self._resolve_live_permission(speaker_person_id, speaker_permission)
         effective_tainted = context_tainted or (
             effective_label.context_tainted if effective_label is not None else False
         )
@@ -735,9 +769,7 @@ class MCPRegistry:
 
         if not claimed or exec_action is None:
             refreshed = (
-                None
-                if is_eph
-                else await self._goals.refresh_goal_from_store(fresh_goal.goal_id)
+                None if is_eph else await self._goals.refresh_goal_from_store(fresh_goal.goal_id)
             )
             # If a concurrent call exhausted the bounded grant on a still-active goal,
             # cleanly downgrade to CONFIRM_REQUIRED (ZERO duplicate tool invocations!).
@@ -786,9 +818,7 @@ class MCPRegistry:
                         if not action_edges_linked:
                             await _link_edge_sources(str(action.action_id), "action_record")
                             action_edges_linked = True
-                        await _link_edge_sources(
-                            str(conf.confirmation_id), "pending_confirmation"
-                        )
+                        await _link_edge_sources(str(conf.confirmation_id), "pending_confirmation")
                         return ToolExecutionOutcome(
                             action=action,
                             decision=PolicyDecision.CONFIRM_REQUIRED,
@@ -857,6 +887,8 @@ class MCPRegistry:
         pending = self._goals.get_confirmation(confirmation_id)
         if pending is None:
             return None
+        if not self._is_tool_enabled(pending.toolset, pending.tool_name):
+            return None
 
         sit = self._world_state.get_situation(pending.stream_id)
         risk = self._policy.risk_tier_for(pending.tool_name)
@@ -866,6 +898,7 @@ class MCPRegistry:
             self._goals.is_ephemeral(pending.goal_id)
             or self._goals.is_confirmation_ephemeral(confirmation_id)
             or sit.capture_policy == CapturePolicy.NO_STORE
+            or (pending.label is not None and not label_permits_persistence(pending.label))
         )
         # Durable Side-Effect Gate: never execute writes under NO_STORE / ephemeral mode
         if is_write and is_eph:
@@ -885,6 +918,7 @@ class MCPRegistry:
                 labels=(
                     effective_label,
                     cached_goal.label if cached_goal is not None else None,
+                    pending.label,
                 ),
                 now=ts,
             )
@@ -930,7 +964,12 @@ class MCPRegistry:
 
         # Fence check before approval/dispatch
         if self._store.is_fenced(
-            [str(confirmation_id), str(pending.action_id), str(pending.goal_id), *outcome_source_ids]
+            [
+                str(confirmation_id),
+                str(pending.action_id),
+                str(pending.goal_id),
+                *outcome_source_ids,
+            ]
         ):
             return None
 
@@ -942,7 +981,10 @@ class MCPRegistry:
         )
         if person_rec is not None:
             live_tier = person_rec.permission_tier
-            if approver_permission is not None and _TIER_RANK[approver_permission] < _TIER_RANK[live_tier]:
+            if (
+                approver_permission is not None
+                and _TIER_RANK[approver_permission] < _TIER_RANK[live_tier]
+            ):
                 live_tier = approver_permission
         else:
             live_tier = approver_permission or (
@@ -1027,7 +1069,7 @@ class MCPRegistry:
                     fresh_goal.audience_revision,
                     sit.audience_revision,
                 ),
-                labels=(effective_label, fresh_goal.label),
+                labels=(effective_label, fresh_goal.label, conf.label),
                 now=check_ts,
             )
             is not None
@@ -1163,6 +1205,8 @@ class MCPRegistry:
         ]
         try:
             entity_update: tuple[str, dict[str, Any]] | None = None
+            if not self._is_tool_enabled(exec_action.toolset, exec_action.tool_name):
+                raise ValueError(f"Disabled toolset: {exec_action.toolset}")
             if exec_action.toolset == "personal":
                 payload = await self.personal.invoke(
                     exec_action.tool_name,
@@ -1205,12 +1249,11 @@ class MCPRegistry:
                         receipt_summary=None if fenced_after else "read_suppressed_goal_cancelled",
                     )
                     reason = (
-                        "purged_by_privacy_fence"
-                        if fenced_after
-                        else "goal_cancelled_during_read"
+                        "purged_by_privacy_fence" if fenced_after else "goal_cancelled_during_read"
                     )
                     return ToolExecutionOutcome(
-                        action=completed or exec_action.model_copy(update={"state": ActionState.CANCELLED}),
+                        action=completed
+                        or exec_action.model_copy(update={"state": ActionState.CANCELLED}),
                         decision=PolicyDecision.DENY,
                         reason=reason,
                         result_payload=None,
@@ -1427,7 +1470,7 @@ class MCPRegistry:
             or self._world_state.get_situation(stream_id).capture_policy == CapturePolicy.NO_STORE
         )
         hint = action.reconciliation_hint or ""
-        if hint.startswith("read_back:home."):
+        if hint.startswith("read_back:home.") and "home" in self.enabled_toolsets:
             read_tool = hint.removeprefix("read_back:")
             canon_args = canonicalize_tool_arguments(action.tool_name, action.arguments)
             read_args = {k: canon_args[k] for k in ("room", "door") if k in canon_args}
@@ -1447,7 +1490,7 @@ class MCPRegistry:
             await self._world_state.update_observed_entity(stream_id, entity, ephemeral=is_eph)
             return entity
 
-        if hint == "read_back:personal.list_reminders":
+        if hint == "read_back:personal.list_reminders" and "personal" in self.enabled_toolsets:
             try:
                 payload = await self.personal.invoke(
                     "personal.list_reminders",

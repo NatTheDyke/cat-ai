@@ -33,12 +33,8 @@ from cat_ai.schemas.common import (
 )
 
 SQL_CHUNK_SIZE = 500
-_PROTECTED_RETENTION_TIERS = frozenset(
-    {PermissionTier.OWNER, PermissionTier.HOUSEHOLD}
-)
-UNTRUSTED_OR_GUEST_TIERS = frozenset(
-    {PermissionTier.GUEST, PermissionTier.UNTRUSTED}
-)
+_PROTECTED_RETENTION_TIERS = frozenset({PermissionTier.OWNER, PermissionTier.HOUSEHOLD})
+UNTRUSTED_OR_GUEST_TIERS = frozenset({PermissionTier.GUEST, PermissionTier.UNTRUSTED})
 _UNEXECUTED_ACTION_STATES = frozenset(
     {
         ActionState.PROPOSED.value,
@@ -196,9 +192,7 @@ class _CommitmentRetentionPhase:
                         out.add(str(wid))
         return out
 
-    async def unprotected_reminders(
-        self, conn: aiosqlite.Connection, ids: set[str]
-    ) -> set[str]:
+    async def unprotected_reminders(self, conn: aiosqlite.Connection, ids: set[str]) -> set[str]:
         """Live candidate reminders protected by neither their owner nor their goal's owner."""
         out: set[str] = set()
         for batch in chunked(ids):
@@ -347,10 +341,7 @@ class _CommitmentRetentionPhase:
                 prov == "external_untrusted"
                 or ctx_tainted
                 or (not is_eff_row and self.tier_for(spk) in UNTRUSTED_OR_GUEST_TIERS)
-                or (
-                    spk not in (None, "self")
-                    and self.tier_for(spk) in UNTRUSTED_OR_GUEST_TIERS
-                )
+                or (spk not in (None, "self") and self.tier_for(spk) in UNTRUSTED_OR_GUEST_TIERS)
             ):
                 untrusted_expiring_roots.add(eid)
         extra_wiped_stm = wipe_stm_ids - expired_set
@@ -499,9 +490,7 @@ class _CommitmentRetentionPhase:
                     """,
                     batch,
                 ) as cur:
-                    for aid, state, consumed_gid, red_reason, goal_owner_id in (
-                        await cur.fetchall()
-                    ):
+                    for aid, state, consumed_gid, red_reason, goal_owner_id in await cur.fetchall():
                         aid_s = str(aid)
                         if not self.is_protected_owner(goal_owner_id):
                             wipe_action_ids.add(aid_s)
@@ -588,6 +577,7 @@ class SweepRoots:
     direct_expired_anchor_actions: frozenset[str]
     direct_expired_anchor_confs: frozenset[str]
     direct_expired_anchor_commitments: frozenset[str]
+    direct_expired_watches: frozenset[str] = frozenset()
 
     def is_empty(self) -> bool:
         """True when nothing expired: the sweep only collects orphan source anchors."""
@@ -601,6 +591,7 @@ class SweepRoots:
             and not self.direct_expired_anchor_actions
             and not self.direct_expired_anchor_confs
             and not self.direct_expired_anchor_commitments
+            and not self.direct_expired_watches
         )
 
 
@@ -807,6 +798,18 @@ class RetentionSweepPlanner:
         ) as cur:
             direct_expired_confs = {str(r[0]) for r in await cur.fetchall()}
 
+        async with conn.execute(
+            """
+            SELECT watch_id
+            FROM watch_items
+            WHERE expires_at IS NOT NULL
+              AND expires_at <= ?
+              AND tombstoned_at IS NULL
+            """,
+            (now_iso,),
+        ) as cur:
+            direct_expired_watches = {str(r[0]) for r in await cur.fetchall()}
+
         # Defense-in-depth: if any source_anchor passed its own content_expires_at,
         # evaluate its live LTM/efference/trace/action/confirmation descendants against
         # Decision 1 ceilings even if a legacy LTM row lacked content_expires_at.
@@ -822,8 +825,7 @@ class RetentionSweepPlanner:
             expired_anchor_rows = await cur.fetchall()
         expired_anchor_ids = [str(r[0]) for r in expired_anchor_rows]
         expired_anchor_authors: dict[str, str | None] = {
-            str(r[0]): (str(r[1]) if r[1] is not None else None)
-            for r in expired_anchor_rows
+            str(r[0]): (str(r[1]) if r[1] is not None else None) for r in expired_anchor_rows
         }
         expired_anchor_set = set(expired_anchor_ids)
         direct_expired_anchor_stm: set[str] = set()
@@ -863,8 +865,7 @@ class RetentionSweepPlanner:
             cand_at = set(anchor_desc.get("cognitive_trace", set()))
             cand_at |= await self._select_ids(
                 conn,
-                "SELECT trace_row_id FROM trace_context_events "
-                "WHERE context_event_id IN ({ph})",
+                "SELECT trace_row_id FROM trace_context_events WHERE context_event_id IN ({ph})",
                 expired_anchor_set,
             )
             if cand_at:
@@ -892,10 +893,8 @@ class RetentionSweepPlanner:
                     "WHERE confirmation_id IN ({ph})",
                     cand_ac,
                 )
-            direct_expired_anchor_commitments = (
-                await self._untrusted_anchor_commitments_in_tx(
-                    conn, expired_anchor_authors
-                )
+            direct_expired_anchor_commitments = await self._untrusted_anchor_commitments_in_tx(
+                conn, expired_anchor_authors
             )
 
         return SweepRoots(
@@ -911,6 +910,7 @@ class RetentionSweepPlanner:
             direct_expired_anchor_actions=frozenset(direct_expired_anchor_actions),
             direct_expired_anchor_confs=frozenset(direct_expired_anchor_confs),
             direct_expired_anchor_commitments=frozenset(direct_expired_anchor_commitments),
+            direct_expired_watches=frozenset(direct_expired_watches),
         )
 
     async def plan(
@@ -931,6 +931,7 @@ class RetentionSweepPlanner:
         direct_expired_beliefs = set(roots.direct_expired_beliefs)
         direct_expired_episodes = set(roots.direct_expired_episodes)
         direct_expired_confs = set(roots.direct_expired_confs)
+        direct_expired_watches = set(roots.direct_expired_watches)
         expired_anchor_authors = dict(roots.expired_anchor_authors)
         expired_anchor_set = set(roots.expired_anchor_set)
         direct_expired_anchor_stm = set(roots.direct_expired_anchor_stm)
@@ -951,9 +952,7 @@ class RetentionSweepPlanner:
         expired_set = set(expired_ids)
 
         # Lookup static permission tiers for owner protection & LTM retention caps
-        async with conn.execute(
-            "SELECT person_id, permission_tier FROM persons"
-        ) as cur:
+        async with conn.execute("SELECT person_id, permission_tier FROM persons") as cur:
             person_tiers: dict[str, PermissionTier] = {
                 str(r[0]): PermissionTier(str(r[1])) for r in await cur.fetchall()
             }
@@ -966,35 +965,23 @@ class RetentionSweepPlanner:
         )
         _tier_for = commitment_phase.tier_for
 
-        descendants = (
-            await self._collect_descendants(expired_ids)
-            if expired_ids
-            else {}
-        )
+        descendants = await self._collect_descendants(expired_ids) if expired_ids else {}
         cand_stm_ids = (
-            set(descendants.get("short_term_event", set()))
-            | direct_expired_anchor_stm
+            set(descendants.get("short_term_event", set())) | direct_expired_anchor_stm
         ) - expired_set
         cand_goal_ids = set(descendants.get("goal", set()))
         cand_action_ids = (
-            set(descendants.get("action_record", set()))
-            | direct_expired_anchor_actions
+            set(descendants.get("action_record", set())) | direct_expired_anchor_actions
         )
         cand_conf_ids = (
-            set(descendants.get("pending_confirmation", set()))
-            | direct_expired_anchor_confs
+            set(descendants.get("pending_confirmation", set())) | direct_expired_anchor_confs
         )
         cand_watch_ids = set(descendants.get("watch_item", set()))
         cand_reminder_ids = set(descendants.get("reminder", set()))
-        cand_belief_ids = (
-            set(descendants.get("belief_assertion", set())) | direct_expired_beliefs
-        )
-        cand_episode_ids = (
-            set(descendants.get("ltm_episode", set())) | direct_expired_episodes
-        )
+        cand_belief_ids = set(descendants.get("belief_assertion", set())) | direct_expired_beliefs
+        cand_episode_ids = set(descendants.get("ltm_episode", set())) | direct_expired_episodes
         cand_trace_ids = (
-            set(descendants.get("cognitive_trace", set()))
-            | direct_expired_anchor_traces
+            set(descendants.get("cognitive_trace", set())) | direct_expired_anchor_traces
         )
 
         if expired_set:
@@ -1012,9 +999,7 @@ class RetentionSweepPlanner:
         # Filter goals: preserve every goal owned by an OWNER or HOUSEHOLD user.
         wipe_goal_ids: set[str] = set()
         if cand_goal_ids:
-            wipe_goal_ids |= await commitment_phase.unprotected_goals(
-                conn, cand_goal_ids
-            )
+            wipe_goal_ids |= await commitment_phase.unprotected_goals(conn, cand_goal_ids)
 
         if wipe_goal_ids:
             cand_action_ids |= await self._select_ids(
@@ -1024,8 +1009,7 @@ class RetentionSweepPlanner:
             )
             cand_conf_ids |= await self._select_ids(
                 conn,
-                "SELECT confirmation_id FROM pending_confirmations "
-                "WHERE goal_id IN ({ph})",
+                "SELECT confirmation_id FROM pending_confirmations WHERE goal_id IN ({ph})",
                 wipe_goal_ids,
             )
             cand_watch_ids |= await self._select_ids(
@@ -1052,30 +1036,25 @@ class RetentionSweepPlanner:
         # Filter action_records: preserve actions attached to OWNER/HOUSEHOLD goals.
         wipe_action_ids: set[str] = set()
         if cand_action_ids:
-            wipe_action_ids |= await commitment_phase.unprotected_actions(
-                conn, cand_action_ids
-            )
+            wipe_action_ids |= await commitment_phase.unprotected_actions(conn, cand_action_ids)
 
         if wipe_action_ids:
             cand_conf_ids |= await self._select_ids(
                 conn,
-                "SELECT confirmation_id FROM pending_confirmations "
-                "WHERE action_id IN ({ph})",
+                "SELECT confirmation_id FROM pending_confirmations WHERE action_id IN ({ph})",
                 wipe_action_ids,
             )
 
         # Filter pending_confirmations
         wipe_conf_ids: set[str] = set()
         if cand_conf_ids:
-            wipe_conf_ids |= await commitment_phase.unprotected_confirmations(
-                conn, cand_conf_ids
-            )
+            wipe_conf_ids |= await commitment_phase.unprotected_confirmations(conn, cand_conf_ids)
 
-        # Filter watch_items
-        wipe_watch_ids: set[str] = set()
+        # Filter watch_items (unprotected descendants + directly expired watch_items)
+        wipe_watch_ids: set[str] = set(direct_expired_watches)
         if cand_watch_ids:
             wipe_watch_ids |= await commitment_phase.unprotected_watches(
-                conn, cand_watch_ids
+                conn, cand_watch_ids - wipe_watch_ids
             )
 
         # Filter reminders
@@ -1101,9 +1080,7 @@ class RetentionSweepPlanner:
                     """,
                     batch,
                 ) as cur:
-                    for eid, is_eff, ret_cls, gid, spk, vscope, ev_ts in (
-                        await cur.fetchall()
-                    ):
+                    for eid, is_eff, ret_cls, gid, spk, vscope, ev_ts in await cur.fetchall():
                         stm_meta[str(eid)] = (
                             bool(is_eff),
                             str(ret_cls or "derived"),
@@ -1137,9 +1114,7 @@ class RetentionSweepPlanner:
                     if ret_cls == "approved_ltm":
                         continue
                     parents = stm_parents.get(eid, set())
-                    if (parents & wipe_nodes_now) or (
-                        gid is not None and gid in wipe_goal_ids
-                    ):
+                    if (parents & wipe_nodes_now) or (gid is not None and gid in wipe_goal_ids):
                         wipe_stm_ids.add(eid)
                         expired_stm_meta.setdefault(eid, (spk, vscope, ev_ts))
                         changed = True
@@ -1189,9 +1164,7 @@ class RetentionSweepPlanner:
 
             # Fetch author + timestamp + expiry + efference/anchor flags for all ancestors
             # Tuple: (author_pid, vscope, ts_iso, exp_iso, is_efference, is_anchor)
-            source_info: dict[
-                str, tuple[str | None, str, str, str | None, bool, bool]
-            ] = {}
+            source_info: dict[str, tuple[str | None, str, str, str | None, bool, bool]] = {}
             if all_source_ids:
                 for batch in chunked(all_source_ids):
                     ph = ",".join("?" for _ in batch)
@@ -1204,9 +1177,7 @@ class RetentionSweepPlanner:
                         """,
                         batch,
                     ) as cur:
-                        for eid, spk, vscope, ev_ts, is_eff, ret_exp in (
-                            await cur.fetchall()
-                        ):
+                        for eid, spk, vscope, ev_ts, is_eff, ret_exp in await cur.fetchall():
                             spk_s = str(spk) if spk is not None else None
                             source_info[str(eid)] = (
                                 spk_s,
@@ -1240,23 +1211,15 @@ class RetentionSweepPlanner:
                 srcs = ltm_sources.get(rid, set())
                 deadlines: list[datetime] = []
                 own_exp_dt = (
-                    datetime.fromisoformat(own_exp_iso)
-                    if own_exp_iso is not None
-                    else None
+                    datetime.fromisoformat(own_exp_iso) if own_exp_iso is not None else None
                 )
                 if own_exp_dt is not None:
                     deadlines.append(own_exp_dt)
 
                 non_efference_srcs = [
-                    sid
-                    for sid in srcs
-                    if sid in source_info and not source_info[sid][4]
+                    sid for sid in srcs if sid in source_info and not source_info[sid][4]
                 ]
-                efference_srcs = [
-                    sid
-                    for sid in srcs
-                    if sid in source_info and source_info[sid][4]
-                ]
+                efference_srcs = [sid for sid in srcs if sid in source_info and source_info[sid][4]]
 
                 if ret_cls != "approved_ltm":
                     # Non-approved derived assertions/episodes expire with parents
@@ -1268,9 +1231,7 @@ class RetentionSweepPlanner:
                     # one non-efference human or source_anchor ancestor exists (HIGH-2).
                     if non_efference_srcs:
                         for sid in non_efference_srcs:
-                            author_pid, _vscope, src_ts_iso, _exp_iso, _ie, _ia = (
-                                source_info[sid]
-                            )
+                            author_pid, _vscope, src_ts_iso, _exp_iso, _ie, _ia = source_info[sid]
                             src_dt = datetime.fromisoformat(src_ts_iso)
                             tier = _tier_for(author_pid)
                             cap_dt = self._compute_ltm_retention_expiry(src_dt, tier)
@@ -1281,9 +1242,7 @@ class RetentionSweepPlanner:
                         # respect efference row's own retention_expires_at conservatively
                         # instead of misclassifying "self" as UNTRUSTED 1-day.
                         for sid in efference_srcs:
-                            _auth, _vscope, _src_ts, eff_exp_iso, _ie, _ia = (
-                                source_info[sid]
-                            )
+                            _auth, _vscope, _src_ts, eff_exp_iso, _ie, _ia = source_info[sid]
                             if eff_exp_iso is not None:
                                 deadlines.append(datetime.fromisoformat(eff_exp_iso))
                             elif sid in wipe_stm_ids:
@@ -1294,20 +1253,14 @@ class RetentionSweepPlanner:
                     wipe_ids.add(rid)
                 else:
                     # Survives! Tighten stored content_expires_at if policy ceiling is tighter
-                    if eff_exp_dt is not None and (
-                        own_exp_dt is None or eff_exp_dt < own_exp_dt
-                    ):
-                        ltm_expiry_tightenings.append(
-                            (table, pk_col, rid, to_utc_iso(eff_exp_dt))
-                        )
+                    if eff_exp_dt is not None and (own_exp_dt is None or eff_exp_dt < own_exp_dt):
+                        ltm_expiry_tightenings.append((table, pk_col, rid, to_utc_iso(eff_exp_dt)))
                     # Create/keep content-free anchor for expiring human ancestors,
                     # and preserve direct edges if an intermediate efference expires.
                     if non_efference_srcs:
                         non_eff_set = set(non_efference_srcs)
                         for sid in non_eff_set & wipe_stm_ids:
-                            anchors_needed.setdefault(sid, []).append(
-                                (rid, child_kind, eff_exp_dt)
-                            )
+                            anchors_needed.setdefault(sid, []).append((rid, child_kind, eff_exp_dt))
                         if set(efference_srcs) & wipe_stm_ids:
                             for anc_id in non_eff_set - wipe_stm_ids:
                                 parent_kind = (
@@ -1320,9 +1273,7 @@ class RetentionSweepPlanner:
                                 )
                     else:
                         for sid in set(efference_srcs) & wipe_stm_ids:
-                            anchors_needed.setdefault(sid, []).append(
-                                (rid, child_kind, eff_exp_dt)
-                            )
+                            anchors_needed.setdefault(sid, []).append((rid, child_kind, eff_exp_dt))
             return wipe_ids
 
         wipe_belief_ids = await _evaluate_ltm_table(
@@ -1406,9 +1357,7 @@ class RetentionSweepPlanner:
                             """,
                             batch,
                         ) as cur:
-                            for eid, is_eff, ret_cls, spk, vscope, ev_ts in (
-                                await cur.fetchall()
-                            ):
+                            for eid, is_eff, ret_cls, spk, vscope, ev_ts in await cur.fetchall():
                                 if not bool(is_eff):
                                     continue
                                 if str(ret_cls or "derived") == "approved_ltm":
@@ -1452,16 +1401,12 @@ class RetentionSweepPlanner:
                 cand_goal_ids |= step_goals
                 goal_to_check = step_goals - cascade_wiped_nodes
                 if goal_to_check:
-                    step_wiped = await commitment_phase.unprotected_goals(
-                        conn, goal_to_check
-                    )
+                    step_wiped = await commitment_phase.unprotected_goals(conn, goal_to_check)
                     wipe_goal_ids |= step_wiped
                     cascade_wiped_nodes |= step_wiped
 
                 # Expand FK children of newly wiped cascade goals
-                unexpanded_goals = (
-                    wipe_goal_ids & cascade_wiped_nodes
-                ) - cascade_fk_goals_expanded
+                unexpanded_goals = (wipe_goal_ids & cascade_wiped_nodes) - cascade_fk_goals_expanded
                 if unexpanded_goals:
                     cascade_fk_goals_expanded |= unexpanded_goals
                     step_actions |= await self._select_ids(
@@ -1471,14 +1416,12 @@ class RetentionSweepPlanner:
                     )
                     step_confs |= await self._select_ids(
                         conn,
-                        "SELECT confirmation_id FROM pending_confirmations "
-                        "WHERE goal_id IN ({ph})",
+                        "SELECT confirmation_id FROM pending_confirmations WHERE goal_id IN ({ph})",
                         unexpanded_goals,
                     )
                     step_watches |= await self._select_ids(
                         conn,
-                        "SELECT watch_id FROM watch_items "
-                        "WHERE source_goal_id IN ({ph})",
+                        "SELECT watch_id FROM watch_items WHERE source_goal_id IN ({ph})",
                         unexpanded_goals,
                     )
                     step_reminders |= await self._select_ids(
@@ -1499,9 +1442,7 @@ class RetentionSweepPlanner:
                             """,
                             batch,
                         ) as cur:
-                            for eid, ret_cls, spk, vscope, ev_ts in (
-                                await cur.fetchall()
-                            ):
+                            for eid, ret_cls, spk, vscope, ev_ts in await cur.fetchall():
                                 if str(ret_cls or "derived") == "approved_ltm":
                                     continue
                                 eid_s = str(eid)
@@ -1517,21 +1458,17 @@ class RetentionSweepPlanner:
                                 cascade_wiped_nodes.add(eid_s)
 
                 # Expand FK children of newly wiped cascade STM events
-                unexpanded_stm = (
-                    wipe_stm_ids & cascade_wiped_nodes
-                ) - cascade_fk_stm_expanded
+                unexpanded_stm = (wipe_stm_ids & cascade_wiped_nodes) - cascade_fk_stm_expanded
                 if unexpanded_stm:
                     cascade_fk_stm_expanded |= unexpanded_stm
                     step_watches |= await self._select_ids(
                         conn,
-                        "SELECT watch_id FROM watch_items "
-                        "WHERE source_event_id IN ({ph})",
+                        "SELECT watch_id FROM watch_items WHERE source_event_id IN ({ph})",
                         unexpanded_stm,
                     )
                     step_reminders |= await self._select_ids(
                         conn,
-                        "SELECT reminder_id FROM reminders "
-                        "WHERE source_event_id IN ({ph})",
+                        "SELECT reminder_id FROM reminders WHERE source_event_id IN ({ph})",
                         unexpanded_stm,
                     )
 
@@ -1539,9 +1476,7 @@ class RetentionSweepPlanner:
                 cand_action_ids |= step_actions
                 action_to_check = step_actions - cascade_wiped_nodes
                 if action_to_check:
-                    step_wiped = await commitment_phase.unprotected_actions(
-                        conn, action_to_check
-                    )
+                    step_wiped = await commitment_phase.unprotected_actions(conn, action_to_check)
                     wipe_action_ids |= step_wiped
                     cascade_wiped_nodes |= step_wiped
 
@@ -1569,9 +1504,7 @@ class RetentionSweepPlanner:
                 cand_watch_ids |= step_watches
                 watch_to_check = step_watches - cascade_wiped_nodes
                 if watch_to_check:
-                    step_wiped = await commitment_phase.unprotected_watches(
-                        conn, watch_to_check
-                    )
+                    step_wiped = await commitment_phase.unprotected_watches(conn, watch_to_check)
                     wipe_watch_ids |= step_wiped
                     cascade_wiped_nodes |= step_wiped
 
@@ -1579,9 +1512,7 @@ class RetentionSweepPlanner:
                 cand_reminder_ids |= step_reminders
                 rem_to_check = step_reminders - cascade_wiped_nodes
                 if rem_to_check:
-                    step_wiped = await commitment_phase.unprotected_reminders(
-                        conn, rem_to_check
-                    )
+                    step_wiped = await commitment_phase.unprotected_reminders(conn, rem_to_check)
                     wipe_reminder_ids |= step_wiped
                     cascade_wiped_nodes |= step_wiped
 
@@ -1747,8 +1678,7 @@ class RetentionSweepPlanner:
         if wiped_context_ids:
             wipe_trace_ids |= await self._select_ids(
                 conn,
-                "SELECT trace_row_id FROM trace_context_events "
-                "WHERE context_event_id IN ({ph})",
+                "SELECT trace_row_id FROM trace_context_events WHERE context_event_id IN ({ph})",
                 wiped_context_ids,
             )
         if cand_trace_ids:
@@ -2020,12 +1950,9 @@ class RetentionSweepApplier:
                 )
             author_pid, vscope, ev_ts = meta
             has_ltm_child = any(
-                ck in ("belief_assertion", "ltm_episode")
-                for _, ck, _ in surviving_children
+                ck in ("belief_assertion", "ltm_episode") for _, ck, _ in surviving_children
             )
-            anchor_ret_class: RetentionClass = (
-                "approved_ltm" if has_ltm_child else "derived"
-            )
+            anchor_ret_class: RetentionClass = "approved_ltm" if has_ltm_child else "derived"
             child_exps = [exp for _, _, exp in surviving_children if exp is not None]
             anchor_exp_iso = to_utc_iso(min(child_exps)) if child_exps else None
             await self._upsert_source_anchor(
@@ -2102,9 +2029,7 @@ class RetentionSweepApplier:
                     continue
                 changed = False
                 if isinstance(orig_srcs, list):
-                    kept_srcs = [
-                        s for s in orig_srcs if str(s) not in wipe_stm_ids
-                    ]
+                    kept_srcs = [s for s in orig_srcs if str(s) not in wipe_stm_ids]
                     if kept_srcs != orig_srcs:
                         lbl_data["source_ids"] = kept_srcs
                         changed = True
@@ -2232,8 +2157,7 @@ class RetentionSweepApplier:
         if wipe_conf_ids:
             conf_goal_ids = await self._select_ids(
                 conn,
-                "SELECT goal_id FROM pending_confirmations "
-                "WHERE confirmation_id IN ({ph})",
+                "SELECT goal_id FROM pending_confirmations WHERE confirmation_id IN ({ph})",
                 wipe_conf_ids,
             )
         confs_del = await self._wipe(

@@ -510,9 +510,7 @@ class PersonalMcpServer:
                         and rec.delivery_id != delivery_id
                     ):
                         return False
-                ok = await self._store.mark_reminder_delivery_outcome(
-                    reminder_id, outcome, now=now
-                )
+                ok = await self._store.mark_reminder_delivery_outcome(reminder_id, outcome, now=now)
                 if not ok:
                     return False
             else:
@@ -605,9 +603,7 @@ class PersonalMcpServer:
         # created under. The goal's scope can be (worker re-entry never narrows it), so the
         # label's strictest scope wins, as it does for a goal.
         if label is not None and label.visibility_constraints:
-            vis = strictest_goal_visibility_scope(
-                vis, (vis, *label.visibility_constraints)
-            )
+            vis = strictest_goal_visibility_scope(vis, (vis, *label.visibility_constraints))
 
         if tool_name == "personal.create_reminder":
             rid = f"rem_{uuid4().hex[:6]}"
@@ -761,7 +757,7 @@ class PersonalMcpServer:
                 return {
                     "ok": False,
                     "deleted_id": None,
-                    "reason": f"permission_denied: reminder {rid} belongs to {entry.owner_person_id}",
+                    "reason": "permission_denied",
                 }
             entry.status = ReminderDeliveryState.CANCELLED.value
             self._reminders.pop(rid, None)

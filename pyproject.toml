@@ -39,6 +39,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "runtime_default_config: test runs against the unmodified on-disk runtime config (virtual_home disabled)",
+]
 
 [tool.ruff]
 target-version = "py312"

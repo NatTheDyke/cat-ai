@@ -128,3 +128,27 @@ def test_walk_of_one_large_directory_stops_at_the_deadline(
     assert res["ok"] is True and res["truncated"] is True
     # Each file is checked twice (raw path and resolved target).
     assert len(checked) < 2 * files
+
+
+def test_walk_of_one_directory_with_many_subdirs_stops_at_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the per-subdirectory check in the prune loop can stop a wide dir of slow subdirs."""
+    subdirs = 60
+    for i in range(subdirs):
+        (tmp_path / f"sub{i:03d}").mkdir()
+    checked: list[str] = []
+    real_check = dev_readonly._is_restricted_relative_path
+
+    def _slow_check(rel: Any) -> Any:
+        if str(rel).startswith("sub"):
+            time.sleep(0.02)
+            checked.append(str(rel))
+        return real_check(rel)
+
+    monkeypatch.setattr(dev_readonly, "_is_restricted_relative_path", _slow_check)
+    monkeypatch.setattr(dev_readonly, "MAX_SEARCH_DURATION_SEC", _DEADLINE_SEC)
+    toolset = DevReadonlyToolset(root_dir=tmp_path)
+    res = toolset._list_files({})
+    assert res["ok"] is True and res["truncated"] is True
+    assert len(checked) < 2 * subdirs

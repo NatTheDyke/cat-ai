@@ -786,7 +786,7 @@ async with LlamaServerClient("http://127.0.0.1:8080") as client:
 
 ### 3.5 Built-In Fast Executive MCP Tools (`MCPRegistry.execute_call`, `personal`, `home`)
 
-All fast Executive tools are invoked through `MCPRegistry.execute_call` (`src/cat_ai/mcp/registry.py`), which canonicalizes arguments, derives `target_resource` in Python, enforces the 3-question security gate, and claims write actions atomically via `SqliteCognitiveStore.claim_action_for_execution`.
+All fast Executive tools are invoked through `MCPRegistry.execute_call` (`src/cat_ai/mcp/registry.py`), which enforces `enabled_toolsets` (driven by `McpServersConfig.enabled_executive_toolsets()`; `home` / `virtual_home` is disabled in default `config/mcp_servers.yaml` and fails closed with `PolicyDecision.DENY` / `"toolset_disabled"`, while remaining enabled in pytest via `tests/conftest.py`), canonicalizes arguments, derives `target_resource` in Python, enforces the 3-question security gate, and claims write actions atomically via `SqliteCognitiveStore.claim_action_for_execution`.
 
 #### `MCPRegistry.execute_call`
 

@@ -55,7 +55,7 @@ from cat_ai.schemas.common import (
     ProvenanceLevel,
 )
 from cat_ai.schemas.executive import OutgoingAction
-from cat_ai.schemas.perception import IntentType, Percept
+from cat_ai.schemas.perception import FullParseLLMOutput, IntentType, Percept
 from cat_ai.schemas.state import AttentionAgenda, WatchItem
 from cat_ai.security.context_assembler import assemble_context_bundle, label_permits_persistence
 from cat_ai.security.policy import is_sender_admitted_for_turn, visibility_scope_for_capture
@@ -226,9 +226,7 @@ class PerceptionTurn:
         ret_days = self.config.security.retention_days.get(effective_retention_tier)
         if effective_retention_tier == PermissionTier.UNTRUSTED and ret_days is None:
             ret_days = self._untrusted_retention_days
-        ret_exp = (
-            percept.timestamp + timedelta(days=ret_days) if ret_days is not None else None
-        )
+        ret_exp = percept.timestamp + timedelta(days=ret_days) if ret_days is not None else None
         percept_tainted = (
             provenance == "external_untrusted"
             or ident.permission_tier in (PermissionTier.GUEST, PermissionTier.UNTRUSTED)
@@ -363,9 +361,7 @@ class PerceptionTurn:
             persist_stm=_persist_stm_if_permitted,
         )
 
-    async def run(
-        self, ctx: TurnContext
-    ) -> PerceptionResult | OutgoingAction | None:
+    async def run(self, ctx: TurnContext) -> PerceptionResult | OutgoingAction | None:
         """
         Foreground phase 1, perception: Stage 1 / Stage 2 on Slot 0, watch matching, the
         ephemeral forget route, Stage 2 traces, the N-gate, private watch lanes and the public
@@ -529,9 +525,7 @@ class PerceptionTurn:
         slot0_prompt_tokens = min(
             estimate_prompt_tokens(stage1_preview_chars), slot0_max_prompt_tokens
         )
-        slot0_prefix_key = (
-            f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:priv={int(private_agenda_present)}"
-        )
+        slot0_prefix_key = f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:priv={int(private_agenda_present)}"
         perception_wipe_kv = (
             private_agenda_present
             or ctx.is_ephemeral
@@ -568,9 +562,7 @@ class PerceptionTurn:
             audience_revision=ctx.sit.audience_revision,
             allowed_scopes=tuple(sorted(set(ctx.allowed_scopes))),
             capture_policy=(
-                CapturePolicy.NO_STORE.value
-                if perception_wipe_kv
-                else ctx.effective_capture.value
+                CapturePolicy.NO_STORE.value if perception_wipe_kv else ctx.effective_capture.value
             ),
             invalidation_epoch=perception_stamp.birth_invalidation_epoch,
         )
@@ -762,7 +754,7 @@ class PerceptionTurn:
                         matched_watches.append(item)
                         seen_watch_ids.add(item.watch_id)
 
-        # Filter out any watch item fenced mid-flight
+        # Filter out any watch item fenced mid-flight (including goal and label sources)
         matched_watches = [
             w
             for w in matched_watches
@@ -770,6 +762,8 @@ class PerceptionTurn:
                 [
                     str(w.watch_id),
                     *([str(w.source_event_id)] if w.source_event_id is not None else []),
+                    *([str(w.source_goal_id)] if w.source_goal_id is not None else []),
+                    *(w.label.source_ids if w.label is not None else ()),
                 ]
             )
         ]
@@ -896,8 +890,9 @@ class PerceptionTurn:
             if not should_escalate:
                 return None
 
-        # Mark matched WatchItems fired (never persisting fired_at to SQLite on NO_STORE turns)
-        for watch in matched_watches:
+        # Mark matched public WatchItems fired (never persisting fired_at to SQLite on NO_STORE
+        # turns). Private watches are marked fired by PrivateWatchLane only when admitted/delivered.
+        for watch in public_watches:
             await self.agenda.mark_fired(
                 watch.watch_id, now=ctx.percept.timestamp, persist=(not ctx.is_ephemeral)
             )
@@ -974,11 +969,20 @@ class PerceptionTurn:
                     )
                     return None
             else:
-                public_parsed = parsed.model_copy(
-                    update={
-                        "topic_summary": ctx.percept.content.strip()[:120] or "User request",
-                        "memory_queries": [],
-                    }
+                public_parsed = FullParseLLMOutput(
+                    target_kind="self" if ctx.pre.addressed_to_ai else "unknown",
+                    target_name=None,
+                    intent=(
+                        IntentType.DIRECT_REQUEST
+                        if ctx.pre.addressed_to_ai
+                        else IntentType.QUESTION
+                    ),
+                    fact_worthiness="none",
+                    complexity_hint="trivial",
+                    topic_summary=ctx.percept.content.strip()[:120] or "User request",
+                    memory_queries=(),
+                    mentioned_entities=(),
+                    matched_watch_indices=(),
                 )
 
         # Case A: Direct addressed turn (or public watch) + matched private_dm_only watch(es):
@@ -990,6 +994,7 @@ class PerceptionTurn:
                 is_ephemeral=ctx.is_ephemeral,
                 percept_label=ctx.percept_label,
                 private_by_owner=private_by_owner,
+                turn_abort=ctx.turn_abort,
             )
 
         return PerceptionResult(

@@ -187,6 +187,7 @@ class GoalOps:
                 return None, False
             if (
                 ident.person_id is not None
+                and ident.identity_confidence >= 0.80
                 and candidate.owner_person_id == ident.person_id
             ):
                 narrowed = await self.goals.narrow_goal_label(
@@ -238,9 +239,7 @@ class GoalOps:
             # H1-P3 remediation 1: ownership needs the verified identity floor (>= 0.80,
             # ARCHITECTURE.md §6.3/§6.4). An unverified claim must not make a goal owned, and so
             # protected from retention, by the person it names.
-            verified_owner = (
-                ident.person_id if ident.identity_confidence >= 0.80 else None
-            )
+            verified_owner = ident.person_id if ident.identity_confidence >= 0.80 else None
             goal = await self.goals.create_goal(
                 stream_id=stream_id,
                 owner_person_id=verified_owner,
