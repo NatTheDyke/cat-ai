@@ -484,10 +484,34 @@ async def test_rea8_02b_non_aging_pinned_warm_reuse_no_double_counting() -> None
 
 
 async def test_rea8_02c_unproven_inplace_peak_cold_evicts_own_cached_reserve_cleanly() -> None:
-    """When `proven_inplace_peak_bound=False` disallows warm reuse, EXECUTIVE cleanly cold-evicts
-    its own cached Slot 0 behind non-preempting aged WORKER and admits without starving."""
+    """When `proven_inplace_peak_bound=False` disallows warm reuse on a 4-slot pool (where an
+    extra free slot bypasses Step-1 eviction), EXECUTIVE cleanly cold-evicts its own cached Slot 0
+    via `_post_check()` fallback behind non-preempting aged WORKER and admits without starving."""
     hooks = _TrackingHooks()
-    alloc = _make_prod_alloc(proven_inplace_peak_bound=False, hooks=hooks)
+    alloc = PriorityResourceAllocator(aging_interval_sec=0.05)
+    alloc.register_scalar_pool(
+        ScalarPoolSpec(
+            resource_id="kv",
+            capacity=24576,
+            reserves=(
+                ClassReserve(SchedulingClass.PERCEPTION, 2560),
+                ClassReserve(SchedulingClass.EXECUTIVE, 5632),
+            ),
+        )
+    )
+    alloc.register_unit_pool(
+        UnitPoolSpec(
+            resource_id="slot",
+            unit_ids=(0, 1, 2, 3),
+            coupled_scalar_pool="kv",
+            proven_inplace_peak_bound=False,
+            hooks=hooks,
+            reserves=(
+                ClassReserve(SchedulingClass.PERCEPTION, 1),
+                ClassReserve(SchedulingClass.EXECUTIVE, 1),
+            ),
+        )
+    )
 
     seed = await alloc.acquire(
         AllocationRequest(
