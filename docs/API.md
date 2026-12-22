@@ -8,11 +8,12 @@ Reference for the `cat-ai` (`v0.1.0`) Python runtime SDK, policy-gated Executive
 
 `cat-ai` runs in-process without external HTTP bearer tokens. Caller authentication and authorization are enforced deterministically per `Percept` and per tool call:
 
-- **Speaker Identity & Stream Admission:** Callers attach a `SourceHint(channel, external_id, display_name, biometric_ref, confidence)` to each `Percept`. `IdentityResolver` resolves `external_id` / aliases against `config/security.yaml` (`PermissionTier`: `owner`, `household`, `guest`, `untrusted`). Closed streams (`audience_mode` in `{"private_dm", "complete_member_list"}`) require `identity_confidence >= 0.80` and `person_id in known_audience_ids`; unadmitted turns are silently quarantined with zero writes.
-- **Tool Authorization:** `MCPRegistry` evaluates `identity_confidence_floors` (`read_only: 0.50`, `low_impact_write: 0.75`, `medium_impact_write: 0.80`, `high_risk_write: 0.90`), static glob `resource_acls` on Python-derived `target_resource` values, taint status, and one-shot `PreApprovedAction` grants inside an atomic `BEGIN IMMEDIATE` SQLite transaction.
+- **Speaker Identity, Voice Attribution & Stream Admission:** Callers attach a `SourceHint(channel, external_id, display_name, biometric_ref, confidence)` to each `Percept`. `IdentityResolver` resolves `external_id` / aliases against `config/security.yaml` (`PermissionTier`: `owner`, `household`, `guest`, `untrusted`) and stamps `identity_basis: Literal["authenticated", "voice_attribution", "unverified"]`. Closed streams (`audience_mode` in `{"private_dm", "complete_member_list"}`) require `identity_confidence >= 0.80`, `identity_basis == "authenticated"`, and `person_id in known_audience_ids`; unadmitted turns are silently quarantined with zero writes. On `channel="local_audio"` (or `Modality.AUDIO`), raw `biometric_ref` strings are never trusted directly—only a one-shot process-local `AudioIngressVerifier` token bound to `(percept_id, utterance_id, adapter_session_id)` produces `identity_basis="voice_attribution"` (hard-capped at `0.85`, denied all durable writes, confirmations, goal cancels, and private/household recall). Physical audio rooms set `physical_audience_unverified=True` and `CapturePolicy.NO_STORE`, restricting output to `public` scopes.
+- **Tool Authorization:** `MCPRegistry` evaluates `identity_confidence_floors` (`read_only: 0.50`, `low_impact_write: 0.75`, `medium_impact_write: 0.80`, `high_risk_write: 0.90`), `identity_basis == "authenticated"` for writes/confirmations, static glob `resource_acls` on Python-derived `target_resource` values, taint status, and one-shot `PreApprovedAction` grants inside an atomic `BEGIN IMMEDIATE` SQLite transaction.
 - **Inference Server & Environment Variables:**
   - Local `llama-server` endpoint defaults to `http://127.0.0.1:8080` (`config/models.yaml`, no HTTP auth headers required on loopback; pass an `httpx.MockTransport`-backed `LlamaServerClient` for offline tests).
   - `CAT_AI_PROFILE` *(optional env var)*: Overrides `models.yaml`'s `active_profile` (e.g., `profile_a_4090_glimmer`) when `--profile` / `profile_override` is not passed explicitly, and automatically applies matching `salience.yaml` `profile_thresholds`.
+  - `CUDA_VISIBLE_DEVICES` *(required for CUDA audio workloads)*: Validated fail-closed by `validate_audio_device_mapping()` in `src/cat_ai/audio/allocator.py` whenever an audio role targets `device="cuda"`.
   - `TZ` *(optional env var)*: IANA timezone name (e.g., `America/Los_Angeles`) read by `detect_local_timezone()` in `src/cat_ai/mcp/builtin_servers/personal.py` for wall-clock reminder parsing; falls back to `/etc/localtime` or system local timezone.
 
 ```python
@@ -74,11 +75,16 @@ if __name__ == "__main__":
 | `load_config` | Python (`cat_ai.config`) | Load and validate YAML configs into frozen `AppConfig`. | Local filesystem read (`config/`). |
 | `build_engine` | Python (`cat_ai.main`) | Construct a wired `CognitiveEngine` without starting I/O. | Trusted host process. |
 | `run_runtime` | Python (`cat_ai.main`) | Start `CognitiveEngine`, bind `SIGINT`/`SIGTERM`, and close on exit. | Trusted host process. |
-| `CognitiveEngine` (`start` / `close` / `wait_idle`) | Python (`cat_ai.runtime.engine`) | Open/close SQLite v7, bootstrap RBAC, recover state, and drain tasks. | Trusted host process. |
-| `CognitiveEngine.submit_percept` | Python (`cat_ai.runtime.engine`) | Non-blocking concurrent ingress routing Stage 0 interrupts ahead of stream locks. | Verified stream admission (`>= 0.80` on closed streams). |
+| `CognitiveEngine` (`start` / `close` / `wait_idle`) | Python (`cat_ai.runtime.engine`) | Open/close SQLite v8, bootstrap RBAC, recover state, and drain tasks. | Trusted host process. |
+| `CognitiveEngine.submit_percept` | Python (`cat_ai.runtime.engine`) | Non-blocking concurrent ingress routing Stage 0 interrupts ahead of stream locks. | Verified stream admission (`>= 0.80` + authenticated on closed streams). |
 | `CognitiveEngine.handle_percept` | Python (`cat_ai.runtime.engine`) | Execute one full admission -> perception -> Executive -> output turn. | Verified stream admission + per-stage `InformationLabel` checks. |
-| `CognitiveEngine.configure_stream` / `update_stream_config` | Python (`cat_ai.runtime.engine`) | Configure stream audience/capture policy and bump `audience_revision`. | Trusted host / adapter admin. |
+| `CognitiveEngine.configure_stream` / `update_stream_config` | Python (`cat_ai.runtime.engine`) | Configure stream audience/capture/`physical_audience_unverified` policy and bump `audience_revision`. | Trusted host / adapter admin. |
 | `CognitiveEngine.register_output_sink` / `register_text_sink` / `register_stream_sink` | Python (`cat_ai.runtime.engine`) | Attach output action, SpeechStop-eligible text, and SSE delta callbacks. | Trusted host / adapter admin; sinks gated by `DeliveryAuthorization`. |
+| `OutputCoordinator` audio hooks (`register_audio_sink`, `invalidate_playback_epoch`, `revalidate_playback_ticket`, `acknowledge_playback`) | Python (`cat_ai.output.coordinator`) | Mint/revalidate revocable `PlaybackTicket`s, bump `playback_epoch`, and record per-session `PlaybackAck`s (`P8`). | Trusted audio sink; finalized validated outputs only (`A-C3`/`A-C4`). |
+| `AudioIngressVerifier` | Python (`cat_ai.perception.identity`) | Register/revoke local audio sessions and mint/consume one-shot `AudioSpeakerAttestation` tokens (`A-C1`). | Process-local registered adapter session only. |
+| `RealtimeAudioSeam` / `AudioRoomAdapter` / `AudioOutputSink` | Python (`cat_ai.audio`) | Four-plane SPSC capture/playback seam, VAD/AEC gate, parallel STT+attribution room adapter, and finalized-only TTS sink. | Unconditional `physical_audience_unverified=True`, `NO_STORE`, verified-AEC duplex gate. |
+| `VoiceTemplateStore` | Python (`cat_ai.audio.enrollment`) | Owner-only (`0o600`) SQLite normalized voiceprint template store (zero raw PCM). | `OWNER` actor verified against `SqliteCognitiveStore`. |
+| `AudioResourceManager` / `validate_audio_device_mapping` / `Allocated*` | Python (`cat_ai.audio.allocator`) | Register audio `(worker, transient_mib)` pool pairs on `PriorityResourceAllocator` with bounded single-worker native executors and separate resident accounting. | Explicit CPU/`CUDA_VISIBLE_DEVICES` mapping; role-feasibility validated upfront. |
 | `CognitiveEngine.resume_stream_playback` | Python (`cat_ai.runtime.engine`) | Clear `SpeechStop` on a stream and flush deferred `due` reminders. | Trusted host / adapter admin. |
 | `CognitiveEngine.forget_last_in_stream` | Python (`cat_ai.runtime.engine`) | Atomically purge the most recent `count` non-efference events in a stream. | Trusted host / adapter admin (bypasses speaker root filter). |
 | `AttentionAgendaManager.add_watch_item` | Python (`cat_ai.state.attention_agenda`) | Register a priority-ranked `WatchItem` (`<= 12` cap) steering Stage 1. | Explicit `InformationLabel` required to avoid unclassified taint. |
@@ -98,7 +104,7 @@ if __name__ == "__main__":
 | `home.unlock_door` / `home.disarm_alarm` | Fast MCP (`home`) | Unlock `front`/`back` door or disarm `main` alarm. | `high_risk_write` (`conf >= 0.90`), `owner` only, **always** `CONFIRM_REQUIRED` (60s TTL). |
 | `web_research.fetch_page` / `web_research.search_fixtures` | Worker MCP (`web_research`, Slot 2) | SSRF-guarded readability page fetch or offline fixture search. | Quarantined to `ResearchWorker`; outputs tagged `external_untrusted` + `context_tainted=True`. |
 | `dev_tools.list_files` / `dev_tools.read_file` / `dev_tools.search_code` | Worker MCP (`dev_tools`, Slot 2) | Read-only workspace-jailed file listing, bounded read, and `google-re2` search. | Quarantined to `CodingWorker`; requires `dev_root_dir` configured. |
-| `python -m cat_ai.main` / `cat-ai-sim` / `cat-ai-eval` / `cat-ai-probes` | CLI | Headless daemon, multi-speaker simulator, eval replay harness, and GPU probes. | Local shell / GPU host access. |
+| `python -m cat_ai.main` / `cat-ai-sim` / `cat-ai-eval` / `cat-ai-probes` / `cat-ai-voice-enroll` | CLI | Headless daemon, multi-speaker simulator, eval replay harness, GPU probes, and admin voiceprint enrollment/revocation. | Local shell / GPU host access (`--db` OWNER verification required for enrollment/revocation). |
 
 ---
 
@@ -118,10 +124,10 @@ def load_config(
 
 | Name | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `config_dir` | `Path \| str` | No | `"config"` | Directory containing `models.yaml`, `salience.yaml`, `security.yaml`, and optional `mcp_servers.yaml`, `embeddings.yaml`, `consolidation.yaml`, `worker_sandbox.yaml`. |
+| `config_dir` | `Path \| str` | No | `"config"` | Directory containing `models.yaml`, `salience.yaml`, `security.yaml`, and optional `mcp_servers.yaml`, `embeddings.yaml`, `consolidation.yaml`, `worker_sandbox.yaml`, `audio.yaml`. |
 | `profile_override` | `str \| None` | No | `None` | Explicit profile name from `models.yaml` (e.g., `"profile_a_4090_glimmer"`). Falls back to `CAT_AI_PROFILE` env var, then `models.yaml`'s `active_profile`. Automatically resolves matching `salience.stage1_micro_gate.profile_thresholds`. |
 
-- **Returns:** Frozen `AppConfig` containing validated `models` (including `SpeculativeConfig` and `ServerLaunchConfig.build_command()`), `salience`, `security`, `mcp_servers`, `embeddings`, `consolidation`, and `worker_sandbox` sub-models.
+- **Returns:** Frozen `AppConfig` containing validated `models` (including `SpeculativeConfig` and `ServerLaunchConfig.build_command()`), `salience`, `security`, `mcp_servers`, `embeddings`, `consolidation`, `worker_sandbox`, and `audio` (`AudioConfig`, including `AudioAllocatorConfig` feasibility checks and hard `< 0.90` `speaker_id.max_confidence_cap`) sub-models.
 - **Exceptions:** `FileNotFoundError` (missing required YAML), `TypeError` (non-mapping YAML root), `pydantic.ValidationError` / `ValueError` (unknown profile name, schema violation, or cross-mounted Executive/Worker toolsets).
 
 ```python
@@ -141,6 +147,7 @@ def build_engine(
     db_path: Path | str = Path("data/cat_ai.db"),
     config: AppConfig | None = None,
     config_dir: Path | str = Path("config"),
+    profile: str | None = None,
     llama_client: LlamaServerClient | None = None,
     embedder: EmbeddingProvider | None = None,
     research_toolset: WorkerToolset | None = None,
@@ -155,6 +162,7 @@ async def run_runtime(
     db_path: Path | str = Path("data/cat_ai.db"),
     config: AppConfig | None = None,
     config_dir: Path | str = Path("config"),
+    profile: str | None = None,
     llama_client: LlamaServerClient | None = None,
     embedder: EmbeddingProvider | None = None,
     research_toolset: WorkerToolset | None = None,
@@ -173,6 +181,7 @@ async def run_runtime(
 | `db_path` | `Path \| str` | No | `Path("data/cat_ai.db")` | Filesystem SQLite database path (parent directories created automatically; avoid `":memory:"` because `SqliteCognitiveStore` opens separate WAL write and `query_only` read connections). |
 | `config` | `AppConfig \| None` | No | `None` | Pre-loaded `AppConfig`; loads from `config_dir` when `None`. |
 | `config_dir` | `Path \| str` | No | `Path("config")` | Configuration directory used when `config` is `None`. |
+| `profile` | `str \| None` | No | `None` | Optional profile override forwarded to `load_config(config_dir, profile_override=profile)` when `config` is `None`. |
 | `llama_client` | `LlamaServerClient \| None` | No | `None` | Custom or `httpx.MockTransport`-backed inference client. |
 | `embedder` | `EmbeddingProvider \| None` | No | `None` | Custom embedding provider; defaults to `HashMockEmbedder` under `MockTransport` or CPU `FastEmbedProvider` otherwise. |
 | `research_toolset` | `WorkerToolset \| None` | No | `None` | Override `ReadabilityFetchToolset` for `ResearchWorker`. |
@@ -318,6 +327,7 @@ def configure_stream(
     audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] | None = None,
     known_audience_ids: tuple[str, ...] | None = None,
     capture_policy: CapturePolicy | None = None,
+    physical_audience_unverified: bool | None = None,
 ) -> SituationalState
 
 async def update_stream_config(
@@ -327,6 +337,7 @@ async def update_stream_config(
     audience_mode: Literal["private_dm", "complete_member_list", "partial_unknown"] | None = None,
     known_audience_ids: tuple[str, ...] | None = None,
     capture_policy: CapturePolicy | None = None,
+    physical_audience_unverified: bool | None = None,
 ) -> SituationalState
 ```
 
@@ -336,6 +347,7 @@ async def update_stream_config(
 | `audience_mode` | `Literal["private_dm", "complete_member_list", "partial_unknown"] \| None` | No | `None` | Stream membership model; changing it increments `audience_revision`. |
 | `known_audience_ids` | `tuple[str, ...] \| None` | No | `None` | Verified member `person_id`s present on the stream. |
 | `capture_policy` | `CapturePolicy \| None` | No | `None` | `CapturePolicy.NORMAL`, `PRIVATE_ONLY`, or `NO_STORE`. |
+| `physical_audience_unverified` | `bool \| None` | No | `None` | When `True` (enforced on v1 physical audio rooms, SQLite v8), withholds `"household"` and `private:*` before prompt assembly regardless of recognized speaker; toggling it increments `audience_revision`. |
 
 - **Returns:** Updated frozen `SituationalState`. Whenever `audience_revision` increments on an existing stream, in-flight turns on `stream_id` are aborted, active streams are invalidated, incompatible RAM turns are evicted, and resident KV caches are cleared. `update_stream_config` additionally awaits stream invalidation and SQLite checkpointing.
 - **Exceptions:** `aiosqlite.Error` (if SQLite persistence fails in `update_stream_config`).
@@ -1081,7 +1093,147 @@ hits = await dev.invoke(
 
 ---
 
-### 3.7 CLI Reference
+### 3.7 Local Audio Pipeline, Revocable Playback & Audio Allocator (`cat_ai.audio`, `cat_ai.output`, `cat_ai.perception`)
+
+#### `OutputCoordinator` Acoustic Playback Lifecycle & `AudioIngressVerifier`
+
+```python
+# cat_ai.output.coordinator.OutputCoordinator
+def register_audio_sink(self, sink: AudioPlaybackSink) -> None
+def unregister_audio_sink(self, sink: AudioPlaybackSink) -> None
+def register_playback_epoch_listener(self, listener: PlaybackEpochListener) -> None
+def unregister_playback_epoch_listener(self, listener: PlaybackEpochListener) -> None
+def current_playback_epoch(self, stream_id: str) -> int
+def invalidate_playback_epoch(
+    self,
+    stream_id: str,
+    *,
+    reason: str = "playback_invalidated",
+    target_epoch: int | None = None,
+) -> int
+def revalidate_playback_ticket(self, ticket: PlaybackTicket) -> str | None
+def acknowledge_playback(self, ack: PlaybackAck) -> bool
+
+# cat_ai.perception.identity.AudioIngressVerifier
+def register_session(self, adapter_session_id: str) -> str
+def revoke_session(self, adapter_session_id: str) -> int
+def revoke_voiceprint(self, voiceprint_id: str) -> int
+def issue_attestation(self, attestation: AudioSpeakerAttestation) -> str
+def consume_attestation(self, token: str | None, *, percept_id: UUID | None) -> AudioSpeakerAttestation | None
+```
+
+| Symbol / Type | Purpose & Contract |
+| :--- | :--- |
+| `AudioPlaybackSink` | `Callable[[OutgoingAction, PlaybackTicket], Awaitable[PlaybackAck]]` receiving finalized, schema-validated, receipt-grounded outputs only (`A-C4`). |
+| `PlaybackTicket` | Frozen per-delivery envelope `(playback_id, turn_token, delivery_id, target_stream_id, playback_epoch, audience_revision, label, source_ids, expires_at, authorization)`. Re-validated before synthesis, PCM enqueue, and playback commitment (`A-C3`). |
+| `PlaybackAck` | Frozen terminal outcome `(playback_id, target_stream_id, delivery_id, playback_epoch, status: "completed" \| "interrupted" \| "failed", delivered_text, reason)`. Reminders stay `DUE` until `"completed"` after final device emission (`P8`). |
+| `AudioIngressVerifier` | Process-local one-shot registry exposed at `engine.identity.audio_ingress`. Any unverified `channel="local_audio"` `Percept` fails closed to `UNTRUSTED` / `identity_basis="unverified"`; attested matches cap at `VOICEPRINT_MAX_CONFIDENCE = 0.85` with `identity_basis="voice_attribution"`. |
+
+---
+
+#### `RealtimeAudioSeam`, `AudioRoomAdapter`, `AudioOutputSink` & `VoiceTemplateStore`
+
+```python
+from cat_ai.audio import (
+    AudioOutputSink,
+    AudioRoomAdapter,
+    RealtimeAudioSeam,
+    VoiceTemplateStore,
+)
+```
+
+| Class | Key Methods & Invariants |
+| :--- | :--- |
+| `RealtimeAudioSeam` | `start(run_consumer_loop=True)`, `stop()`, `set_listening_mode(mode)`, `mute()`, `unmute()`, `on_device_reset(reason=...)`, `record_aec_probe(result)`, `drain_utterances()`, `next_utterance(timeout=...)`. Owns preallocated SPSC capture & epoch-gated playback rings (`Zero asyncio.Queue`), CPU VAD/barge-in emitting `LocalPlaybackInterruptSignal`, and AEC verification failing closed to half-duplex/PTT. |
+| `AudioRoomAdapter` | `start(run_consumer_loop=True, run_utterance_loop=True)`, `stop()`, `process_utterance(session)`, `is_utterance_stale(session)`, `mute()` / `unmute()` / `on_device_reset()`. Enforces `physical_audience_unverified=True` & `CapturePolicy.NO_STORE` on startup; runs parallel STT + attribution on immutable `UtteranceSession`s, drops silence artifacts, rate-limits unaddressed ambient speech, and preserves `captured_at_wall`. |
+| `AudioOutputSink` | `start()`, `stop()`, `poll_playback_events()`, `async __call__(action, ticket) -> PlaybackAck`. Splits finalized text via `split_sentences()`, runs primary + optional fallback TTS with post-synthesis ticket revalidation, resamples to device rate, and awaits exact `PlaybackCompletionEvent` per `playback_id`. |
+| `VoiceTemplateStore` | `open()`, `close()`, `enroll(person_id, embedding, *, enrolled_by, embedding_model="spectral-v1", cognitive_store=..., allow_unverified_actor=False)`, `revoke(*, revoked_by, voiceprint_id=None, person_id=None, cognitive_store=..., audio_ingress=None)`, `list_active_templates(...)`, `list_metadata(include_revoked=False)`. Enforces `0o600` file perms, `PRAGMA secure_delete=ON`, case-insensitive `voiceprint_id`, `OWNER` checks, WAL truncation on revoke, and zero raw PCM storage. |
+
+---
+
+#### `AudioResourceManager`, `validate_audio_device_mapping` & Allocator-Backed Engine Wrappers (`cat_ai.audio.allocator`)
+
+```python
+def validate_audio_device_mapping(
+    device: Literal["cpu", "cuda"],
+    device_index: int = 0,
+    *,
+    env: Mapping[str, str] | None = None,
+    require_explicit_cuda_mapping: bool = True,
+    expected_visible_id: str | None = None,
+    expected_pci_bus_id: str | None = None,
+    available_cuda_devices: Sequence[str] | Mapping[str, str] | None = None,
+) -> AudioDeviceDescriptor
+
+class AudioResourceManager:
+    @classmethod
+    def from_audio_config(
+        cls,
+        *,
+        allocator: PriorityResourceAllocator,
+        audio_config: AudioConfig,
+        env: Mapping[str, str] | None = None,
+        require_explicit_cuda_mapping: bool = True,
+        available_cuda_devices: Sequence[str] | Mapping[str, str] | None = None,
+        pool_overrides: Mapping[str, AudioDevicePoolConfig] | None = None,
+        pool_namespace: str = "audio",
+    ) -> AudioResourceManager
+
+    def register_resident_model(self, allocation: ResidentModelAllocation) -> None
+    def unregister_resident_model(self, role: AudioWorkloadRole) -> ResidentModelAllocation | None
+    def wrap_stt(self, engine: SttEngine, *, ..., require_native_sync: bool = False) -> AllocatedSttEngine
+    def wrap_speaker_verifier(self, verifier: SpeakerVerifier, *, ..., fail_closed_on_timeout: bool = True, require_native_sync: bool = False) -> AllocatedSpeakerVerifier
+    def wrap_tts(self, engine: TtsEngine, *, role: Literal["tts", "tts_fallback"] = "tts", ..., require_native_sync: bool = False) -> AllocatedTtsEngine
+    async def reconcile_quarantined_units(self, *, timeout_sec: float = 0.0) -> dict[str, dict[str, bool]]
+    async def wait_pending_releases(self, *, timeout_sec: float = 5.0) -> bool
+    def snapshot_accounting(self) -> AudioAccountingSnapshot
+    async def aclose(self, *, drain_timeout_sec: float = 2.0) -> None
+```
+
+| Parameter / Concept | Type | Description |
+| :--- | :--- | :--- |
+| `allocator` | `PriorityResourceAllocator` | Shared allocator (e.g., `engine.inference_queue.allocator`). Registers one isolated `(audio:<dev>:worker, audio:<dev>:transient_mib)` pair per distinct device with zero impact on LLM `(slot, kv_tokens)` pools. |
+| Priority & Reserves | `PERCEPTION` (`10`) / `EXECUTIVE` (`18`) / `WORKER` (`30`) | All `non_preemptible` with disjoint reserves (`default: 3 workers, 1 PERCEPTION + 1 EXECUTIVE`) so speaker-ID (`WORKER`, aging floor `20`) can never starve STT or TTS. |
+| Native-Completion Hooks | `AudioPoolLifecycleHooks` | Each unit owns one `ThreadPoolExecutor(max_workers=1)`. On task cancellation or timeout, the caller exits promptly while the unit stays `"releasing"` (or `"quarantined"` past `release_timeout_sec`) with its scalar charge intact until the native thread exits, discarding late results (`StaleAudioJobError`). |
+| `ResidentModelAllocation` | `FrozenModel` | Tracks static resident RAM/VRAM separately from transient pool leases, enforcing `resident + transient_pool_capacity <= total_memory_mib` and rejecting cross-device overwrites without explicit `unregister_resident_model()`. |
+
+- **Exceptions:** `AudioDeviceMappingError` (invalid/masked/unmapped/ambiguous CPU or CUDA device), `StaleAudioJobError` (job or late native output discarded due to stale session/listening/device/playback generation), `ValueError` (infeasible role reserves or resident budget overflow), `KeyError` (`pool_for_role` called for a disabled/unmapped role), `TypeError` (`require_native_sync=True` passed an async-only engine lacking `transcribe_sync` / `verify_sync` / `synthesize_sentence_sync`).
+
+```python
+from cat_ai.audio import (
+    AudioResourceManager,
+    ResidentModelAllocation,
+    SpectralSpeakerVerifier,
+    validate_audio_device_mapping,
+)
+from cat_ai.config import load_config
+from cat_ai.runtime.resource_allocator import PriorityResourceAllocator
+
+cfg = load_config("config")
+allocator = PriorityResourceAllocator(max_queue_depth=32)
+async with AudioResourceManager.from_audio_config(
+    allocator=allocator,
+    audio_config=cfg.audio,
+) as audio_mgr:
+    cpu = validate_audio_device_mapping("cpu", 0)
+    audio_mgr.register_resident_model(
+        ResidentModelAllocation(
+            role="speaker_id",
+            model_name="spectral-v1",
+            device=cpu,
+            resident_ram_mib=32,
+        )
+    )
+    verifier = audio_mgr.wrap_speaker_verifier(
+        SpectralSpeakerVerifier(cfg.audio.speaker_id),
+        require_native_sync=True,
+    )
+    acct = audio_mgr.snapshot_accounting()
+```
+
+---
+
+### 3.8 CLI Reference
 
 #### `python -m cat_ai.main` & `cat-ai-sim`
 
@@ -1152,4 +1304,31 @@ hits = await dev.invoke(
 
 ```bash
 .venv/bin/cat-ai-probes --probe vram logprobs slot2_contention dynamic_context --json-out data/probes.json
+```
+
+---
+
+#### `cat-ai-voice-enroll`
+
+```bash
+.venv/bin/cat-ai-voice-enroll enroll --db PATH --person-id ID --enrolled-by OWNER_ID --wav PATH [--templates-db PATH]
+.venv/bin/cat-ai-voice-enroll list [--templates-db PATH] [--all]
+.venv/bin/cat-ai-voice-enroll revoke --db PATH --revoked-by OWNER_ID [--voiceprint-id ID | --person-id ID] [--templates-db PATH]
+```
+
+| Subcommand & Flag | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--templates-db` | `Path` | No | `data/voice_templates.db` | Owner-only (`0o600`) SQLite voiceprint template database (never persists raw WAV/PCM). |
+| `enroll --db` | `Path` | Yes | — | `cat-ai` SQLite DB used to verify `--enrolled-by` holds `PermissionTier.OWNER` and bind `local_audio` identity. |
+| `enroll --person-id` / `--enrolled-by` | `str` | Yes | — | Target speaker `person_id` and authorizing `OWNER` `person_id`. |
+| `enroll --wav` | `Path` | Yes | — | 16-bit mono/stereo PCM WAV (`>= 800 ms` voiced speech); resampled in RAM and discarded immediately after embedding extraction. |
+| `list --all` | `flag` | No | `False` | Include revoked template rows in redacted JSON metadata output (embedding vectors are never printed). |
+| `revoke --db` / `--revoked-by` | `Path` / `str` | Yes | — | `cat-ai` SQLite DB and authorizing `OWNER` `person_id`; deletes `local_audio` bindings, wipes template blobs under `secure_delete=ON`, and runs `PRAGMA wal_checkpoint(TRUNCATE)`. |
+| `revoke --voiceprint-id` / `--person-id` | `str \| None` | No | `None` | Restrict revocation to one `voiceprint_id` or all templates for one `person_id` (omit both to revoke all). |
+
+- **Output / Exit Codes:** Prints structured JSON status (`status`, `voiceprint_id`, `raw_audio_persisted: false` on enroll; metadata list on `list`; `revoked_count` on `revoke`) and exits `0` (`2` on permission error, invalid WAV/duration, or CLI error).
+
+```bash
+.venv/bin/cat-ai-voice-enroll enroll --db data/cat_ai.db --person-id alice --enrolled-by alice --wav sample.wav
+.venv/bin/cat-ai-voice-enroll list --templates-db data/voice_templates.db
 ```
