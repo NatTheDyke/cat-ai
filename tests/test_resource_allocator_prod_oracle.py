@@ -14,12 +14,17 @@ Re-Audit 15 planner's pure validator, using the allocator's own fairness and res
 generation time). Because the mask is frozen, a rewrite of those helpers or of the planners
 cannot move the ground truth; replay depends only on the two planner entry points.
 
+Each case also freezes `_evaluate_immediate_plan`'s decision (slot, KV granted, KV charged) toward
+`min_units` and toward `desired_units`, as characterized at generation time.
+
 Regenerate (and review the diff) only when the scheduling semantics change on purpose:
 `ALLOC_ORACLE_UPDATE_GOLDEN=1 pytest tests/test_resource_allocator_prod_oracle.py`.
 
 Slots are generated available, cached, active, draining (`evicting` / `releasing`, held there by
 gated lifecycle hooks) or quarantined; requests may or may not be allowed to preempt
-(`preempt_lower_priority`).
+(`preempt_lower_priority`). Pools are mostly `proven_inplace_peak_bound=True`, as in the
+`config/models.yaml` profiles, so warm caches are reused in place; requests carry production-style
+affinity keys and a `preferred_unit`.
 """
 
 from __future__ import annotations
@@ -124,6 +129,7 @@ def _gen_scenario(rng: random.Random) -> Scenario:
                 "kv": tok(rng.choice([1024, 2048, 4096, 6144, 8192, 12288])),
                 "pol": rng.choice(["non_preemptible", "hard_abort", "hard_abort", "graceful_yield"]),
                 "compat": rng.random() < 0.5,
+                "aff": rng.choice([None, "executive:static", "slot0:s1:rev1:pub", "slot0:s2:rev1:pub"]),
             }
         )
     waiters = []
@@ -145,6 +151,8 @@ def _gen_scenario(rng: random.Random) -> Scenario:
     pre = rng.random() < 0.8
     return {
         "ctx": ctx,
+        # `config/models.yaml` profiles set it (verified live); the default is False.
+        "proven": rng.random() < 0.75,
         "slots": slots,
         "waiters": waiters,
         "req": {
@@ -154,6 +162,8 @@ def _gen_scenario(rng: random.Random) -> Scenario:
             "min": tok(rng.choice([1024, 2048, 4096, 8192])),
             "extra": tok(rng.choice([0, 2048, 8192])),
             "pref": rng.choice(["prefer_elastic", "prefer_full"]),
+            "slot_pref": rng.choice([None, None, 0, 1, 2]),
+            "aff": rng.choice([None, "executive:static", "slot0:s1:rev1:pub", "slot0:s1:rev2:pub"]),
             "gy": rng.random() < 0.5,
             # A caller that may not preempt is only ever planned toward `min_units`.
             "desired": pre and rng.random() < 0.5,
@@ -162,7 +172,7 @@ def _gen_scenario(rng: random.Random) -> Scenario:
     }
 
 
-def _allocator(ctx: int, hooks: _GatedHooks) -> PriorityResourceAllocator:
+def _allocator(ctx: int, hooks: _GatedHooks, proven: bool) -> PriorityResourceAllocator:
     alloc = PriorityResourceAllocator(aging_interval_sec=10.0)
     alloc.register_scalar_pool(
         ScalarPoolSpec(
@@ -179,7 +189,7 @@ def _allocator(ctx: int, hooks: _GatedHooks) -> PriorityResourceAllocator:
             resource_id="slot",
             unit_ids=SLOTS,
             coupled_scalar_pool="kv",
-            proven_inplace_peak_bound=False,  # as with a live llama-server
+            proven_inplace_peak_bound=proven,
             hooks=hooks,
             release_timeout_sec=30.0,
             reserves=(
@@ -200,7 +210,11 @@ def _request(sc: Scenario) -> AllocationRequest:
         base_priority=r["bp"],
         unit_demands=(
             UnitDemand(
-                "slot", pinned_unit=r["pin"], reuse_eligible=lambda ident: ident in compat
+                "slot",
+                pinned_unit=r["pin"],
+                preferred_unit=r["slot_pref"],
+                affinity_key=r["aff"],
+                reuse_eligible=lambda ident: ident in compat,
             ),
         ),
         scalar_demands=(
@@ -253,7 +267,11 @@ async def _cache(built: Built, u: int) -> None:
     lease = built.leases.pop(u)
     kv = built.sc["slots"][u]["kv"]
     lease.set_release_disposition(
-        aborted=False, cached_scalars={"kv": kv}, cache_identity=f"id{u}", wipe_units=False
+        aborted=False,
+        cached_scalars={"kv": kv},
+        cache_identity=f"id{u}",
+        affinity_key=built.sc["slots"][u]["aff"],
+        wipe_units=False,
     )
     await built.alloc.release(lease)
 
@@ -261,7 +279,7 @@ async def _cache(built: Built, u: int) -> None:
 async def _build(sc: Scenario) -> Built | None:
     """Materialize `sc` through the public API; None if the allocator would not admit it."""
     hooks = _GatedHooks()
-    built = Built(_allocator(sc["ctx"], hooks), hooks)
+    built = Built(_allocator(sc["ctx"], hooks, sc["proven"]), hooks)
     built.sc = sc
     alloc = built.alloc
     try:
@@ -488,6 +506,20 @@ def _valid_mask_today(sc: Scenario, built: Built, req: AllocationRequest) -> int
     return out
 
 
+def _immediate_today(built: Built, sc: Scenario) -> list[list[int] | None]:
+    """`_evaluate_immediate_plan`'s decision toward `min_units` and toward `desired_units`:
+    `[slot, granted, charged]`, or None when `req` cannot be admitted at once."""
+    out: list[list[int] | None] = []
+    for desired in (False, True):
+        plan = built.alloc._evaluate_immediate_plan(
+            _request(sc), require_desired=desired, higher_waiters=built.alloc._waiters, now_mono=BASE
+        )
+        out.append(
+            None if plan is None else [plan[0]["slot"], plan[1]["kv"], plan[2]["kv"]]
+        )
+    return out
+
+
 # --- golden -------------------------------------------------------------------------------------
 
 
@@ -500,7 +532,13 @@ async def _regenerate() -> None:
         if built is None:
             continue
         try:
-            cases.append({"scenario": sc, "valid": _valid_mask_today(sc, built, _request(sc))})
+            cases.append(
+                {
+                    "scenario": sc,
+                    "valid": _valid_mask_today(sc, built, _request(sc)),
+                    "immediate": _immediate_today(built, sc),
+                }
+            )
         finally:
             await _teardown(built)
     GOLDEN.write_text(
@@ -570,12 +608,32 @@ def test_golden_covers_every_outcome() -> None:
     for mode in ("evicting", "releasing", "quarantined"):
         assert modes.count(mode) >= 40, mode
     assert sum(1 for c in cases if not c["scenario"]["req"]["pre"]) >= 50
+    assert sum(1 for c in cases if c["scenario"]["proven"]) >= 400
+    immediate = [r for c in cases for r in c["immediate"] if r is not None]
+    assert len(immediate) >= 150
+    assert sum(1 for r in immediate if r[2] > r[1]) >= 10  # warm reuse charged at its peak
     drained = [
         c["valid"]
         for c in cases
         if any(s["mode"] in ("evicting", "releasing") for s in c["scenario"]["slots"])
     ]
     assert sum(1 for m in drained if m) >= 30  # feasible once a drain completes
+
+
+async def test_immediate_plan_matches_golden() -> None:
+    """Immediate admission is frozen as characterized at generation: same slot, grant, charge."""
+    changed = []
+    for case in await _cases():
+        sc = case["scenario"]
+        built = await _build(sc)
+        assert built is not None, f"scenario no longer materializes: {json.dumps(sc)}"
+        try:
+            now = _immediate_today(built, sc)
+        finally:
+            await _teardown(built)
+        if now != case["immediate"]:
+            changed.append((case["immediate"], now, sc))
+    assert not changed, "\n".join(f"{was} -> {now}: {json.dumps(sc)}" for was, now, sc in changed[:5])
 
 
 def _victim_rank(sc: Scenario, u: int) -> tuple[int, int]:

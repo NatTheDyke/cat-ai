@@ -612,3 +612,63 @@ async def test_rea9_01e_backfill_bound_spares_aged_waiters_cache_and_admits_it()
     assert hw_lease.assigned_unit("slot") == 0
     for lease in (hw_lease, ex, w2):
         await alloc.release(lease)
+
+
+# ---------------------------------------------------------------------------
+# REA9-01f: Immediate admission prefers a free slot no waiter is pinned to
+# ---------------------------------------------------------------------------
+
+
+async def test_rea9_01f_immediate_admission_prefers_free_slot_not_soft_pinned() -> None:
+    """Slots 0 and 1 are free; an aged WORKER that cannot run yet is pinned to Slot 0. Unpinned
+    EXECUTIVE takes Slot 1, leaving the waiter its slot (the pin is soft: EXECUTIVE's unit
+    reserve is unused, so it could have taken Slot 0)."""
+    alloc = _make_prod_alloc(n_slots=3)
+    w2 = await alloc.acquire(
+        AllocationRequest(
+            requester="w2",
+            scheduling_class=SchedulingClass.WORKER,
+            base_priority=30,
+            unit_demands=(UnitDemand("slot", pinned_unit=2),),
+            scalar_demands=(ScalarDemand("kv", min_units=10000, desired_units=10000),),
+            preempt_policy="non_preemptible",
+            timeout_sec=0.5,
+            track_task_ownership=False,
+        )
+    )
+    w2.mark_active()
+    hw = asyncio.create_task(
+        alloc.acquire(
+            AllocationRequest(
+                requester="hw_pin0",
+                scheduling_class=SchedulingClass.WORKER,
+                base_priority=30,
+                unit_demands=(UnitDemand("slot", pinned_unit=0),),
+                scalar_demands=(ScalarDemand("kv", min_units=8000, desired_units=8000),),
+                preempt_lower_priority=False,
+                timeout_sec=1.0,
+            )
+        )
+    )
+    await asyncio.sleep(0.01)
+    assert len(alloc._waiters) == 1
+    alloc._waiters[0].enqueued_at_mono -= 100.0
+
+    ex = await alloc.acquire(
+        AllocationRequest(
+            requester="exec_fg",
+            scheduling_class=SchedulingClass.EXECUTIVE,
+            base_priority=20,
+            unit_demands=(UnitDemand("slot"),),
+            scalar_demands=(ScalarDemand("kv", min_units=2000, desired_units=2000),),
+            timeout_sec=0.5,
+            track_task_ownership=False,
+        )
+    )
+    assert ex.assigned_unit("slot") == 1
+
+    hw.cancel()
+    (res,) = await asyncio.gather(hw, return_exceptions=True)
+    assert isinstance(res, asyncio.CancelledError)
+    await alloc.release(ex)
+    await alloc.release(w2)
