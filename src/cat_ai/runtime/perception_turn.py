@@ -1122,10 +1122,17 @@ class PerceptionTurn:
                             pub_slot, timings=pub_timings
                         )
                         if (
-                            pub_transport_err
-                            or pub_slot.abort_event.is_set()
+                            pub_slot.abort_event.is_set()
+                            or self.privacy.any_parent_fenced([ctx.event_id])
                             or perception_validator() is not None
                         ):
+                            self.inference_queue.set_release_hint(
+                                pub_slot, aborted=True, resident_tokens=0, wipe_on_release=True
+                            )
+                            return None
+                        if pub_transport_err:
+                            # REA-02: pub_slot timed out / failed transport; confirm idle +
+                            # wipe/quarantine while still allowing fallback public parse downstream.
                             self.inference_queue.set_release_hint(
                                 pub_slot, aborted=True, resident_tokens=0, wipe_on_release=True
                             )
