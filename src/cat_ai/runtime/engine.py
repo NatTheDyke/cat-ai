@@ -389,6 +389,8 @@ class CognitiveEngine:
 
     def _evict_ram_ids(self, purged_ids: set[str]) -> None:
         all_ids = set(purged_ids)
+        if not all_ids:
+            return
         evicted_goals = self.goals.evict_ids(all_ids)
         all_ids.update(evicted_goals)
         self.privacy.add_to_purge_fence(all_ids)

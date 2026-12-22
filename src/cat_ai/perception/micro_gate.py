@@ -14,6 +14,7 @@ import httpx
 from cat_ai.config import RoleModelConfig, SalienceConfig
 from cat_ai.runtime.llama_client import (
     LlamaServerClient,
+    LlamaTimings,
     normalize_candidate_logprobs_with_mass,
 )
 from cat_ai.schemas.perception import MicroGateResult, Percept
@@ -100,6 +101,7 @@ class MicroGateOutput:
     result: MicroGateResult
     stage1_messages: list[dict[str, str]]
     matched_watch_items: tuple[WatchItem, ...]
+    timings: LlamaTimings | None = None
 
 
 def detect_matched_watch_items(percept: Percept, agenda: AttentionAgenda) -> tuple[WatchItem, ...]:
@@ -192,6 +194,7 @@ class MicroGate:
                 ),
                 stage1_messages=messages,
                 matched_watch_items=(),
+                timings=res.timings,
             )
         probs, candidate_mass = normalize_candidate_logprobs_with_mass(
             res.first_token_top_logprobs, ("S", "N", "E")
@@ -214,9 +217,7 @@ class MicroGate:
         else:
             decision = "S"
 
-        matched_indices = tuple(
-            idx for idx, item in enumerate(agenda.items) if item in matched
-        )
+        matched_indices = tuple(idx for idx, item in enumerate(agenda.items) if item in matched)
         latency_ms = int((time.perf_counter() - t0) * 1000.0)
         return MicroGateOutput(
             result=MicroGateResult(
@@ -232,4 +233,5 @@ class MicroGate:
             ),
             stage1_messages=messages,
             matched_watch_items=matched,
+            timings=res.timings,
         )

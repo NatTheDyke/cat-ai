@@ -16,18 +16,25 @@ import asyncio
 import logging
 import re
 from collections.abc import Sequence
+from contextvars import ContextVar
 
 import httpx
 from pydantic import ValidationError
 
 from cat_ai.config import RoleModelConfig
 from cat_ai.perception.micro_gate import build_stage1_messages
-from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.runtime.llama_client import LlamaServerClient, LlamaTimings
 from cat_ai.schemas.perception import FullParseLLMOutput, IntentType
 from cat_ai.schemas.state import AttentionAgenda
 from cat_ai.security.context_assembler import label_permitted_for_audience
 
 logger = logging.getLogger(__name__)
+
+# Per-task concurrency-safe channel for reporting Stage 2 `LlamaTimings` back to `PerceptionTurn`
+# without changing the `FullParser.parse` / `parse_public` return type (AUD-03).
+_LAST_PARSE_TIMINGS: ContextVar[LlamaTimings | None] = ContextVar(
+    "full_parser_last_timings", default=None
+)
 
 _AGENDA_HEADER = "Active AttentionAgenda:\n"
 _AGENDA_FOOTER = "\n\nOutput ONLY one letter:"
@@ -185,6 +192,23 @@ class FullParser:
         self._client = client
         self._role = role_config
 
+    @property
+    def client(self) -> LlamaServerClient:
+        """Public accessor for the underlying `LlamaServerClient` (used for live token counting)."""
+        return self._client
+
+    @staticmethod
+    def clear_last_timings() -> None:
+        """Clear the current task's recorded Stage 2 timings before a parse call."""
+        _LAST_PARSE_TIMINGS.set(None)
+
+    @staticmethod
+    def consume_last_timings() -> LlamaTimings | None:
+        """Read and clear the current task's most recent Stage 2 `LlamaTimings`."""
+        timings = _LAST_PARSE_TIMINGS.get()
+        _LAST_PARSE_TIMINGS.set(None)
+        return timings
+
     @staticmethod
     def _fallback_parse(summary: str) -> FullParseLLMOutput:
         return FullParseLLMOutput(
@@ -226,8 +250,10 @@ class FullParser:
                 extra_params=sampling_extra,
             )
         except (httpx.HTTPError, TimeoutError) as exc:
+            _LAST_PARSE_TIMINGS.set(None)
             logger.warning("Stage 2 FullParser inference failed; using fallback parse: %s", exc)
             return self._fallback_parse("Fallback parse after Stage 2 inference error")
+        _LAST_PARSE_TIMINGS.set(res.timings)
         if res.aborted:
             return self._fallback_parse("Fallback parse after Stage 2 abort")
         try:

@@ -316,6 +316,7 @@ class _LlamaSlotLifecycleAdapter:
         strict_backend_hooks: bool = False,
         exclusive_ownership: bool = True,
         task_serialization_proven: bool = False,
+        backend_epoch_provider: Callable[[], int] | None = None,
     ) -> None:
         self._slot_release_checker = slot_release_checker
         self._client = client
@@ -323,6 +324,7 @@ class _LlamaSlotLifecycleAdapter:
         self._strict_backend_hooks = strict_backend_hooks
         self._exclusive_ownership = exclusive_ownership
         self._task_serialization_proven = task_serialization_proven
+        self._backend_epoch_provider = backend_epoch_provider
         self._unconfirmed_remote_ops: dict[int, tuple[int, str]] = {}
 
     @property
@@ -379,6 +381,12 @@ class _LlamaSlotLifecycleAdapter:
         backend_epoch: int,
     ) -> tuple[bool, float]:
         slot_id = int(unit_id)
+        if (
+            self._backend_epoch_provider is not None
+            and self._backend_epoch_provider() != backend_epoch
+        ):
+            # AUD-04: Never issue erase_slot on a stale pre-restart backend epoch.
+            return True, 0.0
         if self._client is None:
             # No HTTP client attached (checker-only unit test fixture); no remote KV slot to erase.
             return True, 0.0
@@ -394,17 +402,26 @@ class _LlamaSlotLifecycleAdapter:
                 if prev is not None and prev[0] == backend_epoch:
                     self._unconfirmed_remote_ops.pop(slot_id, None)
                 return True, elapsed_ms
-            self._unconfirmed_remote_ops[slot_id] = (backend_epoch, f"erase:{slot_id}:{uuid4().hex}")
+            self._unconfirmed_remote_ops[slot_id] = (
+                backend_epoch,
+                f"erase:{slot_id}:{uuid4().hex}",
+            )
             return False, elapsed_ms
         except (AssertionError, json.JSONDecodeError):
             # Legacy unstubbed httpx.MockTransport handlers crash on empty-body POST /slots/:id.
             # NEVER bypassed on live servers or when `strict_backend_hooks=True`.
             if self._client.is_mock_transport and not self.is_strict:
                 return True, 0.0
-            self._unconfirmed_remote_ops[slot_id] = (backend_epoch, f"erase:{slot_id}:{uuid4().hex}")
+            self._unconfirmed_remote_ops[slot_id] = (
+                backend_epoch,
+                f"erase:{slot_id}:{uuid4().hex}",
+            )
             return False, (time.perf_counter() - t0) * 1000.0
         except Exception:  # noqa: BLE001 - fail closed into quarantine with ambiguous_remote_op
-            self._unconfirmed_remote_ops[slot_id] = (backend_epoch, f"erase:{slot_id}:{uuid4().hex}")
+            self._unconfirmed_remote_ops[slot_id] = (
+                backend_epoch,
+                f"erase:{slot_id}:{uuid4().hex}",
+            )
             return False, (time.perf_counter() - t0) * 1000.0
 
     async def probe_quarantined_unit(
@@ -491,6 +508,19 @@ class InferenceQueue:
         self.kv_pool_id = f"llama:{self.endpoint}:kv_tokens"
         self.slot_pool_id = f"llama:{self.endpoint}:slot"
 
+        aging_interval = (
+            scheduler_config.aging_interval_sec if scheduler_config is not None else 10.0
+        )
+        self._allocator: PriorityResourceAllocator = (
+            allocator
+            if allocator is not None
+            else PriorityResourceAllocator(
+                max_queue_depth=max_queue_depth,
+                aging_interval_sec=aging_interval,
+            )
+        )
+        self._owns_allocator = allocator is None
+
         has_backend_hooks = slot_release_checker is not None or client is not None
         self._lifecycle_adapter: _LlamaSlotLifecycleAdapter | None = (
             _LlamaSlotLifecycleAdapter(
@@ -500,6 +530,7 @@ class InferenceQueue:
                 strict_backend_hooks=strict_backend_hooks,
                 exclusive_ownership=exclusive_backend_ownership,
                 task_serialization_proven=task_serialization_proven,
+                backend_epoch_provider=lambda: self._allocator.backend_epoch(self.backend_id),
             )
             if has_backend_hooks
             else None
@@ -513,19 +544,6 @@ class InferenceQueue:
             else (not has_backend_hooks)
         )
         self.proven_inplace_peak_bound = effective_inplace_peak
-
-        aging_interval = (
-            scheduler_config.aging_interval_sec if scheduler_config is not None else 10.0
-        )
-        self._allocator: PriorityResourceAllocator = (
-            allocator
-            if allocator is not None
-            else PriorityResourceAllocator(
-                max_queue_depth=max_queue_depth,
-                aging_interval_sec=aging_interval,
-            )
-        )
-        self._owns_allocator = allocator is None
 
         # Register reserves ONLY in dynamic_pooled mode (`legacy_pinned` preserves fixed-slot parity
         # while still executing over the hardened lifecycle, invalidation, and interruption engine).
@@ -640,9 +658,7 @@ class InferenceQueue:
         """
         per_slot = server.effective_per_slot_limit()
         is_non_strict_mock = (
-            not strict_backend_hooks
-            and client is not None
-            and client.is_mock_transport
+            not strict_backend_hooks and client is not None and client.is_mock_transport
         )
         effective_peak_bound = (
             proven_inplace_peak_bound
@@ -726,7 +742,9 @@ class InferenceQueue:
 
     def total_reserved_tokens(self) -> int:
         """Total conservative KV tokens charged across active, releasing, evicting, cached, and quarantined slots."""
-        return int(self._allocator.snapshot_state()["scalar_pools"][self.kv_pool_id]["total_charged"])
+        return int(
+            self._allocator.snapshot_state()["scalar_pools"][self.kv_pool_id]["total_charged"]
+        )
 
     def current_invalidation_epoch(self, scope_tags: Collection[str] = ()) -> int:
         """Read current allocator invalidation epoch for birth-stamping `ContextValidationStamp`."""
@@ -1171,7 +1189,11 @@ class InferenceQueue:
         effective_wipe = (
             wipe_on_release
             if wipe_on_release is not None
-            else (hint.wipe_on_release if hint is not None and hint.wipe_on_release is not None else lease.wipe_on_release)
+            else (
+                hint.wipe_on_release
+                if hint is not None and hint.wipe_on_release is not None
+                else lease.wipe_on_release
+            )
         )
         effective_cid = (
             cache_identity
@@ -1373,13 +1395,9 @@ class InferenceQueue:
         """Manually clear quarantine on `id_slot` and dispatch any waiting requests."""
         self._validate_slot(id_slot)
         clamped = max(0, min(int(resident_tokens), self.per_slot_limit, self.ctx_size))
-        return self._allocator.clear_quarantine(
-            self.slot_pool_id, id_slot, cached_scalar=clamped
-        )
+        return self._allocator.clear_quarantine(self.slot_pool_id, id_slot, cached_scalar=clamped)
 
-    async def probe_quarantined_slot(
-        self, id_slot: int, *, timeout_sec: float = 0.0
-    ) -> bool:
+    async def probe_quarantined_slot(self, id_slot: int, *, timeout_sec: float = 0.0) -> bool:
         """Probe the backend for idle + erased status on a quarantined slot (`P2-C1` fenced)."""
         self._validate_slot(id_slot)
         return await self._allocator.probe_quarantined_unit(
@@ -1393,7 +1411,7 @@ class InferenceQueue:
         cause: InterruptionCause = InterruptionCause.PRIVACY_INVALIDATION,
         signal_active: bool = True,
         cancel_queued: bool = True,
-    ) -> int:
+    ) -> list[asyncio.Task[bool]]:
         """
         Synchronously invalidate queued, reserved, active, cached, and late-releasing scopes
         (`C3`, `P2-C4`), advancing the invalidation epoch and starting backend `erase_slot`
@@ -1502,9 +1520,7 @@ class InferenceQueue:
                 }
                 for slot_id, res in sorted(active.items())
             },
-            "unit_states": {
-                s: up_snap[str(s)]["state"] for s in range(self.parallel_slots)
-            },
+            "unit_states": {s: up_snap[str(s)]["state"] for s in range(self.parallel_slots)},
             "resident_cache_tokens": dict(sorted(self.resident_cache_tokens.items())),
             "resident_prefix_keys": dict(sorted(self.resident_prefix_keys.items())),
             "quarantined_slots": sorted(self.quarantined_slots),

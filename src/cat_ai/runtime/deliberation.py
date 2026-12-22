@@ -204,9 +204,7 @@ class ExecutiveDeliberation:
             if validate_context is not None
             else self.inference_queue.build_context_validator(
                 stamp,
-                is_fenced=(
-                    self._privacy.any_parent_fenced if self._privacy is not None else None
-                ),
+                is_fenced=(self._privacy.any_parent_fenced if self._privacy is not None else None),
                 current_audience_revision=(
                     self._world_state.get_audience_revision
                     if self._world_state is not None
@@ -514,15 +512,23 @@ class ExecutiveDeliberation:
                         id_slot=slot_res.id_slot,
                     )
 
-                self.inference_queue.report_completion_occupancy(slot_res, timings=res.timings)
+                actual_occupancy = self.inference_queue.report_completion_occupancy(
+                    slot_res, timings=res.timings
+                )
 
-                # Checkpoint 5 (`P2-C4`): Retain cache ONLY if persistable AND still valid!
+                # Checkpoint 5 (`P2-C4`, `AUD-02`): Retain cache ONLY if persistable AND still
+                # valid, charging the FULL resident KV occupancy (prompt + cache + generated) so
+                # unified KV conservation (`U_total <= C`) never under-reports Executive slots!
                 if not wipe_kv and post_ctx_cause is None:
-                    prefix_tok = estimate_prompt_tokens(len(self.executive.static_system_prefix))
+                    resident_tok = (
+                        min(actual_occupancy, slot_res.reserved_tokens)
+                        if actual_occupancy is not None and actual_occupancy > 0
+                        else slot_res.reserved_tokens
+                    )
                     self.inference_queue.set_release_hint(
                         slot_res,
                         aborted=False,
-                        resident_tokens=min(prefix_tok, slot_res.reserved_tokens),
+                        resident_tokens=resident_tok,
                         wipe_on_release=False,
                         cache_identity=cache_id,
                     )

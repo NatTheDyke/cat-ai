@@ -681,6 +681,11 @@ class PriorityResourceAllocator:
         )
         self._snapshot_seq += 1
 
+    def set_backend_identity(self, backend_id: str, identity: str) -> None:
+        """Record the initial or current backend identity for `backend_id`."""
+        self._backend_epochs.setdefault(backend_id, 1)
+        self._backend_identities[backend_id] = identity
+
     def has_pool(self, resource_id: ResourceId) -> bool:
         return resource_id in self._scalar_pools or resource_id in self._unit_pools
 
@@ -1121,6 +1126,9 @@ class PriorityResourceAllocator:
         #    that would prevent a higher-priority waiter from running once its victims clear.
         now_mono = time.monotonic()
         req_eff_prio = req.base_priority
+        # AUD-06: Track units pinned by higher-or-equal priority queued waiters so lower-priority
+        # unpinned backfill cannot steal a pinned unit out from under them.
+        reserved_pinned_units: dict[ResourceId, set[UnitId]] = {}
         for hw in higher_waiters:
             hw_eff = self._effective_queue_priority(hw, now_mono)
             if hw_eff > req_eff_prio:
@@ -1128,6 +1136,10 @@ class PriorityResourceAllocator:
             for ud in req.unit_demands:
                 for hud in hw.request.unit_demands:
                     if ud.resource_id == hud.resource_id:
+                        if hud.pinned_unit is not None:
+                            reserved_pinned_units.setdefault(ud.resource_id, set()).add(
+                                hud.pinned_unit
+                            )
                         if ud.pinned_unit is not None and ud.pinned_unit == hud.pinned_unit:
                             return None
                         if hw_eff == req_eff_prio and (
@@ -1175,8 +1187,11 @@ class PriorityResourceAllocator:
             u_total, u_by_class = self._unit_charges(ud.resource_id)
             coupled_sid = up.spec.coupled_scalar_pool
 
+            pinned_by_higher = reserved_pinned_units.get(ud.resource_id, set())
             scored: list[tuple[tuple[int, int, float, str], _UnitSlot]] = []
             for slot in up.units.values():
+                if slot.unit_id in pinned_by_higher:
+                    continue
                 sc = self._score_immediate_unit_candidate(slot, ud, req)
                 if sc is not None:
                     scored.append((sc, slot))
@@ -1727,13 +1742,15 @@ class PriorityResourceAllocator:
                 if not owned:
                     self._task_owned_leases.pop(lease._owner_task_id, None)
         for up_id, uid in lease._assigned_units.items():
-            slot = self._unit_pools[up_id].units[uid]
+            up = self._unit_pools[up_id]
+            slot = up.units[uid]
             if slot.lease_id != lease.lease_id:
                 continue
             snap = slot.previous_cached_snapshot
             slot.lease_id = None
             slot.previous_cached_snapshot = None
-            if snap is not None:
+            epoch_changed = self.backend_epoch(up.spec.backend_id) != lease.backend_epoch
+            if snap is not None and not epoch_changed:
                 (
                     slot.owner_class,
                     slot.base_priority,
@@ -1745,6 +1762,13 @@ class PriorityResourceAllocator:
                     slot.last_used_mono,
                 ) = snap
                 slot.state = "cached"
+                # AUD-01: Never leave purged/invalidated KV resident after an unstarted rollback!
+                if (
+                    lease._cache_invalidated
+                    or self.scope_invalidation_epoch(slot.scope_tags)
+                    > slot.cached_invalidation_epoch
+                ):
+                    self._start_eviction(up_id, uid)
             else:
                 slot.state = "available"
                 slot.owner_class = None
@@ -1795,6 +1819,8 @@ class PriorityResourceAllocator:
         async def _run_evict() -> bool:
             hooks = up.spec.hooks
             assert hooks is not None
+            if self.backend_epoch(up.spec.backend_id) != b_epoch:
+                return False
             confirmed = False
             ambiguous = False
             try:
@@ -1924,6 +1950,7 @@ class PriorityResourceAllocator:
                     )
                     waiter.ready_event.set()
                     self._waiters.remove(waiter)
+                    self._dispatch_waiters()
                     return
             # Re-verify whole-vector feasibility before signaling victims (`H3`)
             feas, idle_evicts, active_victims = (
@@ -2275,10 +2302,15 @@ class PriorityResourceAllocator:
             self._dispatch_waiters()
             raise waiter.error
 
-        # Checkpoint 2 (`P2-C4`): re-verify external abort & original context stamp upon wake!
+        # Checkpoint 2 (`P2-C4`, `AUD-01`): re-verify external abort, original context stamp,
+        # and any post-dispatch invalidation/interruption stamped onto `waiter.lease` upon wake!
         ctx_cause = request.validate_context() if request.validate_context is not None else None
+        lease_cause = waiter.lease.interruption_cause() if waiter.lease is not None else None
+        lease_invalidated = bool(waiter.lease is not None and waiter.lease._cache_invalidated)
         if (
             ctx_cause is not None
+            or lease_cause is not None
+            or lease_invalidated
             or waiter.invalidation_event.is_set()
             or (request.abort_event is not None and request.abort_event.is_set())
         ):
@@ -2290,9 +2322,13 @@ class PriorityResourceAllocator:
                 ctx_cause
                 if ctx_cause is not None
                 else (
-                    InterruptionCause.PRIVACY_INVALIDATION
-                    if waiter.invalidation_event.is_set()
-                    else InterruptionCause.USER_CANCEL
+                    lease_cause
+                    if lease_cause is not None
+                    else (
+                        InterruptionCause.PRIVACY_INVALIDATION
+                        if (waiter.invalidation_event.is_set() or lease_invalidated)
+                        else InterruptionCause.USER_CANCEL
+                    )
                 )
             )
             raise LeaseAbortedError(
@@ -2323,46 +2359,54 @@ class PriorityResourceAllocator:
             )
 
         lease._releasing = True
-        await lease.cleanup_bridges()
-        disp = lease._disposition
-        cause = lease.interruption_cause()
-        aborted = bool(disp.aborted) if disp.aborted is not None else (cause is not None)
-        clean_client_ms = disp.client_close_ms
-
-        # Transition units to `releasing` synchronously
-        for up_id, uid in lease._assigned_units.items():
-            slot = self._unit_pools[up_id].units[uid]
-            if slot.lease_id == lease.lease_id:
-                slot.state = "releasing"
-        self._snapshot_seq += 1
-
-        # Evaluate over-grant accounting fault (`P2-C2`, `P2-H1`)
-        over_grant_fault: list[tuple[ResourceId, int, int]] = []
-        for sid, rep_occ in disp.reported_occupancy.items():
-            granted = lease._granted_scalars.get(sid)
-            if granted is not None and rep_occ > granted:
-                over_grant_fault.append((sid, rep_occ, granted))
-
-        # Determine if cache retention is permitted (`C3`, `P2-C4`)
-        current_scope_epoch = self.scope_invalidation_epoch(lease.scope_tags)
-        context_invalid = (
-            lease._validate_context() is not None if lease._validate_context is not None else False
-        )
-        can_retain_cache = (
-            (not aborted)
-            and (not disp.wipe_units)
-            and (not lease._cache_invalidated)
-            and (not context_invalid)
-            and (not over_grant_fault)
-            and (current_scope_epoch <= lease.birth_invalidation_epoch)
-        )
-
-        all_confirmed = True
-        any_quarantined = False
-        max_confirm_ms = 0.0
-        evicted_count = 0
-
         try:
+            await lease.cleanup_bridges()
+            disp = lease._disposition
+            cause = lease.interruption_cause()
+            aborted = bool(disp.aborted) if disp.aborted is not None else (cause is not None)
+            clean_client_ms = disp.client_close_ms
+
+            # Capture whether each assigned unit carried prior cached state (`AUD-01`) and
+            # transition units to `releasing` synchronously.
+            unit_had_prev_cache: dict[tuple[ResourceId, UnitId], bool] = {}
+            for up_id, uid in lease._assigned_units.items():
+                slot = self._unit_pools[up_id].units[uid]
+                if slot.lease_id == lease.lease_id:
+                    unit_had_prev_cache[(up_id, uid)] = slot.previous_cached_snapshot is not None
+                    slot.state = "releasing"
+            self._snapshot_seq += 1
+
+            # Evaluate over-grant accounting fault (`P2-C2`, `P2-H1`)
+            over_grant_fault: list[tuple[ResourceId, int, int]] = []
+            for sid, rep_occ in disp.reported_occupancy.items():
+                granted = lease._granted_scalars.get(sid)
+                if granted is not None and rep_occ > granted:
+                    over_grant_fault.append((sid, rep_occ, granted))
+
+            # Determine if cache retention is permitted (`C3`, `P2-C4`, `AUD-04`)
+            current_scope_epoch = self.scope_invalidation_epoch(lease.scope_tags)
+            try:
+                context_invalid = (
+                    lease._validate_context() is not None
+                    if lease._validate_context is not None
+                    else False
+                )
+            except Exception:  # noqa: BLE001 - fail-closed on validator error; never wedge slot
+                context_invalid = True
+            can_retain_cache = (
+                (not aborted)
+                and (not disp.wipe_units)
+                and (not lease._cache_invalidated)
+                and (not context_invalid)
+                and (not over_grant_fault)
+                and (current_scope_epoch <= lease.birth_invalidation_epoch)
+            )
+
+            all_confirmed = True
+            any_quarantined = False
+            max_confirm_ms = 0.0
+            evicted_count = 0
+
             # Run backend confirmation & mandatory logical erase OUTSIDE admission lock
             unit_outcomes: dict[tuple[ResourceId, UnitId], tuple[bool, bool, bool, int]] = {}
             for up_id, uid in lease._assigned_units.items():
@@ -2375,8 +2419,7 @@ class PriorityResourceAllocator:
                     if (csid is not None and can_retain_cache)
                     else 0
                 )
-                epoch_changed = self.backend_epoch(up.spec.backend_id) != b_epoch
-                if epoch_changed:
+                if self.backend_epoch(up.spec.backend_id) != b_epoch:
                     unit_outcomes[(up_id, uid)] = (True, False, False, 0)
                     continue
 
@@ -2408,13 +2451,24 @@ class PriorityResourceAllocator:
                                 max_confirm_ms, (time.perf_counter() - t_c) * 1000.0
                             )
 
+                    # AUD-04: Re-check backend epoch after awaiting confirm_unit_released so a
+                    # stale pre-restart release NEVER fires erase_slot onto a live new-epoch lease!
+                    if self.backend_epoch(up.spec.backend_id) != b_epoch:
+                        unit_outcomes[(up_id, uid)] = (True, False, False, 0)
+                        continue
+
                     # 2. If not retaining cache (and idle confirmed), require backend-confirmed
-                    #    logical erasure BEFORE crediting `Available` (`P2-C2`, `C3`)!
-                    if (
-                        idle_confirmed
-                        and requested_cache <= 0
-                        and (lease._active or disp.wipe_units or aborted or bool(over_grant_fault))
-                    ):
+                    #    logical erasure BEFORE crediting `Available` (`P2-C2`, `C3`, `AUD-01`)!
+                    needs_erase = (
+                        lease._active
+                        or disp.wipe_units
+                        or aborted
+                        or bool(over_grant_fault)
+                        or lease._cache_invalidated
+                        or (current_scope_epoch > lease.birth_invalidation_epoch)
+                        or unit_had_prev_cache.get((up_id, uid), False)
+                    )
+                    if idle_confirmed and requested_cache <= 0 and needs_erase:
                         t_e = time.perf_counter()
                         try:
                             erased_confirmed, ms_e = await hooks.evict_cached_unit(
@@ -2446,13 +2500,18 @@ class PriorityResourceAllocator:
                         idle_confirmed = False
                     requested_cache = requested_cache if (not aborted) else 0
 
-                # Re-check invalidation epoch AFTER async backend calls (`P2-C4` late race!)
+                # Re-check backend epoch & invalidation epoch AFTER async backend calls (`P2-C4`, `AUD-04`)
+                if self.backend_epoch(up.spec.backend_id) != b_epoch:
+                    unit_outcomes[(up_id, uid)] = (True, False, False, 0)
+                    continue
+
                 post_scope_epoch = self.scope_invalidation_epoch(lease.scope_tags)
                 if requested_cache > 0 and (
                     post_scope_epoch > lease.birth_invalidation_epoch or lease._cache_invalidated
                 ):
                     requested_cache = 0
                     if hooks is not None and idle_confirmed:
+                        t_e2 = time.perf_counter()
                         try:
                             erased_confirmed, ms_e2 = await hooks.evict_cached_unit(
                                 uid,
@@ -2464,9 +2523,18 @@ class PriorityResourceAllocator:
                                 evicted_count += 1
                             else:
                                 ambiguous = True
+                        except asyncio.CancelledError:
+                            max_confirm_ms = max(
+                                max_confirm_ms, (time.perf_counter() - t_e2) * 1000.0
+                            )
+                            self._quarantine_lease_on_cancel(lease, clean_client_ms, max_confirm_ms)
+                            raise
                         except Exception:  # noqa: BLE001 - fail-closed quarantine on late erase error
                             erased_confirmed = False
                             ambiguous = True
+                            max_confirm_ms = max(
+                                max_confirm_ms, (time.perf_counter() - t_e2) * 1000.0
+                            )
 
                 ok_for_release = (
                     (idle_confirmed and erased_confirmed) if hooks is not None else True
@@ -2677,10 +2745,14 @@ class PriorityResourceAllocator:
         if scope_tags is None:
             self._global_invalidation_epoch += 1
         else:
+            if not scope_tags:
+                return []
             next_ep = (
                 max(
-                    self._global_invalidation_epoch,
-                    *(self._scope_invalidation_epochs.get(t, 0) for t in scope_tags),
+                    (
+                        self._global_invalidation_epoch,
+                        *(self._scope_invalidation_epochs.get(t, 0) for t in scope_tags),
+                    )
                 )
                 + 1
             )

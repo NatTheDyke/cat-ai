@@ -210,9 +210,7 @@ def _escape_muse_spark_control(text: str) -> str:
             break
         cleaned = updated
     cleaned = (
-        cleaned.replace("<|", "< |")
-        .replace("<image>", "< image>")
-        .replace("<video>", "< video>")
+        cleaned.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
     )
     return cleaned.strip()
 
@@ -404,7 +402,8 @@ class LlamaServerClient:
                 return False
             self._detected_muse_spark = is_muse_spark_rendered_prompt(probe)
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, OSError):
-            self._detected_muse_spark = False
+            # Leave `_detected_muse_spark = None` so transient errors retry on next call.
+            return False
         return bool(self._detected_muse_spark)
 
     @property
@@ -576,13 +575,19 @@ class LlamaServerClient:
             return len(tokens), True
         except TokenizationUnavailableError:
             raise
-        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, OSError, AssertionError) as exc:
+        except (
+            httpx.HTTPError,
+            TimeoutError,
+            ValueError,
+            KeyError,
+            TypeError,
+            OSError,
+            AssertionError,
+        ) as exc:
             if allow_mock_fallback and self.is_mock_transport:
                 if messages is not None:
                     return (
-                        SyntheticMockTokenizer.count_messages(
-                            messages, extra_suffix=extra_suffix
-                        ),
+                        SyntheticMockTokenizer.count_messages(messages, extra_suffix=extra_suffix),
                         False,
                     )
                 return SyntheticMockTokenizer.count_text(f"{prompt or ''}{extra_suffix}"), False
@@ -1516,7 +1521,9 @@ class LlamaServerClient:
         json_schema: dict[str, Any] | None = None
         if response_format is not None and response_format.get("type") == "json_schema":
             json_schema = response_format.get("json_schema", {}).get("schema")
-        pass2_stop = ["<|eot|>", "<|eom|>"] if is_muse_spark_rendered_prompt(rendered_prompt) else None
+        pass2_stop = (
+            ["<|eot|>", "<|eom|>"] if is_muse_spark_rendered_prompt(rendered_prompt) else None
+        )
 
         if on_content_delta is None:
             follow_up = await self.raw_complete(

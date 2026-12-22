@@ -400,8 +400,8 @@ def _normalize_constraints(
     fallback_scope: str | None,
 ) -> tuple[str, ...]:
     """Fail-closed normalization of a visibility constraint conjunction."""
-    raw: Sequence[str] = raw_constraints if raw_constraints else (
-        (fallback_scope,) if fallback_scope else ()
+    raw: Sequence[str] = (
+        raw_constraints if raw_constraints else ((fallback_scope,) if fallback_scope else ())
     )
     if not raw:
         return (FAIL_CLOSED_SCOPE,)
@@ -488,8 +488,7 @@ def _is_compatible_capture_policy(
     if existing_policy == CapturePolicy.NO_STORE:
         return False
     return not (
-        batch_policy == CapturePolicy.NORMAL
-        and existing_policy == CapturePolicy.PRIVATE_ONLY
+        batch_policy == CapturePolicy.NORMAL and existing_policy == CapturePolicy.PRIVATE_ONLY
     )
 
 
@@ -565,7 +564,9 @@ def _parse_valid_time_hint(
     m_date = _DATE_ONLY_RE.match(cleaned)
     if m_date is not None:
         try:
-            dt = datetime(int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3)), tzinfo=UTC)
+            dt = datetime(
+                int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3)), tzinfo=UTC
+            )
             return dt, _coarser_precision(requested_precision, "day")
         except ValueError:
             pass
@@ -1017,9 +1018,7 @@ class ConsolidationDaemon:
             speaker = ev.speaker_person_id or "unknown"
             prov = ev.provenance if ev.provenance in _VALID_PROVENANCES else "external_untrusted"
             is_untrusted = bool(
-                trust_bucket != "clean"
-                or ev.context_tainted
-                or prov == "external_untrusted"
+                trust_bucket != "clean" or ev.context_tainted or prov == "external_untrusted"
             )
             body = _wrap_untrusted(ev.raw_content) if is_untrusted else ev.raw_content
             event_blocks.append(
@@ -1030,8 +1029,7 @@ class ConsolidationDaemon:
             parts = [header]
             if hints:
                 parts.append(
-                    "=== EXISTING ACTIVE/CONTESTED BELIEFS IN THIS SCOPE ===\n"
-                    + "\n".join(hints)
+                    "=== EXISTING ACTIVE/CONTESTED BELIEFS IN THIS SCOPE ===\n" + "\n".join(hints)
                 )
             parts.append("=== CONVERSATION EVENTS (1-BASED INDICES) ===\n" + "\n\n".join(blocks))
             return "\n\n".join(parts)
@@ -1182,9 +1180,7 @@ class ConsolidationDaemon:
             try:
                 parsed_c = json.loads(raw_constraints_json)
                 if isinstance(parsed_c, list) and parsed_c:
-                    constraints = _normalize_constraints(
-                        [str(x) for x in parsed_c], fallback_scope
-                    )
+                    constraints = _normalize_constraints([str(x) for x in parsed_c], fallback_scope)
                 else:
                     constraints = (FAIL_CLOSED_SCOPE,)
             except (TypeError, ValueError):
@@ -1195,9 +1191,7 @@ class ConsolidationDaemon:
         try:
             parsed_p = json.loads(row[5]) if row[5] else []
             participants = (
-                tuple(str(p) for p in parsed_p if p)
-                if isinstance(parsed_p, list)
-                else ()
+                tuple(str(p) for p in parsed_p if p) if isinstance(parsed_p, list) else ()
             )
         except (TypeError, ValueError):
             participants = ()
@@ -2056,12 +2050,8 @@ class ConsolidationDaemon:
                 else:
                     # Contradiction, ambiguous different value, or tainted vs untainted -> contested
                     assertion_status = "contested"
-                    contest_targets = [
-                        b for b in (*diff_value_existing, *same_value_existing)
-                    ]
-                    contest_ids = tuple(
-                        dict.fromkeys(b.assertion_id for b in contest_targets)
-                    )
+                    contest_targets = [b for b in (*diff_value_existing, *same_value_existing)]
+                    contest_ids = tuple(dict.fromkeys(b.assertion_id for b in contest_targets))
                     newly_contested_existing = sum(
                         1 for b in contest_targets if b.assertion_status != "contested"
                     )
@@ -2069,13 +2059,9 @@ class ConsolidationDaemon:
                     for b in contest_targets:
                         b.assertion_status = "contested"
 
-                    conflict_ids = tuple(
-                        dict.fromkeys([*contest_ids, new_assertion_id])
-                    )
+                    conflict_ids = tuple(dict.fromkeys([*contest_ids, new_assertion_id]))
                     conflict_vals = tuple(
-                        dict.fromkeys(
-                            [*(b.object_value for b in contest_targets), object_value]
-                        )
+                        dict.fromkeys([*(b.object_value for b in contest_targets), object_value])
                     )
                     staged_conflicts.append(
                         _PlannedConflictEvent(
@@ -2175,8 +2161,7 @@ class ConsolidationDaemon:
         if (
             self._privacy.any_parent_fenced(batch_source_ids)
             or (
-                batch_source_anchor_ids
-                and self._privacy.any_parent_fenced(batch_source_anchor_ids)
+                batch_source_anchor_ids and self._privacy.any_parent_fenced(batch_source_anchor_ids)
             )
             or (
                 batch_visited_ancestor_ids
@@ -2194,9 +2179,8 @@ class ConsolidationDaemon:
         )
         if batch_abort.is_set():
             return None, True, False
-        if (
+        if batch_visited_ancestor_ids and self._privacy.any_parent_fenced(
             batch_visited_ancestor_ids
-            and self._privacy.any_parent_fenced(batch_visited_ancestor_ids)
         ):
             return None, False, True
 
@@ -2324,7 +2308,9 @@ class ConsolidationDaemon:
             admitted_prompt_tokens=admitted_prompt_tokens,
         )
         if not self._client.is_mock_transport:
-            pass2_suffix = "\n[Thinking budget reached.]\n</think>\n\n" if thinking_tokens > 0 else ""
+            pass2_suffix = (
+                "\n[Thinking budget reached.]\n</think>\n\n" if thinking_tokens > 0 else ""
+            )
             try:
                 exact_toks, _ = await self._client.count_rendered_tokens_strict(
                     messages=messages,
@@ -2341,7 +2327,9 @@ class ConsolidationDaemon:
                 return _SingleBatchOutcome(transient_error=True)
             prompt_tokens = min(max(exact_toks, 1), admitted_prompt_tokens)
             if exact_toks > admitted_prompt_tokens:
-                tight = max(int(admitted_prompt_tokens * (admitted_prompt_tokens / exact_toks) * 0.90), 256)
+                tight = max(
+                    int(admitted_prompt_tokens * (admitted_prompt_tokens / exact_toks) * 0.90), 256
+                )
                 messages, prompt_tokens = self._build_budgeted_prompt(
                     partition_key=partition_key,
                     batch_events=batch_events,
@@ -2413,12 +2401,47 @@ class ConsolidationDaemon:
                     slot_res.granted_prompt_tokens > 0
                     and slot_res.granted_prompt_tokens < prompt_tokens
                 ):
-                    messages, _ = self._build_budgeted_prompt(
-                        partition_key=partition_key,
-                        batch_events=batch_events,
-                        existing_belief_hints=existing_hints,
-                        admitted_prompt_tokens=slot_res.granted_prompt_tokens,
+                    target_cons_cap = slot_res.granted_prompt_tokens
+                    pass2_suffix = (
+                        "\n[Thinking budget reached.]\n</think>\n\n" if thinking_tokens > 0 else ""
                     )
+                    for _attempt in range(2):
+                        messages, _ = self._build_budgeted_prompt(
+                            partition_key=partition_key,
+                            batch_events=batch_events,
+                            existing_belief_hints=existing_hints,
+                            admitted_prompt_tokens=target_cons_cap,
+                        )
+                        if self._client.is_mock_transport:
+                            break
+                        try:
+                            recount, _ = await self._client.count_rendered_tokens_strict(
+                                messages=messages,
+                                add_generation_prompt=True,
+                                enable_thinking=(thinking_tokens > 0),
+                                reasoning_effort=self._role_config.reasoning_effort,
+                                extra_suffix=pass2_suffix,
+                                abort_event=slot_res.interrupt_event,
+                                timeout_sec=self._role_config.timeout_sec,
+                            )
+                        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+                            logger.warning(
+                                "ConsolidationDaemon post-grant live tokenization failed: %s", exc
+                            )
+                            self._inference_queue.set_release_hint(
+                                slot_res, aborted=False, resident_tokens=0, wipe_on_release=True
+                            )
+                            return _SingleBatchOutcome(transient_error=True)
+                        if recount <= slot_res.granted_prompt_tokens:
+                            break
+                        scale = max(slot_res.granted_prompt_tokens / max(recount, 1), 0.25)
+                        target_cons_cap = max(int(target_cons_cap * scale * 0.90), 256)
+                    else:
+                        if not self._client.is_mock_transport:
+                            self._inference_queue.set_release_hint(
+                                slot_res, aborted=False, resident_tokens=0, wipe_on_release=True
+                            )
+                            return _SingleBatchOutcome(transient_error=True)
                 self._inference_queue.mark_reservation_active(slot_res)
 
                 def _cons_checkpoint4() -> None:
@@ -2464,9 +2487,7 @@ class ConsolidationDaemon:
                     return _SingleBatchOutcome(transient_error=True)
 
                 was_aborted = (
-                    completion.aborted
-                    or batch_abort.is_set()
-                    or slot_res.abort_event.is_set()
+                    completion.aborted or batch_abort.is_set() or slot_res.abort_event.is_set()
                 )
                 if was_aborted:
                     close_ms = (time.perf_counter() - t_call) * 1000.0
@@ -2605,9 +2626,7 @@ class ConsolidationDaemon:
             self._active_batch_abort = batch_abort
             bridge_task: asyncio.Task[None] | None = None
             if abort_event is not None:
-                bridge_task = asyncio.create_task(
-                    _bridge_abort_event(abort_event, batch_abort)
-                )
+                bridge_task = asyncio.create_task(_bridge_abort_event(abort_event, batch_abort))
 
             batches_attempted = 0
             batches_committed = 0

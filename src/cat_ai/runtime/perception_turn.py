@@ -16,6 +16,7 @@ construction.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -29,7 +30,12 @@ from cat_ai.executive.goals import GoalManager
 from cat_ai.memory.consolidator import ConsolidationDaemon
 from cat_ai.memory.privacy import PrivacyManager
 from cat_ai.memory.sqlite_store import SqliteCognitiveStore
-from cat_ai.perception.full_parser import FullParser
+from cat_ai.perception.full_parser import (
+    STAGE2_SUFFIX_INSTRUCTION,
+    FullParser,
+    build_public_stage2_messages,
+    build_stage2_messages,
+)
 from cat_ai.perception.identity import IdentityResolver
 from cat_ai.perception.micro_gate import (
     MicroGate,
@@ -482,49 +488,120 @@ class PerceptionTurn:
                 if role_input_budget is not None
                 else slot0_queue_max_prompt
             )
-        slot0_max_chars = max(int(slot0_max_prompt_tokens * 2.8) - 256, 512)
+        slot0_client = self.full_parser.client
+        in_active_latch_for_slot0 = (
+            True if ctx.pre.route != "stage1_micro_gate" else ctx.pre.addressed_to_ai
+        )
+        base_stage1_empty = build_stage1_messages(
+            agenda=active_agenda,
+            recent_history=(),
+            latest_line=f"{ctx.ident.display_name}: ",
+            floor_holder=ctx.sit.floor_holder_person_id,
+            in_active_latch=in_active_latch_for_slot0,
+        )
         slot0_fixed_chars = (
-            1800
-            + sum(len(w.description) + 40 for w in active_agenda.items)
-            + len(ctx.ident.display_name)
-            + 16
+            sum(len(m["content"]) for m in base_stage1_empty) + len(STAGE2_SUFFIX_INSTRUCTION) + 64
         )
-        slot0_avail_chars = max(slot0_max_chars - slot0_fixed_chars, 256)
-        slot0_content = slot0_role.truncate_to_input_budget(
-            ctx.percept.content, server=profile.server
+
+        def _build_slot0_inputs(
+            prompt_token_budget: int,
+        ) -> tuple[str, Percept, tuple[str, ...], list[dict[str, str]]]:
+            max_chars = max(int(prompt_token_budget * 2.8) - 128, 256)
+            avail_chars = max(max_chars - slot0_fixed_chars, 96)
+            content = slot0_role.truncate_to_input_budget(
+                ctx.percept.content, server=profile.server
+            )
+            latest_cap = max(int(avail_chars * 0.75), 64)
+            if len(content) > latest_cap:
+                content = content[:latest_cap] + "\n...[truncated to Slot 0 budget]"
+            percept_copy = (
+                ctx.percept.model_copy(update={"content": content})
+                if content != ctx.percept.content
+                else ctx.percept
+            )
+            rem_hist_chars = max(avail_chars - len(content), 0)
+            trimmed_hist_rev: list[str] = []
+            used_hist_chars = 0
+            for h_line in reversed(ctx.history_for_context):
+                if used_hist_chars >= rem_hist_chars:
+                    break
+                remaining = rem_hist_chars - used_hist_chars
+                if len(h_line) > remaining:
+                    if remaining >= 64:
+                        trimmed_hist_rev.append(h_line[: remaining - 16] + "...[truncated]")
+                        used_hist_chars = rem_hist_chars
+                    break
+                trimmed_hist_rev.append(h_line)
+                used_hist_chars += len(h_line)
+            history = tuple(reversed(trimmed_hist_rev))
+            # Build worst-case Stage 2 preview messages so KV admission covers BOTH Stage 1 and
+            # Stage 2 suffix extension executed inside the same Slot 0 reservation (AUD-03).
+            if ctx.pre.route != "stage1_micro_gate" and private_agenda_present:
+                preview_msgs = build_public_stage2_messages(
+                    agenda=active_agenda,
+                    recent_history=history,
+                    latest_line=f"{ctx.ident.display_name}: {content}",
+                    floor_holder=ctx.sit.floor_holder_person_id,
+                    in_active_latch=True,
+                    allowed_scopes=ctx.allowed_scopes,
+                    include_private_watches=False,
+                )
+            else:
+                s1_preview = build_stage1_messages(
+                    agenda=active_agenda,
+                    recent_history=history,
+                    latest_line=f"{ctx.ident.display_name}: {content}",
+                    floor_holder=ctx.sit.floor_holder_person_id,
+                    in_active_latch=in_active_latch_for_slot0,
+                )
+                preview_msgs = build_stage2_messages(s1_preview, include_private_watches=True)
+            return content, percept_copy, history, preview_msgs
+
+        async def _count_slot0_tokens(
+            msgs: list[dict[str, str]],
+            *,
+            abort_ev: asyncio.Event | None = None,
+        ) -> int | None:
+            if slot0_client.is_mock_transport:
+                total_chars = sum(len(m["content"]) for m in msgs)
+                return estimate_prompt_tokens(total_chars) + len(msgs) * 12
+            try:
+                exact_toks, _ = await slot0_client.count_rendered_tokens_strict(
+                    messages=msgs,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                    reasoning_effort=slot0_role.reasoning_effort,
+                    abort_event=abort_ev or ctx.turn_abort,
+                    timeout_sec=slot0_role.timeout_sec,
+                )
+                return max(exact_toks, 1)
+            except Exception as exc:  # noqa: BLE001 - fail-closed on live tokenization outage
+                logger.warning("Slot 0 live tokenization unavailable (%s); degrading cleanly.", exc)
+                return None
+
+        slot0_content, slot0_percept, slot0_history, slot0_preview_msgs = _build_slot0_inputs(
+            slot0_max_prompt_tokens
         )
-        latest_char_cap = max(int(slot0_avail_chars * 0.75), 256)
-        if len(slot0_content) > latest_char_cap:
-            slot0_content = slot0_content[:latest_char_cap] + "\n...[truncated to Slot 0 budget]"
-        slot0_percept = (
-            ctx.percept.model_copy(update={"content": slot0_content})
-            if slot0_content != ctx.percept.content
-            else ctx.percept
-        )
-        rem_hist_chars = max(slot0_avail_chars - len(slot0_content), 0)
-        trimmed_hist_rev: list[str] = []
-        used_hist_chars = 0
-        for h_line in reversed(ctx.history_for_context):
-            if used_hist_chars >= rem_hist_chars:
-                break
-            remaining = rem_hist_chars - used_hist_chars
-            if len(h_line) > remaining:
-                if remaining >= 64:
-                    trimmed_hist_rev.append(h_line[: remaining - 16] + "...[truncated]")
-                    used_hist_chars = rem_hist_chars
-                break
-            trimmed_hist_rev.append(h_line)
-            used_hist_chars += len(h_line)
-        slot0_history = tuple(reversed(trimmed_hist_rev))
-        stage1_preview_chars = (
-            1800
-            + sum(len(h) for h in slot0_history)
-            + len(slot0_content)
-            + sum(len(w.description) + 40 for w in active_agenda.items)
-        )
-        slot0_prompt_tokens = min(
-            estimate_prompt_tokens(stage1_preview_chars), slot0_max_prompt_tokens
-        )
+        counted_slot0 = await _count_slot0_tokens(slot0_preview_msgs)
+        if counted_slot0 is None:
+            return None
+        if counted_slot0 > slot0_max_prompt_tokens:
+            scale = max(slot0_max_prompt_tokens / max(counted_slot0, 1), 0.25)
+            shrunk_cap = max(int(slot0_max_prompt_tokens * scale * 0.90), 256)
+            slot0_content, slot0_percept, slot0_history, slot0_preview_msgs = _build_slot0_inputs(
+                shrunk_cap
+            )
+            counted_slot0 = await _count_slot0_tokens(slot0_preview_msgs)
+            if counted_slot0 is None:
+                return None
+            if counted_slot0 > slot0_max_prompt_tokens and not slot0_client.is_mock_transport:
+                logger.warning(
+                    "Slot 0 rendered prompt (%d tokens) exceeds budget (%d); degrading cleanly.",
+                    counted_slot0,
+                    slot0_max_prompt_tokens,
+                )
+                return None
+        slot0_prompt_tokens = min(max(counted_slot0, 1), slot0_max_prompt_tokens)
         slot0_prefix_key = f"slot0:{ctx.percept.stream_id}:rev{ctx.sit.audience_revision}:priv={int(private_agenda_present)}"
         perception_wipe_kv = (
             private_agenda_present
@@ -568,8 +645,9 @@ class PerceptionTurn:
         )
         slot0_pinned = slot0_role.effective_pinned_slot(self.inference_queue.scheduler_mode)
         slot0_preferred = slot0_role.effective_preferred_slot
+        slot0_fixed_min_tokens = estimate_prompt_tokens(slot0_fixed_chars + 160) + 24
         slot0_min_prompt: int | None = (
-            min(max(slot0_role.min_input_tokens, 512), slot0_prompt_tokens)
+            min(max(slot0_role.min_input_tokens, slot0_fixed_min_tokens, 512), slot0_prompt_tokens)
             if self.inference_queue.scheduler_mode == "dynamic_pooled"
             and ctx.pre.route != "stage1_micro_gate"
             else None
@@ -596,9 +674,45 @@ class PerceptionTurn:
                 requester=f"perception:{ctx.percept.stream_id}",
             ) as slot0_res:
                 used_perception_slot = slot0_res.id_slot
+                # AUD-03: Honor elastic post-grant prompt ceiling by trimming Stage 1/2 inputs
+                # and strictly recounting before activating the reservation!
+                if (
+                    slot0_res.granted_prompt_tokens > 0
+                    and slot0_res.granted_prompt_tokens < slot0_prompt_tokens
+                ):
+                    target_slot0_cap = slot0_res.granted_prompt_tokens
+                    for _attempt in range(2):
+                        (
+                            slot0_content,
+                            slot0_percept,
+                            slot0_history,
+                            slot0_preview_msgs,
+                        ) = _build_slot0_inputs(target_slot0_cap)
+                        recount = await _count_slot0_tokens(
+                            slot0_preview_msgs, abort_ev=slot0_res.interrupt_event
+                        )
+                        if recount is None:
+                            self.inference_queue.set_release_hint(
+                                slot0_res, aborted=False, resident_tokens=0, wipe_on_release=True
+                            )
+                            return None
+                        if recount <= slot0_res.granted_prompt_tokens:
+                            slot0_prompt_tokens = recount
+                            break
+                        scale = max(slot0_res.granted_prompt_tokens / max(recount, 1), 0.25)
+                        target_slot0_cap = max(int(target_slot0_cap * scale * 0.90), 256)
+                    else:
+                        if not slot0_client.is_mock_transport:
+                            self.inference_queue.set_release_hint(
+                                slot0_res, aborted=False, resident_tokens=0, wipe_on_release=True
+                            )
+                            return None
+
                 # Checkpoint 3 (`P2-C4`): revalidate context pre-dispatch
                 self.inference_queue.mark_reservation_active(slot0_res)
 
+                stage1_occ: int | None = None
+                stage2_occ: int | None = None
                 if ctx.pre.route == "stage1_micro_gate":
                     gate_out = await self.micro_gate.evaluate(
                         percept=slot0_percept,
@@ -609,6 +723,9 @@ class PerceptionTurn:
                         in_active_latch=ctx.pre.addressed_to_ai,
                         abort_event=slot0_res.abort_event,
                         id_slot=slot0_res.id_slot,
+                    )
+                    stage1_occ = self.inference_queue.report_completion_occupancy(
+                        slot0_res, timings=gate_out.timings
                     )
                     if (
                         slot0_res.abort_event.is_set()
@@ -648,10 +765,15 @@ class PerceptionTurn:
                     )
                     if gate_decision == "S":
                         if not perception_wipe_kv and perception_validator() is None:
+                            s1_resident = (
+                                min(stage1_occ, slot0_res.reserved_tokens)
+                                if stage1_occ is not None and stage1_occ > 0
+                                else min(slot0_prompt_tokens + 1, slot0_res.reserved_tokens)
+                            )
                             self.inference_queue.set_release_hint(
                                 slot0_res,
                                 aborted=False,
-                                resident_tokens=min(slot0_prompt_tokens, slot0_res.reserved_tokens),
+                                resident_tokens=s1_resident,
                                 wipe_on_release=False,
                                 cache_identity=perception_cache_id,
                             )
@@ -667,16 +789,21 @@ class PerceptionTurn:
                         )
                         return None
                     stage2_saw_private_watches = private_agenda_present
+                    FullParser.clear_last_timings()
                     parsed = await self.full_parser.parse(
                         stage1_messages=stage1_msgs,
                         include_private_watches=True,
                         abort_event=slot0_res.abort_event,
                         id_slot=slot0_res.id_slot,
                     )
+                    stage2_occ = self.inference_queue.report_completion_occupancy(
+                        slot0_res, timings=FullParser.consume_last_timings()
+                    )
                 else:
                     # Direct addressed turn: match private watch hints deterministically in code,
                     # and run Stage 2 via clean public parse (ZERO private watch text in prompt — M1!)
                     matched_watches = list(detect_matched_watch_items(ctx.percept, active_agenda))
+                    FullParser.clear_last_timings()
                     if private_agenda_present:
                         stage2_saw_private_watches = False
                         parsed = await self.full_parser.parse_public(
@@ -703,6 +830,9 @@ class PerceptionTurn:
                             abort_event=slot0_res.abort_event,
                             id_slot=slot0_res.id_slot,
                         )
+                    stage2_occ = self.inference_queue.report_completion_occupancy(
+                        slot0_res, timings=FullParser.consume_last_timings()
+                    )
 
                 if (
                     slot0_res.abort_event.is_set()
@@ -714,10 +844,18 @@ class PerceptionTurn:
                     )
                     return None
                 if not perception_wipe_kv:
+                    reported_occ = (
+                        stage2_occ if (stage2_occ is not None and stage2_occ > 0) else stage1_occ
+                    )
+                    s2_resident = (
+                        min(reported_occ, slot0_res.reserved_tokens)
+                        if reported_occ is not None and reported_occ > 0
+                        else slot0_res.reserved_tokens
+                    )
                     self.inference_queue.set_release_hint(
                         slot0_res,
                         aborted=False,
-                        resident_tokens=min(slot0_prompt_tokens, slot0_res.reserved_tokens),
+                        resident_tokens=s2_resident,
                         wipe_on_release=False,
                         cache_identity=perception_cache_id,
                     )
