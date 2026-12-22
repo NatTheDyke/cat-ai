@@ -30,10 +30,13 @@ from cat_ai.security.context_assembler import label_permitted_for_audience
 
 logger = logging.getLogger(__name__)
 
-# Per-task concurrency-safe channel for reporting Stage 2 `LlamaTimings` back to `PerceptionTurn`
-# without changing the `FullParser.parse` / `parse_public` return type (AUD-03).
+# Per-task concurrency-safe channels for reporting Stage 2 `LlamaTimings` and transport errors
+# back to `PerceptionTurn` without changing `FullParser.parse` / `parse_public` signatures.
 _LAST_PARSE_TIMINGS: ContextVar[LlamaTimings | None] = ContextVar(
     "full_parser_last_timings", default=None
+)
+_LAST_PARSE_TRANSPORT_ERROR: ContextVar[bool] = ContextVar(
+    "full_parser_last_transport_error", default=False
 )
 
 _AGENDA_HEADER = "Active AttentionAgenda:\n"
@@ -199,8 +202,9 @@ class FullParser:
 
     @staticmethod
     def clear_last_timings() -> None:
-        """Clear the current task's recorded Stage 2 timings before a parse call."""
+        """Clear the current task's recorded Stage 2 timings and error flag before a parse call."""
         _LAST_PARSE_TIMINGS.set(None)
+        _LAST_PARSE_TRANSPORT_ERROR.set(False)
 
     @staticmethod
     def consume_last_timings() -> LlamaTimings | None:
@@ -208,6 +212,13 @@ class FullParser:
         timings = _LAST_PARSE_TIMINGS.get()
         _LAST_PARSE_TIMINGS.set(None)
         return timings
+
+    @staticmethod
+    def consume_last_transport_error() -> bool:
+        """Read and clear whether the most recent Stage 2 parse hit an HTTP/timeout error."""
+        had_err = _LAST_PARSE_TRANSPORT_ERROR.get()
+        _LAST_PARSE_TRANSPORT_ERROR.set(False)
+        return had_err
 
     @staticmethod
     def _fallback_parse(summary: str) -> FullParseLLMOutput:
@@ -251,9 +262,11 @@ class FullParser:
             )
         except (httpx.HTTPError, TimeoutError) as exc:
             _LAST_PARSE_TIMINGS.set(None)
+            _LAST_PARSE_TRANSPORT_ERROR.set(True)
             logger.warning("Stage 2 FullParser inference failed; using fallback parse: %s", exc)
             return self._fallback_parse("Fallback parse after Stage 2 inference error")
         _LAST_PARSE_TIMINGS.set(res.timings)
+        _LAST_PARSE_TRANSPORT_ERROR.set(False)
         if res.aborted:
             return self._fallback_parse("Fallback parse after Stage 2 abort")
         try:

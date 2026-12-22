@@ -79,7 +79,7 @@ from cat_ai.runtime.inference_queue import (
     InferenceQueueError,
     ReservationAbortedError,
 )
-from cat_ai.runtime.llama_client import LlamaServerClient
+from cat_ai.runtime.llama_client import LlamaServerClient, TokenizationUnavailableError
 from cat_ai.schemas.common import (
     CapturePolicy,
     FrozenModel,
@@ -2424,7 +2424,12 @@ class ConsolidationDaemon:
                                 abort_event=slot_res.interrupt_event,
                                 timeout_sec=self._role_config.timeout_sec,
                             )
-                        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+                        except (
+                            TokenizationUnavailableError,
+                            httpx.HTTPError,
+                            TimeoutError,
+                            ValueError,
+                        ) as exc:
                             logger.warning(
                                 "ConsolidationDaemon post-grant live tokenization failed: %s", exc
                             )
@@ -2512,7 +2517,7 @@ class ConsolidationDaemon:
                 )
         except ReservationAbortedError:
             return _SingleBatchOutcome(aborted_by_preemption=True)
-        except (InferenceQueueError, TimeoutError) as exc:
+        except (InferenceQueueError, TokenizationUnavailableError, TimeoutError) as exc:
             if batch_abort.is_set():
                 return _SingleBatchOutcome(aborted_by_preemption=True)
             logger.warning("ConsolidationDaemon Slot 2 admission failed: %s", exc)

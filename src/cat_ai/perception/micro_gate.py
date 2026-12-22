@@ -102,6 +102,7 @@ class MicroGateOutput:
     stage1_messages: list[dict[str, str]]
     matched_watch_items: tuple[WatchItem, ...]
     timings: LlamaTimings | None = None
+    transport_error: bool = False
 
 
 def detect_matched_watch_items(percept: Percept, agenda: AttentionAgenda) -> tuple[WatchItem, ...]:
@@ -178,6 +179,7 @@ class MicroGate:
                 ),
                 stage1_messages=messages,
                 matched_watch_items=(),
+                transport_error=True,
             )
         if res.aborted:
             latency_ms = int((time.perf_counter() - t0) * 1000.0)

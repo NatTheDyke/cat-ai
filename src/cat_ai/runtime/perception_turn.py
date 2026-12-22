@@ -713,6 +713,7 @@ class PerceptionTurn:
 
                 stage1_occ: int | None = None
                 stage2_occ: int | None = None
+                stage2_transport_err = False
                 if ctx.pre.route == "stage1_micro_gate":
                     gate_out = await self.micro_gate.evaluate(
                         percept=slot0_percept,
@@ -724,6 +725,12 @@ class PerceptionTurn:
                         abort_event=slot0_res.abort_event,
                         id_slot=slot0_res.id_slot,
                     )
+                    # REA-02: On Stage 1 HTTP/timeout error, force backend idle confirmation + wipe!
+                    if gate_out.transport_error:
+                        self.inference_queue.set_release_hint(
+                            slot0_res, aborted=True, resident_tokens=0, wipe_on_release=True
+                        )
+                        return None
                     stage1_occ = self.inference_queue.report_completion_occupancy(
                         slot0_res, timings=gate_out.timings
                     )
@@ -799,6 +806,7 @@ class PerceptionTurn:
                     stage2_occ = self.inference_queue.report_completion_occupancy(
                         slot0_res, timings=FullParser.consume_last_timings()
                     )
+                    stage2_transport_err = FullParser.consume_last_transport_error()
                 else:
                     # Direct addressed turn: match private watch hints deterministically in code,
                     # and run Stage 2 via clean public parse (ZERO private watch text in prompt — M1!)
@@ -833,6 +841,7 @@ class PerceptionTurn:
                     stage2_occ = self.inference_queue.report_completion_occupancy(
                         slot0_res, timings=FullParser.consume_last_timings()
                     )
+                    stage2_transport_err = FullParser.consume_last_transport_error()
 
                 if (
                     slot0_res.abort_event.is_set()
@@ -843,7 +852,13 @@ class PerceptionTurn:
                         slot0_res, aborted=True, resident_tokens=0, wipe_on_release=True
                     )
                     return None
-                if not perception_wipe_kv:
+                if stage2_transport_err:
+                    # REA-02: Stage 2 timed out / failed transport; confirm idle + wipe/quarantine
+                    # while still allowing fallback parse downstream.
+                    self.inference_queue.set_release_hint(
+                        slot0_res, aborted=True, resident_tokens=0, wipe_on_release=True
+                    )
+                elif not perception_wipe_kv:
                     reported_occ = (
                         stage2_occ if (stage2_occ is not None and stage2_occ > 0) else stage1_occ
                     )
@@ -1089,6 +1104,7 @@ class PerceptionTurn:
                         requester=f"perception_pub:{ctx.percept.stream_id}",
                     ) as pub_slot:
                         self.inference_queue.mark_reservation_active(pub_slot)
+                        FullParser.clear_last_timings()
                         public_parsed = await self.full_parser.parse_public(
                             agenda=active_agenda,
                             recent_history=slot0_history,
@@ -1099,6 +1115,24 @@ class PerceptionTurn:
                             abort_event=pub_slot.abort_event,
                             id_slot=pub_slot.id_slot,
                         )
+                        # REA-05 / REA-02: report backend occupancy & transport errors on pub_slot
+                        pub_timings = FullParser.consume_last_timings()
+                        pub_transport_err = FullParser.consume_last_transport_error()
+                        self.inference_queue.report_completion_occupancy(
+                            pub_slot, timings=pub_timings
+                        )
+                        if (
+                            pub_transport_err
+                            or pub_slot.abort_event.is_set()
+                            or perception_validator() is not None
+                        ):
+                            self.inference_queue.set_release_hint(
+                                pub_slot, aborted=True, resident_tokens=0, wipe_on_release=True
+                            )
+                        else:
+                            self.inference_queue.set_release_hint(
+                                pub_slot, aborted=False, resident_tokens=0, wipe_on_release=True
+                            )
                 except ReservationAbortedError:
                     return None
                 except InferenceQueueError as exc:

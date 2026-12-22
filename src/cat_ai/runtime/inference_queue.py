@@ -1448,6 +1448,7 @@ class InferenceQueue:
                 return 0
             tokens = int(snap_u["scalar_charge"])
             self._allocator._start_eviction(self.slot_pool_id, id_slot)
+            self._allocator._dispatch_waiters()
             return tokens
 
         # Full or scope-filtered invalidation: bump epoch, block late cache retention, and

@@ -510,7 +510,17 @@ class ExecutiveDeliberation:
                         wall_ms=res.wall_ms,
                         aborted=True,
                         id_slot=slot_res.id_slot,
+                        transport_error=res.transport_error,
                     )
+
+                # REA-02: Transport error / HTTP timeout may leave the backend slot busy; force
+                # server-confirmed idle check (`GET /slots`) + wipe / quarantine while preserving
+                # the graceful fallback reply to the user!
+                if res.transport_error:
+                    self.inference_queue.set_release_hint(
+                        slot_res, aborted=True, resident_tokens=0, wipe_on_release=True
+                    )
+                    return res
 
                 actual_occupancy = self.inference_queue.report_completion_occupancy(
                     slot_res, timings=res.timings

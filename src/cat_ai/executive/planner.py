@@ -73,7 +73,9 @@ _MID_WORDS = (
     r"want\b|need\b|please\b|confirm\b|check\b|checking\b)"
     r"[a-z0-9_'-]+\s+){0,3}"
 )
-_CLAIM_DETERMINER = r"(?:(?:(?:all|both)\s+)?(?:the|your|my|our|a|an|that|this)\s+|(?:both|all)\s+)?"
+_CLAIM_DETERMINER = (
+    r"(?:(?:(?:all|both)\s+)?(?:the|your|my|our|a|an|that|this)\s+|(?:both|all)\s+)?"
+)
 _CLAIM_PARTICLE = r"(?:(?:on|off|up|down)\s+)?"
 _CLAIM_ADVERB = r"(?:(?:just|also|already|then|successfully|now)\s+){0,2}"
 
@@ -263,18 +265,14 @@ def _iter_domain_action_claims(text: str, matcher: _CompiledDomainMatcher) -> li
             continue
         claims.append(m.group(0))
     for m in matcher.sentence_start_re.finditer(text):
-        sentence_prefix = _clause_prefix_before(
-            text, m.start(), split_re=_SENTENCE_PREFIX_SPLIT_RE
-        )
+        sentence_prefix = _clause_prefix_before(text, m.start(), split_re=_SENTENCE_PREFIX_SPLIT_RE)
         if _CLAUSE_NON_ASSERTIVE_RE.search(sentence_prefix):
             continue
         if _clause_ends_with_question(text, m.end()):
             continue
         claims.append(m.group(0).lstrip(".!?;:\n— \t"))
     for m in matcher.clipped_passive_re.finditer(text):
-        sentence_prefix = _clause_prefix_before(
-            text, m.start(), split_re=_SENTENCE_PREFIX_SPLIT_RE
-        )
+        sentence_prefix = _clause_prefix_before(text, m.start(), split_re=_SENTENCE_PREFIX_SPLIT_RE)
         if _CLAUSE_NON_ASSERTIVE_RE.search(sentence_prefix):
             continue
         if _clause_ends_with_question(text, m.end()):
@@ -481,6 +479,7 @@ class ExecutiveCallResult:
     retained_history_count: int | None = None
     id_slot: int | None = None
     timings: LlamaTimings | None = None
+    transport_error: bool = False
 
 
 class ExecutiveFunction:
@@ -858,6 +857,7 @@ class ExecutiveFunction:
                     streamed_chars=streamed_chars,
                     input_trimmed=was_trimmed,
                     aborted=True,
+                    transport_error=True,
                 )
             logger.warning("Executive inference failed; degrading gracefully: %s", exc)
             return ExecutiveCallResult(
@@ -873,6 +873,7 @@ class ExecutiveFunction:
                 streamed_chars=streamed_chars,
                 input_trimmed=was_trimmed,
                 aborted=False,
+                transport_error=True,
             )
 
         # Review HIGH-3: SpeechStop / abort MUST NOT fall through to ValidationError fallback
@@ -914,9 +915,7 @@ class ExecutiveFunction:
             r for r in mutating_receipts if r.action.state != ActionState.SUCCEEDED
         ]
         reply_text: str | None = None
-        if isinstance(
-            parsed, (RespondOutput, ClarifyOutput, AskConfirmOutput, AckAndWorkOutput)
-        ):
+        if isinstance(parsed, (RespondOutput, ClarifyOutput, AskConfirmOutput, AckAndWorkOutput)):
             reply_text = parsed.streamable_reply or None
 
         ungrounded: str | None = None
