@@ -1343,12 +1343,8 @@ async def probe_dynamic_context(
         return msgs, exact_n, exact_flag
 
     # 2. Verify warm replacement (`~10k -> ~4k` on Slot 1) without KV overflow
-    msgs_10k, _, _ = await _build_messages_for_target_tokens(
-        "Reply briefly.", 9800, "warm10k"
-    )
-    msgs_4k, _, _ = await _build_messages_for_target_tokens(
-        "Reply briefly.", 3800, "warm4k"
-    )
+    msgs_10k, _, _ = await _build_messages_for_target_tokens("Reply briefly.", 9800, "warm10k")
+    msgs_4k, _, _ = await _build_messages_for_target_tokens("Reply briefly.", 3800, "warm4k")
     overflow_500s = 0
     warm_replace_ok = False
     try:

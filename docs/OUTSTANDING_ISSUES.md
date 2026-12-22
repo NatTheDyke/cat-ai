@@ -889,4 +889,20 @@ Run by a new independent read-only auditor against `dd83259`.
 | `REA6-04` | Low | `acquire()` short-circuited `waiter.error` (`LeaseAbortedError`) before merging Checkpoint 2 `validate_context` causes, and `_validate_request()` checked `validate_context` before `abort_event` instead of `min(causes)`. | Merged `LeaseAbortedError` on `waiter.error` into `cp2_causes` via `min(cp2_causes)` and collected `min(pre_causes)` in `_validate_request()`. Regression: `test_rea6_04_*`. |
 | `REA6-05` | Low | Formatting drift on `tests/test_schemas_and_config.py:53`. | Formatted with `ruff format tests/test_schemas_and_config.py`. |
 
-All regressions in `tests/test_audit_rea6_fixes.py` (5 test cases). Pending Fresh-Eyes Re-Audit 7.
+All regressions in `tests/test_audit_rea6_fixes.py` (5 test cases).
+
+### 8.7 Fresh-Eyes Re-Audit 7 (`a1e2400..f0c0a45`) — December 22, 2026
+
+Run by a new independent read-only auditor against `f0c0a45`.
+
+**Verdict:** `HOLD`. Counts: `0 Critical · 0 High · 2 Medium (invariant-touching) · 0 Medium (hygiene) · 2 Low`.
+**Closed:** `REA6-01`, `REA6-02`, `REA6-04`, `REA6-05`; zero regressions across `979 passed` and all `GEMINI.md` security/lane/import boundaries.
+
+| ID | Severity | Finding | Fix |
+| :--- | :--- | :--- | :--- |
+| `REA7-01` | Medium (invariant) | Aged lower-class waiters (`req.scheduling_class < hw.request.scheduling_class`) could starve higher-class callers out of their own protected `ClassReserve`s (`P2-C3`/`H2`) in `_higher_waiter_constraints()` across equal-effective-priority FIFO (`eff=20` vs `EXECUTIVE=20`), scalar `prefer_full` (`:1189-1210` regression from `REA6-03`), scalar `min_units`, and unit pools. | Scoped `same_eff_or_base` FIFO blocking to `req.scheduling_class >= hw.request.scheduling_class`, checked `prefer_full` feasibility against ALL reserves `< hw.request.scheduling_class` (`hw_withheld_full_all`) before withholding, clamped scalar `cap_for_hw` up to `req`'s remaining `ClassReserve` (`rem_req_res`), and skipped unit rejection when `net_unit_impact == 0` (pure consumption of `req`'s own already-withheld unit reserve). Regressions: `test_rea7_01a_*`, `test_rea7_01b_*[20,22]`. |
+| `REA7-02` | Medium (invariant) | In-flight `"releasing"` leases holding uncoupled scalar pools still received `by_class` credit (`_scalar_charges`), ignored `include_transient_draining` (`_non_preemptible_scalar_usage_by_class`), and were omitted from `_plan_reclaim_or_preempt()` draining accounting (`H3`/`P2-C3`). | Excluded `lease._releasing` from `by_class` credit in `_scalar_charges()`, mirrored coupled `"releasing"` handling (`include_transient_draining`) in `_non_preemptible_scalar_usage_by_class()`, and subtracted releasing `uncoupled_charges` as `pending_uncoupled_draining` in `_plan_reclaim_or_preempt()`. Regression: `test_rea7_02_*`. |
+| `REA7-03` | Low | Checkpoint 2 passed `ctx_cause=resolved_cause` to `_rollback_unstarted_waiter_sync()`, letting concurrent `USER_CANCEL` (30) mask `validate_context() -> BACKEND_FAILURE` (50) warm-cache eviction on unstarted leases. | Set `waiter.lease._cache_invalidated = True` whenever any cause in `cp2_causes` is invalidating, passed raw `ctx_cause` (not `resolved_cause`) to `_rollback_unstarted_waiter_sync()`, and also inspected `lease._causes` directly in `_mark_unstarted_lease_if_invalidated()`. Regression: `test_rea7_03_*`. |
+| `REA7-04` | Low | Newly added unformatted lines in `src/cat_ai/probes/runner.py:1346-1351`, `src/cat_ai/runtime/executive_turn.py:368-370`, and `tests/test_phase1_review_regressions.py:558-560`. | Formatted all 3 newly added hunks cleanly; also tightened `test_rea6_03` (`min_units=2500`) and filtered `InferenceQueue.active_reservations` to slots still attached to `lease_id` (excluding detached post-restart releasing leases). |
+
+All regressions in `tests/test_audit_rea7_fixes.py` (6 test cases). Pending Fresh-Eyes Re-Audit 8.

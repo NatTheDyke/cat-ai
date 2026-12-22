@@ -694,10 +694,14 @@ class InferenceQueue:
     @property
     def active_reservations(self) -> dict[int, SlotReservation]:
         out: dict[int, SlotReservation] = {}
+        snap = self._allocator.snapshot_state()["unit_pools"][self.slot_pool_id]["units"]
         for lease_id, lease in self._allocator.active_leases.items():
             if self.slot_pool_id not in lease.assigned_units:
                 continue
             slot_id = int(lease.assigned_unit(self.slot_pool_id))
+            unit_snap = snap.get(str(slot_id))
+            if unit_snap is None or unit_snap.get("lease_id") != lease_id:
+                continue
             res = self._reservations_by_id.get(lease_id)
             if res is not None:
                 out[slot_id] = res

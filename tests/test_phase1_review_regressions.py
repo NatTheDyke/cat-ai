@@ -555,9 +555,9 @@ async def test_n6_executive_enforces_max_input_tokens_budget(tmp_path: Path) -> 
         assert total_chars_6500 <= 6500 * 3.2
 
         # Active profile Executive policy ceiling also trims oversized inputs cleanly
-        exec_budget = engine.config.models.current_profile.roles["executive"].effective_input_budget(
-            engine.config.models.current_profile.server
-        )
+        exec_budget = engine.config.models.current_profile.roles[
+            "executive"
+        ].effective_input_budget(engine.config.models.current_profile.server)
         user_prompt, was_trimmed = engine.executive.build_budgeted_user_prompt(
             present_snapshot="room:living_room",
             active_goals_block="(none)",

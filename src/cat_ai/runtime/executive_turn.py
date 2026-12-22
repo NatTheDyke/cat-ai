@@ -365,9 +365,7 @@ class ExecutiveTurn:
         ):
             all_rec_frags = [f for f in st.broad_bundle.fragments if f.kind == "recalled_memory"]
             all_win_frags = [f for f in st.broad_bundle.fragments if f.kind == "window_turn"]
-            retained_rec_frags = (
-                all_rec_frags[:kept_rec] if kept_rec is not None else all_rec_frags
-            )
+            retained_rec_frags = all_rec_frags[:kept_rec] if kept_rec is not None else all_rec_frags
             retained_win_frags = (
                 all_win_frags[-kept_hist:]
                 if (kept_hist is not None and kept_hist > 0)

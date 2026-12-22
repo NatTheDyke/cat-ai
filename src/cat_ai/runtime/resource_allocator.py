@@ -804,9 +804,11 @@ class PriorityResourceAllocator:
                         by_class.get(slot.owner_class, 0) + slot.scalar_charge
                     )
 
-        for cls, units in sp.uncoupled_charges.values():
+        for lease_id, (cls, units) in sp.uncoupled_charges.items():
             total += units
-            by_class[cls] = by_class.get(cls, 0) + units
+            lease = self._active_leases.get(lease_id)
+            if lease is not None and not lease._releasing:
+                by_class[cls] = by_class.get(cls, 0) + units
         return total, by_class
 
     def _unit_charges(self, pool_id: ResourceId) -> tuple[int, dict[SchedulingClass, int]]:
@@ -1101,7 +1103,10 @@ class PriorityResourceAllocator:
                     reserved_pinned_units.setdefault(hud.resource_id, set()).add(hud.pinned_unit)
                     hw_pinned_by_pool.setdefault(hud.resource_id, set()).add(hud.pinned_unit)
 
-            same_eff_or_base = (
+            # Strict equal-priority FIFO applies only within the same or lower SchedulingClass;
+            # an aged lower-class waiter (`eff == 20`) must NEVER bypass ClassReserve protection
+            # against a strictly higher-class caller (`EXECUTIVE`, `prio == 20`) (`REA7-01`).
+            same_eff_or_base = req.scheduling_class >= hw.request.scheduling_class and (
                 hw_eff == req_eff_prio or hw.request.base_priority == req.base_priority
             )
             for ud in req.unit_demands:
@@ -1147,25 +1152,33 @@ class PriorityResourceAllocator:
                         exclude_leases=exclude_leases,
                         exclude_cached_units=exclude_cached_units,
                     )
+                    all_hw_withheld = sum(
+                        max(0, r_b - np_by_class.get(b, 0))
+                        for b, r_b in sp.reserves_by_class.items()
+                        if b < hw.request.scheduling_class
+                    )
                     if req.scheduling_class < hw.request.scheduling_class:
-                        hw_withheld = sum(
-                            max(0, r_b - np_by_class.get(b, 0))
-                            for b, r_b in sp.reserves_by_class.items()
-                            if b < hw.request.scheduling_class and b != req.scheduling_class
+                        rem_req_res = max(
+                            0,
+                            sp.reserves_by_class.get(req.scheduling_class, 0)
+                            - np_by_class.get(req.scheduling_class, 0),
                         )
+                        hw_withheld = all_hw_withheld - rem_req_res
                     else:
-                        hw_withheld = sum(
-                            max(0, r_b - np_by_class.get(b, 0))
-                            for b, r_b in sp.reserves_by_class.items()
-                            if b < hw.request.scheduling_class
-                        )
+                        rem_req_res = 0
+                        hw_withheld = all_hw_withheld
                     cap_for_hw = sp.spec.capacity - non_preempt - hw_withheld - hsd.min_units
+                    # REA7-01: Pure consumption of `req`'s own already-withheld `ClassReserve`
+                    # (`P2-C3` / `H2`) causes zero reduction in aged lower-class `hw`'s headroom.
+                    if rem_req_res > 0:
+                        cap_for_hw = max(rem_req_res, cap_for_hw)
                     if cap_for_hw < sd.min_units:
                         return False, reserved_pinned_units, max_backfill_scalars
-                    # REA6-03: If higher waiter `hw` is `prefer_full` and can achieve
-                    # `hsd.desired_units` via idle eviction + `hard_abort` (without preempting
-                    # `graceful_yield` / `non_preemptible` holders, ignoring transiently draining
-                    # `"releasing"`/`"evicting"` slots), protect `hsd.desired_units` from backfill!
+                    # REA6-03 / REA7-01: If higher waiter `hw` is `prefer_full` and can legally
+                    # achieve `hsd.desired_units` via idle eviction + `hard_abort` while honoring
+                    # ALL higher-class reserves (`b < hw.request.scheduling_class`, including
+                    # `req.scheduling_class`), protect `hsd.desired_units` from backfill without
+                    # ever starving `req` out of its own remaining `ClassReserve`.
                     if (
                         hw.request.allocation_preference == "prefer_full"
                         and hw.request.preempt_lower_priority
@@ -1186,19 +1199,24 @@ class PriorityResourceAllocator:
                                 exclude_cached_units=exclude_cached_units,
                             )
                         )
-                        if req.scheduling_class < hw.request.scheduling_class:
-                            hw_withheld_full = sum(
-                                max(0, r_b - np_full_by_class.get(b, 0))
-                                for b, r_b in sp.reserves_by_class.items()
-                                if b < hw.request.scheduling_class and b != req.scheduling_class
-                            )
-                        else:
-                            hw_withheld_full = sum(
-                                max(0, r_b - np_full_by_class.get(b, 0))
-                                for b, r_b in sp.reserves_by_class.items()
-                                if b < hw.request.scheduling_class
-                            )
-                        if sp.spec.capacity - perm_np_full - hw_withheld_full >= hsd.desired_units:
+                        hw_withheld_full_all = sum(
+                            max(0, r_b - np_full_by_class.get(b, 0))
+                            for b, r_b in sp.reserves_by_class.items()
+                            if b < hw.request.scheduling_class
+                        )
+                        if (
+                            sp.spec.capacity - perm_np_full - hw_withheld_full_all
+                            >= hsd.desired_units
+                        ):
+                            if req.scheduling_class < hw.request.scheduling_class:
+                                rem_req_res_full = max(
+                                    0,
+                                    sp.reserves_by_class.get(req.scheduling_class, 0)
+                                    - np_full_by_class.get(req.scheduling_class, 0),
+                                )
+                                hw_withheld_full = hw_withheld_full_all - rem_req_res_full
+                            else:
+                                hw_withheld_full = hw_withheld_full_all
                             cap_for_hw_full = (
                                 sp.spec.capacity
                                 - perm_np_full
@@ -1228,6 +1246,11 @@ class PriorityResourceAllocator:
                         exclude_leases=exclude_leases,
                         exclude_cached_units=exclude_cached_units,
                     )
+                    hw_withheld_u_before = sum(
+                        max(0, r_b - np_u_by_class.get(b, 0))
+                        for b, r_b in up.reserves_by_class.items()
+                        if b < hw.request.scheduling_class
+                    )
                     sim_u_by_class = dict(np_u_by_class)
                     sim_u_by_class[req.scheduling_class] = (
                         sim_u_by_class.get(req.scheduling_class, 0) + ud.count
@@ -1237,7 +1260,13 @@ class PriorityResourceAllocator:
                         for b, r_b in up.reserves_by_class.items()
                         if b < hw.request.scheduling_class
                     )
-                    if non_preempt_u + ud.count + hud.count + hw_withheld_u > len(up.units):
+                    # REA7-01: Skip rejection when `req` purely consumes its own already-withheld
+                    # unit `ClassReserve` (`net_unit_impact == 0`).
+                    net_unit_impact = (ud.count + hw_withheld_u) - hw_withheld_u_before
+                    if (
+                        net_unit_impact > 0
+                        and non_preempt_u + ud.count + hud.count + hw_withheld_u > len(up.units)
+                    ):
                         return False, reserved_pinned_units, max_backfill_scalars
         return True, reserved_pinned_units, max_backfill_scalars
 
@@ -1625,7 +1654,14 @@ class PriorityResourceAllocator:
                         )
         for lease_id, (cls, units) in sp.uncoupled_charges.items():
             lease = self._active_leases.get(lease_id)
-            if lease is not None and self._lease_is_non_preemptible_for(
+            if lease is None:
+                continue
+            if lease._releasing:
+                if not include_transient_draining:
+                    continue
+                total += units
+                continue
+            if self._lease_is_non_preemptible_for(
                 lease,
                 hw_priority=hw_priority,
                 hw_can_preempt=can_preempt,
@@ -1809,6 +1845,15 @@ class PriorityResourceAllocator:
                         contributes = True
                     if contributes:
                         pending_evicting.add((up_id, s_ev.unit_id))
+        # REA7-02: Account for in-flight releasing uncoupled scalar charges too (`H3`, `P2-C3`).
+        pending_uncoupled_draining = False
+        for sd in req.scalar_demands:
+            sp_ev = self._scalar_pools[sd.resource_id]
+            for lid_ev, (_, u_ev) in sp_ev.uncoupled_charges.items():
+                lease_ev = self._active_leases.get(lid_ev)
+                if lease_ev is not None and lease_ev._releasing and u_ev > 0:
+                    scalar_totals[sd.resource_id] = max(0, scalar_totals[sd.resource_id] - u_ev)
+                    pending_uncoupled_draining = True
 
         def _simulate_evict_slot(up_id: ResourceId, slot: _UnitSlot) -> None:
             if (up_id, slot.unit_id) in idle_to_evict:
@@ -2300,7 +2345,12 @@ class PriorityResourceAllocator:
                 if sid in post_backfill and eff_need > post_backfill[sid]:
                     return False, [], [], False
 
-        return True, idle_to_evict, list(leases_to_preempt.values()), bool(pending_evicting)
+        return (
+            True,
+            idle_to_evict,
+            list(leases_to_preempt.values()),
+            bool(pending_evicting) or pending_uncoupled_draining,
+        )
 
     def _commit_grant_sync(
         self,
@@ -3103,6 +3153,7 @@ class PriorityResourceAllocator:
             waiter.invalidation_event.is_set()
             or eff_ctx_cause in invalidating
             or lease_cause in invalidating
+            or any(c in invalidating for c in lease._causes)
             or err_cause in invalidating
             or self._lease_prior_cache_invalidated(lease)
         ):
@@ -3296,7 +3347,14 @@ class PriorityResourceAllocator:
             cp2_causes.append(InterruptionCause.USER_CANCEL)
         if cp2_causes:
             resolved_cause = min(cp2_causes)
-            self._rollback_unstarted_waiter_sync(waiter, ctx_cause=resolved_cause)
+            invalidating = (
+                InterruptionCause.PRIVACY_INVALIDATION,
+                InterruptionCause.AUTH_REVOCATION,
+                InterruptionCause.BACKEND_FAILURE,
+            )
+            if waiter.lease is not None and any(c in invalidating for c in cp2_causes):
+                waiter.lease._cache_invalidated = True
+            self._rollback_unstarted_waiter_sync(waiter, ctx_cause=ctx_cause)
             if waiter.lease is not None:
                 await waiter.lease.cleanup_bridges()
             raise LeaseAbortedError(

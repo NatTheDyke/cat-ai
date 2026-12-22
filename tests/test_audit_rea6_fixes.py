@@ -428,8 +428,9 @@ async def test_rea6_03_backfiller_cannot_steal_prefer_full_desired_during_hard_a
         await asyncio.wait_for(hooks.confirm_started.wait(), timeout=1.0)
         assert alloc._unit_pools["slot"].units[0].state == "releasing"
 
-    # Lower-priority WORKER (graceful_yield, prio=30, min=5,000) arrives while CONSOLIDATION is
-    # exiting; MUST be blocked (cap_for_hw_full = 2,000 < 5,000) so H gets full 8,000!
+    # Lower-priority WORKER (graceful_yield, prio=30, min=2,500 — strictly between
+    # cap_for_hw_full=2,000 and cap_for_hw=3,000) arrives while CONSOLIDATION is exiting;
+    # MUST be blocked on BOTH active and releasing paths so H gets full 8,000!
     l_task = asyncio.create_task(
         alloc.acquire(
             AllocationRequest(
@@ -437,7 +438,7 @@ async def test_rea6_03_backfiller_cannot_steal_prefer_full_desired_during_hard_a
                 scheduling_class=SchedulingClass.WORKER,
                 base_priority=30,
                 unit_demands=(UnitDemand("slot", pinned_unit=None),),
-                scalar_demands=(ScalarDemand("kv", min_units=5000, desired_units=5000),),
+                scalar_demands=(ScalarDemand("kv", min_units=2500, desired_units=2500),),
                 preempt_policy="graceful_yield",
                 preempt_lower_priority=False,
                 timeout_sec=1.0,
